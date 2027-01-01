@@ -430,25 +430,35 @@ func centerPlain(s string, width int) string {
 }
 
 func centerLinesVertically(lines []string, w, h int) string {
+	if h <= 0 {
+		return ""
+	}
 	if len(lines) > h {
 		lines = lines[:h]
 	}
 	topPad := max(0, (h-len(lines))/2)
-	var sb strings.Builder
+	out := make([]string, 0, h)
 	for range topPad {
-		sb.WriteByte('\n')
+		out = append(out, "")
 	}
-	for i, line := range lines {
-		if i > 0 {
-			sb.WriteByte('\n')
-		}
+	for _, line := range lines {
 		if lipgloss.Width(line) > w {
 			line = truncateLine(line, w)
 		}
-		sb.WriteString(line)
+		out = append(out, line)
 	}
-	sb.WriteByte('\n')
-	return sb.String()
+	padLine := ""
+	if w >= 1 {
+		padLine = " "
+	}
+	for len(out) < h {
+		if len(out) == h-1 {
+			out = append(out, padLine)
+		} else {
+			out = append(out, "")
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func padRightPlain(s string, width int) string {
@@ -480,11 +490,35 @@ func (m *LabModel) formatAgeGateOption(selected bool, text, selColor string) str
 	return m.styleLine(color, prefix+text)
 }
 
+func ageGateBoxMetrics(w int) (boxW, innerW, padLeftW int) {
+	boxW = min(72, max(24, w-2))
+	innerW = boxW - 4
+	padLeftW = max(0, (w-boxW)/2)
+	return boxW, innerW, padLeftW
+}
+
+func ageGateOptionLayout(w, h int) (boxX0, boxX1, yesY, noY int) {
+	boxW, _, padLeftW := ageGateBoxMetrics(w)
+	totalLines, yesIdx, noIdx := 13, 9, 10
+	if h >= 18 {
+		totalLines, yesIdx, noIdx = 18, 13, 14
+	}
+	visible := min(totalLines, h)
+	topPad := max(0, (h-visible)/2)
+	yesY, noY = -1, -1
+	if yesIdx < visible {
+		yesY = topPad + yesIdx
+	}
+	if noIdx < visible {
+		noY = topPad + noIdx
+	}
+	return padLeftW, padLeftW + boxW, yesY, noY
+}
+
 func (m *LabModel) viewAgeGate() string {
 	w, h := m.termSize()
-	boxW := min(72, max(24, w-2))
-	innerW := boxW - 4
-	padLeft := strings.Repeat(" ", max(0, (w-boxW)/2))
+	_, innerW, padLeftW := ageGateBoxMetrics(w)
+	padLeft := strings.Repeat(" ", padLeftW)
 
 	top := padLeft + m.styleLine(colorBorder, "╭"+strings.Repeat("─", innerW+2)+"╮")
 	sep := padLeft + m.styleLine(colorBorder, "├"+strings.Repeat("─", innerW+2)+"┤")

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -39,7 +40,7 @@ func TestSaveLoadRoundTripAndComments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("config perms = %o, want 0600", info.Mode().Perm())
 	}
 
@@ -242,7 +243,7 @@ func TestDefaultPathUsesXDG(t *testing.T) {
 	if got != want {
 		t.Fatalf("DefaultPath() = %q, want %q", got, want)
 	}
-	if !strings.HasSuffix(got, "yure/config.toml") {
+	if !strings.HasSuffix(filepath.ToSlash(got), "yure/config.toml") {
 		t.Fatalf("unexpected suffix: %q", got)
 	}
 }

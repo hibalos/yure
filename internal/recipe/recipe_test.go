@@ -115,3 +115,95 @@ func TestExportBundleInterpolated(t *testing.T) {
 		t.Fatalf("expected interpolation note in Markdown:\n%s", string(mdBytes))
 	}
 }
+
+func TestExportBundleAllLensesAndNonStandardNote(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	act, err := physics.SimulatePreset(physics.Options{VolumeML: 500, Condition: physics.CondSports, Adult: true, Softness: 1.2, Parts: new(physics.LinearTwinParts())}, physics.MotionRunFitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw, err := physics.SimulatePreset(physics.Options{VolumeML: 500, Condition: physics.CondSports, Adult: true, Softness: 1.2, Parts: new(physics.LinearTwinParts())}, physics.MotionRunFitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	garment, err := physics.SimulateGarmentComparison(500, physics.MotionRunFitted, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fps, err := physics.SimulateFPSComparison(500, physics.CondSports, physics.MotionRunFitted, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, err := physics.SimulatePhysBoneComparison(500, physics.CondSports, physics.MotionRunFitted, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		exp      Experiment
+		wantTOML []string
+		wantMD   []string
+	}{
+		{
+			name: "garment_interp_doubt_nonstd",
+			exp: Experiment{
+				Name: "garment-test", VolumeML: 500, Condition: physics.CondSports, Motion: physics.MotionRunFitted,
+				Softness: 1.2, Damping: 1.0, Parts: physics.LinearTwinParts(), View: render.ViewProfile, Plane: render.PlaneSide,
+				Lens: render.LensGarment, Evidence: act.Evidence, Doubtful: act.IsDoubtful(), Interpolated: true,
+				InterpLoML: 400, InterpHiML: 534.21, Garment: garment,
+			},
+			wantTOML: []string{`lens = "garment"`, `condition = "sports"`, `strap = "LINEAR"`, `doubtful = true`, `[lens.garment]`},
+			wantMD:   []string{"--lens garment", "INTERP/DOUBT", "Garment Comparison", "GARMENT", "experiment.toml"},
+		},
+		{
+			name: "fps_lens",
+			exp: Experiment{
+				Name: "fps-test", VolumeML: 500, Condition: physics.CondSports, Motion: physics.MotionRunFitted,
+				Softness: 1.0, Damping: 1.0, Parts: physics.DefaultParts(), View: render.ViewProfile, Plane: render.PlaneSide,
+				Lens: render.LensFPS, FPS: fps,
+			},
+			wantTOML: []string{`lens = "fps"`, `[lens.fps]`},
+			wantMD:   []string{"--lens fps", "FPS Comparison", "30 FPS"},
+		},
+		{
+			name: "physbone_lens",
+			exp: Experiment{
+				Name: "pb-test", VolumeML: 500, Condition: physics.CondSports, Motion: physics.MotionRunFitted,
+				Softness: 1.0, Damping: 1.0, Parts: physics.DefaultParts(), View: render.ViewProfile, Plane: render.PlaneSide,
+				Lens: render.LensPhysBone, PhysBone: pb,
+			},
+			wantTOML: []string{`lens = "physbone"`, `[lens.physbone]`},
+			wantMD:   []string{"--lens physbone", "PhysBone Comparison", "PB PHASE"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tp, mp, err := ExportBundle(dir, tc.exp, act, tw, -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tb, err := os.ReadFile(filepath.Clean(tp))
+			if err != nil {
+				t.Fatal(err)
+			}
+			mb, err := os.ReadFile(filepath.Clean(mp))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range tc.wantTOML {
+				if !strings.Contains(string(tb), w) {
+					t.Fatalf("TOML missing %q:\n%s", w, string(tb))
+				}
+			}
+			for _, w := range tc.wantMD {
+				if !strings.Contains(string(mb), w) {
+					t.Fatalf("MD missing %q:\n%s", w, string(mb))
+				}
+			}
+		})
+	}
+}

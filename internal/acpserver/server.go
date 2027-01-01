@@ -10,9 +10,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/coder/acp-go-sdk"
 	"github.com/hibalos/yure/internal/ai"
+	"github.com/hibalos/yure/internal/config"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
 	"golang.org/x/text/unicode/norm"
@@ -20,7 +22,7 @@ import (
 
 const (
 	// DefaultVersion is reported in ACP AgentInfo when Options.Version is empty.
-	DefaultVersion = "0.2.0"
+	DefaultVersion = "0.1.0"
 
 	agentName  = "yure"
 	agentTitle = "yure — OpenOPPAI Biomechanics & Encyclopedia Agent"
@@ -31,12 +33,31 @@ const (
 // Options configures the yure ACP stdio server.
 type Options struct {
 	Adult            bool
+	Lang             config.Lang
 	DefaultVolume    float64
 	DefaultCondition string
 	AutoClientOpts   ai.AutoClientOptions
 	LLMClient        *ai.Client
 	Stderr           io.Writer
 	Version          string
+}
+
+func (s *Server) lang() config.Lang {
+	if s.opts.Lang == config.LangEN {
+		return config.LangEN
+	}
+	return config.LangJA
+}
+
+func (s *Server) isEN() bool {
+	return s.lang() == config.LangEN
+}
+
+func (s *Server) tr(ja, en string) string {
+	if s.isEN() {
+		return en
+	}
+	return ja
 }
 
 type sessionState struct {
@@ -261,19 +282,36 @@ func (s *Server) finishLLMInit(client *ai.Client, cleanup func(), note string, e
 	}
 }
 
-func (s *Server) currentLLMInfo() (baseURL string, note string, ready bool) {
+func (s *Server) currentLLMInfo(ctx context.Context) (baseURL, note string, ready bool) {
+	var client *ai.Client
+	var started bool
 	if s.opts.LLMClient != nil {
-		return s.opts.LLMClient.BaseURL, "injected client", true
+		client = s.opts.LLMClient
+		note = "injected client"
+	} else {
+		s.llmMu.Lock()
+		client = s.llmClient
+		note = s.llmNote
+		started = s.llmStarted
+		s.llmMu.Unlock()
 	}
-	s.llmMu.Lock()
-	defer s.llmMu.Unlock()
-	if s.llmClient != nil {
-		return s.llmClient.BaseURL, s.llmNote, true
+	if client == nil {
+		if started {
+			return "", "initializing...", false
+		}
+		return "", "lazy (starts on first natural-language prompt after adult confirmation)", false
 	}
-	if s.llmStarted {
-		return "", "initializing...", false
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ready = client.Healthy(probeCtx)
+	if !ready {
+		if note == "" {
+			note = "offline / unreachable"
+		} else {
+			note += " (offline / unreachable)"
+		}
 	}
-	return "", "lazy (starts on first natural-language prompt after adult confirmation)", false
+	return client.BaseURL, note, ready
 }
 
 // Initialize responds immediately without blocking on local LLM startup.
@@ -346,7 +384,7 @@ func (s *Server) NewSession(ctx context.Context, params acp.NewSessionRequest) (
 			SessionId: acp.SessionId(id),
 			Update: acp.SessionUpdate{
 				AvailableCommandsUpdate: &acp.SessionAvailableCommandsUpdate{
-					AvailableCommands: availableCommands(),
+					AvailableCommands: availableCommands(s.isEN()),
 					SessionUpdate:     "available_commands_update",
 				},
 			},
@@ -613,7 +651,7 @@ func (s *Server) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Prom
 
 	switch {
 	case text == "":
-		err = s.sendMessage(turnCtx, sid, slashUsageSummary())
+		err = s.sendMessage(turnCtx, sid, slashUsageSummary(s.isEN()))
 	case strings.HasPrefix(text, "/"):
 		err = s.dispatchSlashCommand(turnCtx, sess, text)
 	default:

@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          set -eu
+          if [ -n "${INPUT_TAG:-}" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v[0-9]*) ;;
+            *)
+              echo "invalid release tag: $TAG (expected v*)" >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=$TAG" >>"$GITHUB_OUTPUT"
+
+      - name: Run tests with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Build and package all 6 targets
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -eu
+          rm -rf dist stage
+          mkdir -p dist
+
+          LDFLAGS="-s -w -X main.version=${TAG}"
+
+          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGING="stage/yure_${TAG}_${GOOS}_${GOARCH}"
+            mkdir -p "$STAGING"
+            echo "Building ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags="$LDFLAGS" -o "${STAGING}/yure" ./cmd/yure
+            cp README.md LICENSE THIRD_PARTY_NOTICES.md "$STAGING/"
+            tar -czf "dist/yure_${TAG}_${GOOS}_${GOARCH}.tar.gz" -C "$STAGING" \
+              yure README.md LICENSE THIRD_PARTY_NOTICES.md
+          done
+
+          for target in windows/amd64 windows/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGING="stage/yure_${TAG}_${GOOS}_${GOARCH}"
+            mkdir -p "$STAGING"
+            echo "Building ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags="$LDFLAGS" -o "${STAGING}/yure.exe" ./cmd/yure
+            cp README.md LICENSE THIRD_PARTY_NOTICES.md "$STAGING/"
+            (cd "$STAGING" && zip -q "../../dist/yure_${TAG}_${GOOS}_${GOARCH}.zip" \
+              yure.exe README.md LICENSE THIRD_PARTY_NOTICES.md)
+          done
+
+          (cd dist && sha256sum yure_*.tar.gz yure_*.zip > checksums.txt)
+          rm -rf stage
+          ls -lh dist/
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets with --clobber..."
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "yure $TAG" --generate-notes
+          fi

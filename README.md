@@ -4,6 +4,26 @@
 
 [NatuPy](https://github.com/mino-minomushi/NatuPy)（v0.1.0, MIT License, Copyright (c) 2026 るー @ru__ru__ru__ru）の数式物理モデルを Pure Go に移植し、Python 依存ゼロの単一バイナリとして側面断面プロファイル比較・正面サーフェス格子・部品アブレーション・非線形共振スイープ・ローカル国産 LLM（`llama-server` + GBNF + RAG）による解説を統合しています。
 
+## インストール
+
+### macOS / Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hibalos/yure/main/install.sh | sh
+```
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/hibalos/yure/main/install.ps1 | iex
+```
+
+### Go がある場合
+
+```sh
+go install github.com/hibalos/yure/cmd/yure@latest
+```
+
 ## 特徴
 - **Pure Go 移植 & 数値検証済み**：NatuPy `validation/results.csv` 全 52 ケースを `0.0011 mm` 以内で再現（`go test ./internal/physics`）。
 - **部品を外して解剖する（Ablation）**：12 本の片方向ストラップを両方向線形バネ（Linear Twin）に差し替えたり、二次項・速度項・外力項・履歴補正をリアルタイムに ON/OFF して、FEM との RMSE 差を mm 単位で観測可能。
@@ -13,11 +33,13 @@
     - デフォルト `--view profile`：横から見た実寸断面プロファイル（胸壁 `| → +Z 前方, +Y 上`）。静止断面ゴースト・上死点 MAX・下死点 MIN をストロボ重ね描き
     - `--view mesh`：2-5-5-5-2 の 19 点正面サーフェス格子（X-Y）
     - `--view orbit --plane front|side|phase`：先端 N3 の軌道ループ / 位相図
-  - `yure lab`：30fps 同期再生・コマ送り・部品 ON/OFF・`Tab` による 5 ビュー切替（`SIDE PROFILE (Z-Y)` → `FRONT MESH (X-Y)` → `ORBIT FRONT (X-Y)` → `ORBIT SIDE (Z-Y)` → `PHASE (Y-Vy)`）・`l` による 4 レンズ切替・19 点マップ・ピン比較・`experiment.toml` & Markdown 出力・`:` 自然言語コマンドバー＆26枚アトミックカード生き字引パネル
+  - `yure lab`：30fps 同期再生・コマ送り・部品 ON/OFF・`Tab` による入力 ⇄ 図フォーカス切替・`w` による 5 ビュー切替（`SIDE PROFILE (Z-Y)` → `FRONT MESH (X-Y)` → `ORBIT FRONT (X-Y)` → `ORBIT SIDE (Z-Y)` → `PHASE (Y-Vy)`）・`l` による 4 レンズ切替・`f` による FEM 参照ケースジャンプ（ダンス ⇄ 走行）・`s` 設定モーダル（`+/-` で ±10 mL 補間・言語保存、`a` でモデル部品直開）・`?` ヘルプモーダル・19 点マップ・ピン比較・`experiment.toml` & Markdown 出力（表示中レンズ・部品・根拠レベル・`INTERP/DOUBT` を保存）・常駐 `AI ›` 入力欄＆26枚アトミックカード生き字引パネル
+    - **自由揺れモード**：60Hz リアルタイム計算でキャンバス内ドラッグによる仮想外力＆リリース後の自由減衰計測、クリック／`i` で縦衝撃、`←`/`→` で水平衝撃、`r` で静止状態へリセット可能（胸郭駆動近似であり局所接触 FEM ではありません）
   - `yure fold`：上下半周期の反転重ね合わせ図 & 上下非対称指数 $AI = (U-D)/(U+D)$
-  - `yure sweep`：周波数 × 加振強度 × 軸の 2D 非線形共振マップ（`Hz / BPM` 二段軸・`RUN 162–180 BPM (★168)` 帯・静止固有振動数 `f₁` マーカー）。`--compare bra --axes x,y,z` で軸別抑制率ヒートマップ（`ΔGain %`）を描画
+  - `yure sweep`：周波数 × 加振強度 × 軸の 2D 非線形共振マップ（`Hz / BPM` 二段軸・`RUN 162–180 BPM (★168)` 帯・静止固有振動数 `f₁` マーカー）。`--compare bra --axes x,y,z` で軸別抑制率ヒートマップ（`ΔGain %`）を描画（既定 `--amps 1,5,10,15,20`）
   - `yure doctor`：モーション CSV の軸・重力（`-9.80665`）・cm/m 混同・fps 不足・角速度ゼロ（映像追跡の並進のみ入力）チェック
-  - `yure ask`：ローカル `llama-server`（極小 `edama` 等）＋ GBNF 文法制約＋ 26 枚アトミックカード RAG（同姓同名分離・カード単位パッキング）による実測連動解説
+  - `yure ask`：ローカル `llama-server`（極小 `edama` 等）＋ GBNF 文法制約＋ 26 枚アトミックカード RAG＋確定値整合性ガード（矛盾/文字反復/幻覚フラグ検出時は Go 製決定論的サマリーへ自動フォールバック）・複数体積同時比較・範囲外体積エラー・明示モーション保持（`run_unseen`/`dance`/`sine_y`）・`--lang auto|ja|en` 対応
+  - `yure config`：`path` / `show` / `set <key> <value>` で言語（`auto|ja|en`）・既定体積/条件・スプラッシュ・LLM 設定を永続管理
 
 ## ビルドと実行
 
@@ -28,13 +50,14 @@ go build -o yure ./cmd/yure
 # 1) 静止 3 列側面断面比較図（デフォルト: --view profile, FEM vs NatuPy vs 線形双子）
 ./yure fig --adult --volume 743.54 --condition none --motion run_fitted
 
-# 正面 19 点サーフェス格子 / 軌道ループ
+# 正面 19 点サーフェス格子 / 軌道ループ / 中間体積（線形補間）
 ./yure fig --adult --volume 743.54 --condition none --motion run_fitted --view mesh
 ./yure fig --adult --volume 743.54 --condition none --motion run_fitted --view orbit --plane front
+./yure fig --adult --volume 500 --condition none --motion run_fitted
 
 # 2) インタラクティブ 2D 生体力学ワークベンチ（デフォルト: 年齢確認 → NatuPy 実物理スプラッシュ → 側面断面再生）
 ./yure lab --volume 743.54 --condition none --llm-url http://127.0.0.1:8080
-./yure lab --adult --yes --no-splash --volume 743.54 --condition none
+./yure lab --adult --yes --no-splash --lang en --volume 743.54 --condition none
 
 # 3) 上下反転重ね合わせ & 非対称指数 AI
 ./yure fold --adult --volume 400 --condition none --freq 2.7 --amp 20
@@ -48,31 +71,41 @@ go build -o yure ./cmd/yure
 ./yure fig --adult --volume 743.54 --condition none --motion run_fitted --lens physbone
 ./yure fig --adult --volume 743.54 --motion run_fitted --lens garment
 
-# 5) ローカル国産 LLM（自動起動 Sidecar / 手動起動 llama-server）
-# モデルと llama-server が検出されれば yure ask / yure lab が自動でバックグラウンド起動・終了します
+# 5) 永続設定と言語切替（優先順位: --lang > YURE_LANG > config.toml > OS locale）
+./yure config path
+./yure config show
+./yure config set lang en
+./yure config set default_volume 500
+
+# 6) ローカル国産 LLM（自動起動 Sidecar / 手動起動 llama-server）
+# モデルと llama-server が検出されれば yure ask / yure lab が自動でバックグラウンド起動・終了します（起動タイムアウト 30s）
 ./yure model status
 ./yure model path
-./yure model pull --url <https://.../edama-yure-m20-v2.gguf>
+./yure model pull --url <https://.../edama-yure-m20-v2.gguf>  # GGUF v2/v3 ヘッダー検証＆一時ファイル原子的置換
 
 # 自動起動（起動ログは stderr に1行だけ出力し、stdout は汚しません）
 ./yure ask --adult "743mLの走行で下に沈まない理由を線形バネと比較して教えて"
+./yure ask --adult --lang en "Compare 400mL and 500mL when running."
 ./yure ask --adult --model /path/to/edama-yure-m20-v2.gguf "NatuRustとsymplect3dの違いは？"
+# --no-auto-llm は自動起動を抑止します（すでに --llm-url / 127.0.0.1:8080 で応答しているサーバーはそのまま利用）
 ./yure ask --adult --no-auto-llm "NatuRustとは？"
 ./yure lab --adult --volume 743.54 --condition none --model /path/to/edama-yure-m20-v2.gguf
 
 # 既存の手動起動 llama-server が http://127.0.0.1:8080 で応答していればそちらを優先利用します
-llama-server -m /path/to/edama-yure-m20-v1.gguf --port 8080
+llama-server -m /path/to/edama-yure-m20-v2.gguf --port 8080
 ```
 
-### `yure lab` の `:` 自然言語コマンドバー＆OpenOPPAI 生き字引パネル
+### `yure lab` の常駐 `AI ›` 入力欄＆OpenOPPAI 生き字引パネル
 
-`yure lab` 実行中に `:` を押すと、アニメーションを止めずに入力バー（`: > ...█`）が開きます。日本語／英語で直接 TUI を操作したり、現在の実測フレームに連動した解説を呼べます（`Esc` でキャンセル、`x` で解説パネルを閉じる、`Ctrl+C` で終了）。
+`yure lab` は起動時から画面下部の常駐入力欄（`AI › `）にフォーカスを持ちます（実カーソル表示・`↑/↓` 履歴＋下書き復元・NFC 正規化貼り付け・空欄時の `Space`/`←`/`→` 再生操作）。`Tab` で入力 ⇄ 図の操作を切り替えられ、図の操作中に日本語を入力しても自動で入力欄へ移ります（`Esc` では終了せず、回答待ち中はキャンセル、80×24 狭い画面で回答パネル表示中は 1 回で回答を閉じます。終了は図操作中の `q` またはどの画面でも `Ctrl+C`）。
 
-- **TUI 操作のみ**：`:743.54mLの線形バネに変えて側面表示で下死点に止めて`
-- **レンズ切替＋実測解説**：`:30fpsと60fpsを比較して` / `:PhysBoneの硬さを見せて` / `:ブラあり・なし・スポブラを並べて` / `:スポブラ走行の-39%を見せて`
-- **解説・質問のみ**：`:非線形共振とは？` / `:NatuRustとyureの違いを教えて`
-- **操作＋解説**：`:400mLのビキニにして、なぜ沈みにくいのか教えて`
-- **オフライン動作**：`llama-server` 未起動時は 2 秒以内にフォールバックし、日本語／英語ルールによるコマンド抽出＋埋め込み RAG 要約＋現在フレーム実測値を即座に表示します。
+- **TUI 操作のみ**：`743.54mLの線形バネに変えて側面表示で下死点に止めて`
+- **レンズ切替＋モデル推定値の解説**：`30fpsと60fpsを比較して` / `PhysBoneの硬さを見せて` / `ブラあり・なし・スポブラを並べて` / `スポブラ走行の-39%を見せて`
+- **解説・質問のみ**：`非線形共振とは？` / `NatuRustとyureの違いを教えて`
+- **操作＋解説**：`400mLのビキニにして、なぜ沈みにくいのか教えて`
+- **補間体積＆整数略記**：`100.0–984.55 mL` の任意値に対応（`534 → 534.21`, `635 → 635.07`, `743/744 → 743.54`, `860 → 859.93`, `985 → 984.55` の整数略記に対応。中間体積は `INTERPOLATED` / `INTERP/DOUBT` として表示）
+- **マウス操作＆統一クリックヘッダー／操作バー**：ヘッダーでモード切替（`[比較] 自由揺れ` / `[Compare] Free`）と日英切替（`[日本語] EN` / 狭幅 `[JA] EN`）をクリック（または `s` 設定）で即時適用・保存できます。1 行目の操作バーから体積（`◀`/`▶`）・着衣・図・動き／速さ・`設定 ›`（狭幅 `設定›`/`Set›`）を直接操作可能。右ペインの「試せる質問」クリックで即送信、図／入力欄クリックでフォーカス切替、ホイールで AI 回答・ヘルプをスクロールできます。
+- **オフライン動作**：`llama-server` 未起動時は 2 秒以内にフォールバックし、日本語／英語ルールによるコマンド抽出＋埋め込み RAG 要約＋現在フレーム計算値を即座に表示します。
 
 ## ACP（Agent Client Protocol）連携
 
@@ -89,13 +122,13 @@ llama-server -m /path/to/edama-yure-m20-v1.gguf --port 8080
   "agent_servers": {
     "yure": {
       "command": "/path/to/yure",
-      "args": ["acp", "--adult"]
+      "args": ["acp", "--adult", "--lang", "ja"]
     }
   }
 }
 ```
 
-任意のオプション：`--llm-url <url>`、`--model <path>`、`--no-auto-llm`（自動起動を無効化してオフライン RAG のみ利用）。
+任意のオプション：`--lang auto|ja|en`（`YURE_LANG` / `config.toml` / OS ロケールに対応）、`--llm-url <url>`、`--model <path>`、`--no-auto-llm`（自動起動を抑止。既存サーバーは利用可能）。
 
 ### 利用可能なスラッシュコマンド（`available_commands_update`）
 
@@ -116,4 +149,4 @@ llama-server -m /path/to/edama-yure-m20-v1.gguf --port 8080
   - `yure lab` は起動時に **18 歳以上の年齢確認ゲート → NatuPy 実物理（`743.54 mL / none` インパルス応答）の起動アニメーション（並行して LLM ウォームアップ） → Lab 本体** の 3 ステージで起動します（確認前はアニメーションも sidecar 起動も行いません）。`--adult --yes` で確認ゲートをスキップ（`--yes` 単独はエラー）、`--no-splash` で起動アニメーションをスキップできます。
   - ワンショットコマンド（`fig`, `fold`, `sweep`, `ask`, `dataset`）は `--adult` を指定すれば非対話で実行でき、`--adult` 未指定時は対話 TTY でのみ `[y/N]` 確認プロンプトを表示します（非 TTY・パイプ・CI では即エラー終了）。
 - NatuPy は有限要素法（FEM）シミュレーションとの比較で同定されたモデルであり、人体での直接実測とは未比較です。
-- 画面には常に根拠レベル（`[FEM]` / `[MODEL]` / `[DOUBTFUL]`）を表示します（`sports` 条件等は本家検証でも未検証・要注意扱いです）。
+- 画面には常に根拠レベル（`[FEM]` / `[MODEL]` / `[DOUBTFUL]` / `[INTERPOLATED]` / `[INTERP/DOUBT]`）を表示します（`sports` 条件等は本家検証でも未検証・要注意扱い、補間体積は隣接離散体積からの線形補間・FEM 未検証です）。

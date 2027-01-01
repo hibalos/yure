@@ -359,17 +359,27 @@ func jacobiEigenvalues5(a [5][5]float64) [5]float64 {
 }
 
 func naturalFrequenciesFromCoeff(c *modelCoeff) []float64 {
+	return naturalFrequenciesFromCoeffWithParts(c, DefaultParts(), 1.0)
+}
+
+func naturalFrequenciesFromCoeffWithParts(c *modelCoeff, parts PartsConfig, softness float64) []float64 {
+	scale := 1.0
+	if softness > 0 && softness != 1.0 {
+		scale = 1.0 / softness
+	}
 	var kMat [5][5]float64
 	for i := range dof {
 		for j := range dof {
-			kMat[i][j] = c.Dynamics.Stiffness[i][j]
+			kMat[i][j] = c.Dynamics.Stiffness[i][j] * scale
 		}
 	}
-	for _, s := range c.Dynamics.Straps {
-		h := hingeSlope(-s.Slack, c.Dynamics.Corner)
-		for i := range dof {
-			for j := range dof {
-				kMat[i][j] += h * s.Direction[i] * s.Direction[j]
+	if parts.Strap != StrapOff {
+		for _, s := range c.Dynamics.Straps {
+			h := hingeSlope(-s.Slack, c.Dynamics.Corner) * scale
+			for i := range dof {
+				for j := range dof {
+					kMat[i][j] += h * s.Direction[i] * s.Direction[j]
+				}
 			}
 		}
 	}
@@ -388,9 +398,12 @@ func naturalFrequenciesFromCoeff(c *modelCoeff) []float64 {
 	return freqs
 }
 
-// NaturalFrequencies returns the 5 ascending rest eigenfrequencies (Hz) derived from the
-// symmetric 5x5 rest tangent stiffness matrix K_rest = K_0 + sum(h_s * d_s * d_s^T).
-func NaturalFrequencies(volumeML float64, cond string) ([]float64, error) {
+// NaturalFrequenciesWithParts returns the 5 ascending rest eigenfrequencies (Hz) derived from
+// the symmetric 5x5 rest tangent stiffness matrix adjusted for parts.Strap and softness scaling.
+func NaturalFrequenciesWithParts(volumeML float64, cond string, parts PartsConfig, softness float64) ([]float64, error) {
+	if !isFinite(softness) || softness < 0 {
+		return nil, fmt.Errorf("softness must be finite and >= 0: %g", softness)
+	}
 	normCond, err := NormalizeCondition(cond)
 	if err != nil {
 		return nil, err
@@ -403,7 +416,13 @@ func NaturalFrequencies(volumeML float64, cond string) ([]float64, error) {
 	if err != nil {
 		return nil, err
 	}
-	return naturalFrequenciesFromCoeff(c), nil
+	return naturalFrequenciesFromCoeffWithParts(c, parts, softness), nil
+}
+
+// NaturalFrequencies returns the 5 ascending rest eigenfrequencies (Hz) derived from the
+// symmetric 5x5 rest tangent stiffness matrix K_rest = K_0 + sum(h_s * d_s * d_s^T).
+func NaturalFrequencies(volumeML float64, cond string) ([]float64, error) {
+	return NaturalFrequenciesWithParts(volumeML, cond, DefaultParts(), 1.0)
 }
 
 // SweepDiffAxis holds signed Gain delta percentages ((compare - base) / base * 100) for one axis.

@@ -69,6 +69,20 @@ func TestLabCommand_Validate(t *testing.T) {
 				View:      LabViewPhase,
 			},
 		},
+		{
+			name: "mode_free",
+			cmd: LabCommand{
+				Intent: IntentControl,
+				Mode:   LabModeFree,
+			},
+		},
+		{
+			name: "mode_compare",
+			cmd: LabCommand{
+				Intent: IntentControl,
+				Mode:   LabModeCompare,
+			},
+		},
 	}
 	for _, tt := range validCases {
 		t.Run("valid_"+tt.name, func(t *testing.T) {
@@ -95,6 +109,7 @@ func TestLabCommand_Validate(t *testing.T) {
 		{name: "bad_view", mutate: func(c *LabCommand) { c.View = "orbit" }},
 		{name: "bad_strap", mutate: func(c *LabCommand) { c.Strap = "half" }},
 		{name: "bad_seek", mutate: func(c *LabCommand) { c.Seek = "rewind" }},
+		{name: "bad_mode", mutate: func(c *LabCommand) { c.Mode = "sandbox" }},
 	}
 	for _, tc := range invalidCases {
 		t.Run("invalid_"+tc.name, func(t *testing.T) {
@@ -289,6 +304,80 @@ func TestParseLabCommandFallback_Boundaries(t *testing.T) {
 		{name: "negation_jp_kaezu", query: "体積を変えずに比較して", want: LabCommand{Intent: IntentExplain}},
 		{name: "negation_en_dont", query: "don't change volume to 500mL", want: LabCommand{Intent: IntentExplain}},
 		{name: "negation_en_do_not", query: "do not change to sports bra", want: LabCommand{Intent: IntentExplain}},
+		{name: "seek_play_ugokashite", query: "動かして", want: LabCommand{Intent: IntentControl, Seek: LabSeekPlay}},
+		{name: "seek_play_ugoite", query: "動いて", want: LabCommand{Intent: IntentControl, Seek: LabSeekPlay}},
+		{name: "seek_play_saikai", query: "再開", want: LabCommand{Intent: IntentControl, Seek: LabSeekPlay}},
+		{name: "seek_play_start_jp", query: "スタート", want: LabCommand{Intent: IntentControl, Seek: LabSeekPlay}},
+		{name: "seek_play_resume_en", query: "resume", want: LabCommand{Intent: IntentControl, Seek: LabSeekPlay}},
+		{name: "seek_play_start_en", query: "start", want: LabCommand{Intent: IntentControl, Seek: LabSeekPlay}},
+		{name: "garment_compare_sports_bra", query: "スポーツブラに替えて比較して", want: LabCommand{Intent: IntentBoth, Lens: LabLensGarment}},
+		{name: "fps_compare_kurabete", query: "30fps と 60fps を比べて", want: LabCommand{Intent: IntentBoth, Lens: LabLensFPS}},
+		{name: "mode_free_jp", query: "自由揺れモードにして", want: LabCommand{Intent: IntentControl, Mode: LabModeFree}},
+		{name: "mode_free_sports_jp", query: "自由揺れでスポブラにして", want: LabCommand{Intent: IntentControl, Mode: LabModeFree, Condition: physics.CondSports}},
+		{name: "mode_free_en", query: "free sway", want: LabCommand{Intent: IntentControl, Mode: LabModeFree}},
+		{name: "mode_compare_jp", query: "比較モードに戻して", want: LabCommand{Intent: IntentControl, Mode: LabModeCompare}},
+		{name: "mode_compare_en", query: "compare mode", want: LabCommand{Intent: IntentControl, Mode: LabModeCompare}},
+		{name: "mode_compare_explain_jp", query: "比較モードに戻して違いを教えて", want: LabCommand{Intent: IntentBoth, Mode: LabModeCompare}},
+	})
+}
+
+func TestResolveLabCommand_EmptyControlAndLensEnrich(t *testing.T) {
+	t.Parallel()
+	t.Run("empty_control_falls_back_to_play", func(t *testing.T) {
+		t.Parallel()
+		srv := newLabCmdMockServer(t, `{"intent":"control","volume_ml":0,"condition":"","motion":"","view":"","strap":"","seek":""}`, "", nil)
+		defer srv.Close()
+		res := NewClient(srv.URL).ResolveLabCommand(t.Context(), "動かして")
+		if res.FromLLM || res.Command.Seek != LabSeekPlay || !res.Command.HasControl() {
+			t.Fatalf("expected fallback LabSeekPlay, got %+v", res)
+		}
+	})
+
+	t.Run("empty_control_promotes_to_explain", func(t *testing.T) {
+		t.Parallel()
+		srv := newLabCmdMockServer(t, `{"intent":"control","volume_ml":0,"condition":"","motion":"","view":"","strap":"","seek":""}`, "", nil)
+		defer srv.Close()
+		res := NewClient(srv.URL).ResolveLabCommand(t.Context(), "揺れを大きくして")
+		if !res.FromLLM || res.Command.Intent != IntentExplain || !res.Command.NeedsExplain() {
+			t.Fatalf("expected promotion to IntentExplain, got %+v", res)
+		}
+	})
+
+	t.Run("sports_bra_compare_enriches_to_both_garment", func(t *testing.T) {
+		t.Parallel()
+		srv := newLabCmdMockServer(t, `{"intent":"control","volume_ml":0,"condition":"sports","motion":"","view":"","strap":"","seek":""}`, "", nil)
+		defer srv.Close()
+		res := NewClient(srv.URL).ResolveLabCommand(t.Context(), "スポーツブラに替えて比較して")
+		if !res.FromLLM || res.Command.Intent != IntentBoth || res.Command.Lens != LabLensGarment || res.Command.Condition != "" {
+			t.Fatalf("expected IntentBoth + LabLensGarment, got %+v", res)
+		}
+	})
+}
+
+func TestResolveLabCommand_ModeEnrich(t *testing.T) {
+	t.Parallel()
+	t.Run("free_sway_mode_enriches_without_garment_lens", func(t *testing.T) {
+		t.Parallel()
+		srv := newLabCmdMockServer(t, `{"intent":"explain","volume_ml":0,"condition":"","motion":"","view":"","strap":"","seek":""}`, "", nil)
+		defer srv.Close()
+		res := NewClient(srv.URL).ResolveLabCommand(t.Context(), "自由揺れでスポブラにして")
+		if !res.FromLLM || res.Command.Intent != IntentControl || res.Command.Mode != LabModeFree || res.Command.Condition != physics.CondSports || res.Command.Lens != "" {
+			t.Fatalf("expected IntentControl + Mode=free + sports without lens, got %+v", res)
+		}
+	})
+
+	t.Run("compare_mode_enriches_without_garment_lens", func(t *testing.T) {
+		t.Parallel()
+		srv := newLabCmdMockServer(t, `{"intent":"explain","volume_ml":0,"condition":"","motion":"","view":"","strap":"","seek":""}`, "", nil)
+		defer srv.Close()
+		res := NewClient(srv.URL).ResolveLabCommand(t.Context(), "compare mode")
+		if !res.FromLLM || res.Command.Intent != IntentControl || res.Command.Mode != LabModeCompare || res.Command.Lens != "" {
+			t.Fatalf("expected IntentControl + Mode=compare without lens, got %+v", res)
+		}
+		resJP := NewClient(srv.URL).ResolveLabCommand(t.Context(), "比較モードに戻して")
+		if !resJP.FromLLM || resJP.Command.Intent != IntentControl || resJP.Command.Mode != LabModeCompare || resJP.Command.Lens != "" {
+			t.Fatalf("expected IntentControl + Mode=compare JP without lens, got %+v", resJP)
+		}
 	})
 }
 
@@ -575,7 +664,7 @@ func TestClient_ExplainLabState_OnlineErrorFallback(t *testing.T) {
 	if res.FromLLM || res.FallbackReason == "" {
 		t.Fatalf("expected fallback on HTTP 500, got %+v", res)
 	}
-	if !strings.Contains(res.Text, "実測:") || !strings.Contains(res.Text, "RMSE=0.85mm") || !strings.Contains(res.Text, "straps=S03,S07") {
+	if !strings.Contains(res.Text, "モデル推定値:") || !strings.Contains(res.Text, "RMSE=0.85mm") || !strings.Contains(res.Text, "straps=S03,S07") {
 		t.Fatalf("unexpected offline summary:\n%s", res.Text)
 	}
 }
@@ -607,7 +696,7 @@ func TestClient_ExplainLabState_OfflineFallbacks(t *testing.T) {
 		snapNoFEM.HasFEM = false
 		snapNoFEM.TopStraps = nil
 		res := c.ExplainLabState(t.Context(), "zzzunrelatedquery999", snapNoFEM)
-		if !strings.Contains(res.Text, "実測:") || strings.Contains(res.Text, "RMSE=") || !strings.Contains(res.Text, "該当する RAG セクションなし") {
+		if !strings.Contains(res.Text, "モデル推定値:") || strings.Contains(res.Text, "RMSE=") || !strings.Contains(res.Text, "該当する RAG セクションなし") {
 			t.Fatalf("unexpected no-match offline text:\n%s", res.Text)
 		}
 	})
@@ -677,6 +766,27 @@ func TestResolveLabCommand_PreservesExplainAndNegation(t *testing.T) {
 	})
 }
 
+func assertOfflineLocalizedExplains(t *testing.T, interpSnap LabSnapshot) {
+	t.Helper()
+	var c *Client
+	jaInterp := c.ExplainLabStateWithLang(t.Context(), "zzzunrelatedquery999", interpSnap, "ja")
+	if !strings.Contains(jaInterp.Text, "補間推定:") || strings.Contains(jaInterp.Text, "モデル推定値:") || strings.Contains(jaInterp.Text, "実測:") {
+		t.Fatalf("expected JA interp prefix without モデル推定値:/実測:, got:\n%s", jaInterp.Text)
+	}
+	enInterp := c.ExplainLabStateWithLang(t.Context(), "zzzunrelatedquery999", interpSnap, "en")
+	if !strings.Contains(enInterp.Text, "Interpolated estimate (400–534.21 mL, not FEM-verified):") || !strings.Contains(enInterp.Text, "No matching RAG card.") {
+		t.Fatalf("unexpected EN interp explain:\n%s", enInterp.Text)
+	}
+	enDiscrete := c.ExplainLabStateWithLang(t.Context(), "zzzunrelatedquery999", sampleLabSnapshot(), "en")
+	if !strings.Contains(enDiscrete.Text, "Model estimate:") || !strings.Contains(enDiscrete.Text, "No matching RAG card.") {
+		t.Fatalf("unexpected EN discrete explain:\n%s", enDiscrete.Text)
+	}
+	enKnow := c.ExplainKnowledgeWithLang(t.Context(), "zzzunrelatedquery999", "en")
+	if enKnow.Text != "No matching RAG card." {
+		t.Fatalf("unexpected EN no-match knowledge: %q", enKnow.Text)
+	}
+}
+
 func TestLabSnapshotCompactJSONAndLocalizedExplains(t *testing.T) {
 	t.Parallel()
 	interpSnap := sampleLabSnapshot()
@@ -692,27 +802,11 @@ func TestLabSnapshotCompactJSONAndLocalizedExplains(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded["interp_lo_ml"] != 400.0 || decoded["interp_hi_ml"] != 534.21 || decoded["evidence"] != "INTERPOLATED" {
+	if decoded["interp_lo_ml"] != 400.0 || decoded["interp_hi_ml"] != 534.21 || decoded["evidence"] != string(physics.EvidenceInterpolated) {
 		t.Fatalf("unexpected interp CompactJSON: %s", raw)
 	}
 
-	var c *Client
-	jaInterp := c.ExplainLabStateWithLang(t.Context(), "zzzunrelatedquery999", interpSnap, "ja")
-	if !strings.Contains(jaInterp.Text, "補間推定:") || strings.Contains(jaInterp.Text, "実測:") {
-		t.Fatalf("expected JA interp prefix without 実測:, got:\n%s", jaInterp.Text)
-	}
-	enInterp := c.ExplainLabStateWithLang(t.Context(), "zzzunrelatedquery999", interpSnap, "en")
-	if !strings.Contains(enInterp.Text, "Interpolated estimate (400–534.21 mL, not FEM-verified):") || !strings.Contains(enInterp.Text, "No matching RAG card.") {
-		t.Fatalf("unexpected EN interp explain:\n%s", enInterp.Text)
-	}
-	enDiscrete := c.ExplainLabStateWithLang(t.Context(), "zzzunrelatedquery999", sampleLabSnapshot(), "en")
-	if !strings.Contains(enDiscrete.Text, "Model estimate:") || !strings.Contains(enDiscrete.Text, "No matching RAG card.") {
-		t.Fatalf("unexpected EN discrete explain:\n%s", enDiscrete.Text)
-	}
-	enKnow := c.ExplainKnowledgeWithLang(t.Context(), "zzzunrelatedquery999", "en")
-	if enKnow.Text != "No matching RAG card." {
-		t.Fatalf("unexpected EN no-match knowledge: %q", enKnow.Text)
-	}
+	assertOfflineLocalizedExplains(t, interpSnap)
 
 	var captured chatReq
 	srv := newLabCmdMockServer(t, "Concise English explanation.", "", &captured)
@@ -720,5 +814,314 @@ func TestLabSnapshotCompactJSONAndLocalizedExplains(t *testing.T) {
 	onlineEN := NewClient(srv.URL).ExplainLabStateWithLang(t.Context(), "explain strap", sampleLabSnapshot(), "en")
 	if !onlineEN.FromLLM || captured.Messages[0].Content != LabExplainSystemPromptEN || !strings.HasPrefix(captured.Messages[1].Content, "Question:") {
 		t.Fatalf("expected EN online prompt, got sys=%q user=%q", captured.Messages[0].Content, captured.Messages[1].Content)
+	}
+	assertVerifiedHeader(t, onlineEN.Text)
+}
+
+func assertVerifiedHeader(t *testing.T, text string) {
+	t.Helper()
+	if !strings.Contains(text, "[Verified]") || !strings.Contains(text, "FEM") {
+		t.Fatalf("expected verified header in EN explain:\n%s", text)
+	}
+}
+
+func TestExplainLabStateGroundedFallback(t *testing.T) {
+	t.Parallel()
+	const interpEv = string(physics.EvidenceInterpolated)
+	interpSnap := sampleLabSnapshot()
+	interpSnap.VolumeML = 500
+	interpSnap.Evidence = physics.EvidenceInterpolated
+	interpSnap.Interpolated = true
+	interpSnap.InterpLoML = 400
+	interpSnap.InterpHiML = 534.21
+	interpSnap.HasFEM = false
+
+	badSrv := newLabCmdMockServer(t, "根拠レベルは FEM で condition=sports です。片片片", "", nil)
+	defer badSrv.Close()
+	fbJA := NewClient(badSrv.URL).ExplainLabStateWithLang(t.Context(), "解説して", interpSnap, "ja")
+	if fbJA.FromLLM || !strings.Contains(fbJA.FallbackReason, "guard:") || !strings.Contains(fbJA.Text, interpEv) || !strings.Contains(fbJA.Text, "人体での直接実測ではありません") {
+		t.Fatalf("expected grounded fallback JA, got %+v", fbJA)
+	}
+	fbEN := NewClient(badSrv.URL).ExplainLabStateWithLang(t.Context(), "explain", interpSnap, "en")
+	if fbEN.FromLLM || !strings.Contains(fbEN.FallbackReason, "guard:") || !strings.Contains(fbEN.Text, interpEv) || !strings.Contains(fbEN.Text, "not a direct human measurement") {
+		t.Fatalf("expected grounded fallback EN, got %+v", fbEN)
+	}
+
+	// English offline knowledge returns an English summary for matched cards.
+	var nilClient *Client
+	enCard := nilClient.ExplainKnowledgeWithLang(t.Context(), "Scurr 2009", "en")
+	if !strings.Contains(enCard.Text, "Scurr et al. (2009") || !strings.Contains(enCard.Text, "figure-of-eight") {
+		t.Fatalf("expected English summary for Scurr 2009, got:\n%s", enCard.Text)
+	}
+}
+
+func TestExplainNumericMismatchAndEnglishKnowledgeFallback(t *testing.T) {
+	t.Parallel()
+	interpSnap := sampleLabSnapshot()
+	interpSnap.VolumeML = 500
+	interpSnap.Evidence = physics.EvidenceInterpolated
+	interpSnap.Interpolated = true
+	interpSnap.InterpLoML = 400
+	interpSnap.InterpHiML = 534.21
+	interpSnap.HasFEM = false
+
+	// Hallucinated mm number must fail validateGroundedAnswer even when evidence label is correct.
+	numSrv := newLabCmdMockServer(t, "Evidence is INTERPOLATED and peak-to-peak is 12.3 mm.", "", nil)
+	defer numSrv.Close()
+	fbNum := NewClient(numSrv.URL).ExplainLabStateWithLang(t.Context(), "explain", interpSnap, "en")
+	if fbNum.FromLLM || !strings.Contains(fbNum.FallbackReason, "numeric mismatch") {
+		t.Fatalf("expected numeric mismatch guard fallback, got %+v", fbNum)
+	}
+
+	// Japanese output from JP-tuned model under --lang en falls back to English encyclopedia summary.
+	jpSrv := newLabCmdMockServer(t, "スポーツブラ走行の弱点は対FEM差であり揺れ抑制率ではありません。", "", nil)
+	defer jpSrv.Close()
+	enFallback := NewClient(jpSrv.URL).ExplainKnowledgeWithLang(t.Context(), "Does a sports bra reduce motion by 39%?", "en")
+	if enFallback.FromLLM || !strings.Contains(enFallback.Text, "-38.7%") || !strings.Contains(enFallback.Text, "NOT the bra's motion-reduction rate") {
+		t.Fatalf("expected English encyclopedia fallback on JP model output, got %+v", enFallback)
+	}
+}
+
+func TestParseLabCommandFallback_ModeEdgeCases(t *testing.T) {
+	t.Parallel()
+	assertFallbackCases(t, []fallbackCase{
+		// Concept questions must stay IntentExplain without setting Mode or Lens.
+		{name: "concept_jp_toha", query: "自由揺れとは？", want: LabCommand{Intent: IntentExplain}},
+		{name: "concept_jp_ttenani", query: "自由揺れって何？", want: LabCommand{Intent: IntentExplain}},
+		{name: "concept_jp_diff", query: "自由揺れと比較モードの違いは？", want: LabCommand{Intent: IntentExplain}},
+		{name: "concept_en_what_is", query: "What is free sway?", want: LabCommand{Intent: IntentExplain}},
+		{name: "concept_en_diff", query: "What is the difference between free sway and compare mode?", want: LabCommand{Intent: IntentExplain}},
+		// Exit / destination phrases must return LabModeCompare without seek=pause or LensGarment.
+		{name: "exit_jp_from_free_to_cmp", query: "自由揺れから比較モードに戻して", want: LabCommand{Intent: IntentControl, Mode: LabModeCompare}},
+		{name: "exit_en_from_free_to_cmp", query: "switch from free sway to compare mode", want: LabCommand{Intent: IntentControl, Mode: LabModeCompare}},
+		{name: "exit_jp_yamete", query: "自由揺れをやめて", want: LabCommand{Intent: IntentControl, Mode: LabModeCompare}},
+		{name: "exit_jp_shuryo", query: "自由揺れを終了", want: LabCommand{Intent: IntentControl, Mode: LabModeCompare}},
+		{name: "exit_en_exit", query: "exit free sway", want: LabCommand{Intent: IntentControl, Mode: LabModeCompare}},
+		{name: "exit_en_leave", query: "leave free sway", want: LabCommand{Intent: IntentControl, Mode: LabModeCompare}},
+		{name: "exit_en_stop", query: "stop free sway", want: LabCommand{Intent: IntentControl, Mode: LabModeCompare}},
+		// Header label phrasing.
+		{name: "hdr_jp_cmp_nishite", query: "比較にして", want: LabCommand{Intent: IntentControl, Mode: LabModeCompare}},
+		{name: "hdr_jp_cmp_kirikae", query: "比較に切り替えて", want: LabCommand{Intent: IntentControl, Mode: LabModeCompare}},
+		{name: "hdr_en_switch_cmp", query: "switch to compare", want: LabCommand{Intent: IntentControl, Mode: LabModeCompare}},
+		{name: "hdr_en_switch_free", query: "switch to free", want: LabCommand{Intent: IntentControl, Mode: LabModeFree}},
+		// Free-mode sanitization clears unsupported fields.
+		{name: "free_strips_compare_only_fields", query: "自由揺れでダンスの位相図を上死点で", want: LabCommand{Intent: IntentControl, Mode: LabModeFree}},
+	})
+}
+
+func TestResolveLabCommand_ModeEnrichAndSanitize(t *testing.T) {
+	t.Parallel()
+	t.Run("free_sway_interp_volume_preserved_on_explain_llm", func(t *testing.T) {
+		t.Parallel()
+		srv := newLabCmdMockServer(t, `{"intent":"explain","volume_ml":0,"condition":"","motion":"","view":"","strap":"","seek":""}`, "", nil)
+		defer srv.Close()
+		res := NewClient(srv.URL).ResolveLabCommand(t.Context(), "自由揺れで500mLにして")
+		if !res.FromLLM || res.Command.Intent != IntentControl || res.Command.Mode != LabModeFree || res.Command.VolumeML != 500 {
+			t.Fatalf("expected IntentControl Mode=free VolumeML=500, got %+v", res)
+		}
+	})
+
+	t.Run("free_sway_clears_unsupported_llm_fields", func(t *testing.T) {
+		t.Parallel()
+		srv := newLabCmdMockServer(t, `{"intent":"control","volume_ml":0,"condition":"","motion":"run_fitted","view":"phase","strap":"","seek":"min"}`, "", nil)
+		defer srv.Close()
+		res := NewClient(srv.URL).ResolveLabCommand(t.Context(), "自由揺れモードにして")
+		if !res.FromLLM || res.Command.Mode != LabModeFree || res.Command.Motion != "" || res.Command.View != "" || res.Command.Seek != "" || res.Command.Lens != "" {
+			t.Fatalf("expected unsupported free-sway fields cleared, got %+v", res)
+		}
+	})
+
+	t.Run("stop_free_sway_clears_hallucinated_pause", func(t *testing.T) {
+		t.Parallel()
+		srv := newLabCmdMockServer(t, `{"intent":"control","volume_ml":0,"condition":"","motion":"","view":"","strap":"","seek":"pause"}`, "", nil)
+		defer srv.Close()
+		res := NewClient(srv.URL).ResolveLabCommand(t.Context(), "stop free sway")
+		if !res.FromLLM || res.Command.Mode != LabModeCompare || res.Command.Seek != "" || res.Command.Lens != "" {
+			t.Fatalf("expected Mode=compare Seek=\"\" Lens=\"\", got %+v", res)
+		}
+	})
+}
+
+func TestResolveLabCommand_DropsHallucinatedVolume(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		query    string
+		llmReply string
+		wantVol  float64
+		wantLens string
+		wantInt  string
+		wantCond string
+		wantMot  string
+	}{
+		{
+			name:     "fps_compare_with_lens_clears_volume",
+			query:    "30fpsと比べて",
+			llmReply: `{"intent":"both","volume_ml":300,"condition":"","motion":"","view":"","strap":"","seek":"","lens":"fps"}`,
+			wantLens: LabLensFPS,
+			wantInt:  IntentBoth,
+		},
+		{
+			name:     "fps_compare_without_lens_enriches_and_clears_volume",
+			query:    "30fpsと比べて",
+			llmReply: `{"intent":"both","volume_ml":300,"condition":"","motion":"","view":"","strap":"","seek":""}`,
+			wantLens: LabLensFPS,
+			wantInt:  IntentBoth,
+		},
+		{
+			name:     "sports_bra_compare_clears_volume",
+			query:    "スポーツブラに替えて比較して",
+			llmReply: `{"intent":"both","volume_ml":300,"condition":"sports","motion":"","view":"","strap":"","seek":""}`,
+			wantLens: LabLensGarment,
+			wantInt:  IntentBoth,
+		},
+		{
+			name:     "preset_sports_weakness_keeps_400",
+			query:    "スポブラ走行の-39%を見せて",
+			llmReply: `{"intent":"both","volume_ml":300,"condition":"sports","motion":"","view":"","strap":"","seek":""}`,
+			wantVol:  400,
+			wantLens: LabLensAblation,
+			wantInt:  IntentBoth,
+			wantCond: physics.CondSports,
+			wantMot:  string(physics.MotionRunUnseen),
+		},
+		{
+			name:     "explicit_500ml_preserved",
+			query:    "500mLにして",
+			llmReply: `{"intent":"control","volume_ml":400,"condition":"","motion":"","view":"","strap":"","seek":""}`,
+			wantVol:  500,
+			wantInt:  IntentControl,
+		},
+		{
+			name:     "explicit_discrete_400ml_preserved",
+			query:    "400mLにして",
+			llmReply: `{"intent":"control","volume_ml":300,"condition":"","motion":"","view":"","strap":"","seek":""}`,
+			wantVol:  400,
+			wantInt:  IntentControl,
+		},
+		{
+			name:     "explicit_discrete_743_54ml_preserved",
+			query:    "743.54mLにして",
+			llmReply: `{"intent":"control","volume_ml":400,"condition":"","motion":"","view":"","strap":"","seek":""}`,
+			wantVol:  743.54,
+			wantInt:  IntentControl,
+		},
+		{
+			name:     "free_sway_discrete_400ml_preserved",
+			query:    "自由揺れで400mLにして",
+			llmReply: `{"intent":"control","volume_ml":300,"condition":"","motion":"","view":"","strap":"","seek":""}`,
+			wantVol:  400,
+			wantInt:  IntentControl,
+		},
+		{
+			name:     "negation_clears_hallucinated_volume",
+			query:    "体積を変えないで説明して",
+			llmReply: `{"intent":"explain","volume_ml":300,"condition":"","motion":"","view":"","strap":"","seek":""}`,
+			wantInt:  IntentExplain,
+		},
+		{
+			name:     "negation_400ml_preserved_explain",
+			query:    "400mLに変更しないで",
+			llmReply: `{"intent":"explain","volume_ml":300,"condition":"","motion":"","view":"","strap":"","seek":""}`,
+			wantInt:  IntentExplain,
+		},
+		{
+			name:     "explain_400ml_untouched",
+			query:    "400mLとは？",
+			llmReply: `{"intent":"explain","volume_ml":0,"condition":"","motion":"","view":"","strap":"","seek":""}`,
+			wantInt:  IntentExplain,
+		},
+		{
+			name:     "compare_400_and_743_54_untouched",
+			query:    "400mLと743.54mLの違いは？",
+			llmReply: `{"intent":"explain","volume_ml":0,"condition":"","motion":"","view":"","strap":"","seek":""}`,
+			wantInt:  IntentExplain,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := newLabCmdMockServer(t, tc.llmReply, "", nil)
+			defer srv.Close()
+			res := NewClient(srv.URL).ResolveLabCommand(t.Context(), tc.query)
+			cmd := res.Command
+			if !res.FromLLM || cmd.VolumeML != tc.wantVol || cmd.Lens != tc.wantLens || cmd.Intent != tc.wantInt {
+				t.Fatalf("unexpected cmd %+v (want vol=%g lens=%q intent=%q)", res, tc.wantVol, tc.wantLens, tc.wantInt)
+			}
+			if tc.wantCond != "" && cmd.Condition != tc.wantCond {
+				t.Fatalf("Condition = %q, want %q", cmd.Condition, tc.wantCond)
+			}
+			if tc.wantMot != "" && cmd.Motion != tc.wantMot {
+				t.Fatalf("Motion = %q, want %q", cmd.Motion, tc.wantMot)
+			}
+		})
+	}
+}
+
+func TestParseLabCommandFallback_NoBraVariants(t *testing.T) {
+	t.Parallel()
+	assertFallbackCases(t, []fallbackCase{
+		{name: "nobura_500", query: "500mL ノーブラ 走行", want: LabCommand{Intent: IntentControl, VolumeML: 500, Condition: physics.CondNone, Motion: string(physics.MotionRunFitted)}},
+		{name: "branashi_500", query: "500mL ブラなし 走行", want: LabCommand{Intent: IntentControl, VolumeML: 500, Condition: physics.CondNone, Motion: string(physics.MotionRunFitted)}},
+		{name: "without_bra_500", query: "500mL without bra run", want: LabCommand{Intent: IntentControl, VolumeML: 500, Condition: physics.CondNone, Motion: string(physics.MotionRunFitted)}},
+		{name: "none_500", query: "500mL none run", want: LabCommand{Intent: IntentControl, VolumeML: 500, Condition: physics.CondNone, Motion: string(physics.MotionRunFitted)}},
+	})
+}
+
+func assertFreeSwayConceptAnswer(t *testing.T, lang, text string) {
+	t.Helper()
+	wantTerms := []string{"60Hz", "仮想外力", "胸郭駆動", "局所接触 FEM ではありません", "比較モード"}
+	if lang == "en" {
+		wantTerms = []string{"60 Hz", "virtual external forces", "thorax-drive", "NOT local contact FEM", "Compare mode"}
+	}
+	for _, w := range wantTerms {
+		if !strings.Contains(text, w) {
+			t.Fatalf("%s free sway concept answer missing %q:\n%s", lang, w, text)
+		}
+	}
+	if lang == "en" && isMostlyJapanese(text) {
+		t.Fatalf("EN free sway concept answer leaked Japanese:\n%s", text)
+	}
+	if strings.Contains(text, "743.54") || strings.Contains(text, "0.85") {
+		t.Fatalf("free sway concept answer leaked compare FEM metrics:\n%s", text)
+	}
+}
+
+func TestFreeSwayConceptAnswersAndJSONFragmentGuard(t *testing.T) {
+	t.Parallel()
+	// Online mock LLM attempting to switch mode or return stale FEM text must be bypassed cleanly.
+	srv := newLabCmdMockServer(t, `{"intent":"control","volume_ml":300,"condition":"sports","motion":"dance","view":"mesh","strap":"","seek":""}`, "", nil)
+	defer srv.Close()
+	c := NewClient(srv.URL)
+	for _, tc := range []struct{ q, lang string }{
+		{"自由揺れとは？", "ja"},
+		{"自由揺れと比較モードの違いは？", "ja"},
+		{"What is free sway?", "en"},
+	} {
+		if !IsFreeSwayConceptQuery(tc.q) {
+			t.Fatalf("expected IsFreeSwayConceptQuery(%q) = true", tc.q)
+		}
+		cmdRes := c.ResolveLabCommand(t.Context(), tc.q)
+		if cmdRes.Command.Intent != IntentExplain || cmdRes.Command.HasControl() {
+			t.Fatalf("concept query %q mutated command: %+v", tc.q, cmdRes.Command)
+		}
+		exp := c.ExplainLabStateWithLang(t.Context(), tc.q, sampleLabSnapshot(), tc.lang)
+		assertFreeSwayConceptAnswer(t, tc.lang, exp.Text)
+	}
+
+	// Leaked JSON fragment from LLM falls back to deterministic summary.
+	jsonSrv := newLabCmdMockServer(t, `30fps縮小・run_fitted・view":"","strap":"","seek":""}`, "", nil)
+	defer jsonSrv.Close()
+	fb := NewClient(jsonSrv.URL).ExplainLabStateWithLang(t.Context(), "解説して", sampleLabSnapshot(), "ja")
+	if fb.FromLLM || !strings.Contains(fb.FallbackReason, "guard:") || !strings.Contains(fb.Text, "[確定値]") {
+		t.Fatalf("expected leaked JSON fragment fallback, got %+v", fb)
+	}
+
+	// Out-of-range AI value from LLM falls back to deterministic summary.
+	aiSrv := newLabCmdMockServer(t, "非対称度は AI=+1.130 となります。", "", nil)
+	defer aiSrv.Close()
+	fbAI := NewClient(aiSrv.URL).ExplainLabStateWithLang(t.Context(), "解説して", sampleLabSnapshot(), "ja")
+	if fbAI.FromLLM || !strings.Contains(fbAI.FallbackReason, "AI out of physical range") || !strings.Contains(fbAI.Text, "[確定値]") {
+		t.Fatalf("expected out-of-range AI fallback, got %+v", fbAI)
 	}
 }

@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -22,7 +23,7 @@ const (
 	colorInfo   = "117"
 
 	wideThreshold     = 110
-	labFixedChrome    = 5  // header + divider + bottom divider + input + footer
+	labFixedChrome    = 5  // header + control bar + bottom divider + input + footer
 	labPaneFixed      = 10 // subheader + colHeader + 3 metrics + divider + 4 bottom rows
 	ptMapExtraRows    = 6
 	noFEMNote         = "この条件には FEM の参照データがないため、モデルどうしを比べています。"
@@ -32,6 +33,54 @@ const (
 	labelModelCompare = "モデル比較"
 	hintTipOrbit      = "先端N3の軌跡"
 )
+
+var aiSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+func (m *LabModel) formatAILoadingStatus() string {
+	msg := m.aiStatus
+	if msg == "" {
+		msg = m.tr("AI: 回答を作成中…", "AI: Generating response...")
+	}
+	var elapsed time.Duration
+	if !m.aiStartedAt.IsZero() {
+		elapsed = max(0, time.Since(m.aiStartedAt))
+	}
+	frame := aiSpinnerFrames[int(elapsed/(100*time.Millisecond))%len(aiSpinnerFrames)]
+	return fmt.Sprintf("%s %s (%ds)", frame, msg, int(elapsed/time.Second))
+}
+
+func stripExampleBullet(s string) string {
+	trimmed := strings.TrimSpace(s)
+	trimmed = strings.TrimPrefix(trimmed, "・")
+	trimmed = strings.TrimPrefix(trimmed, "- ")
+	return strings.TrimSpace(trimmed)
+}
+
+func (m *LabModel) wideExampleAt(w, h, x, y int) (string, bool) {
+	if w < wideThreshold || y < 2 || y >= h-3 {
+		return "", false
+	}
+	leftW, rightW := m.widePaneWidths(w)
+	rightX0 := leftW + 3
+	if x < rightX0 || x >= rightX0+rightW {
+		return "", false
+	}
+	bodyH := max(6, h-labFixedChrome)
+	plan := m.rightPanePlan(rightW, bodyH)
+	if len(plan.exampleLines) == 0 {
+		return "", false
+	}
+	exStartBodyRow := 2 + plan.aiAreaH
+	if len(plan.legendLines) > 0 {
+		exStartBodyRow += 2 + len(plan.legendLines)
+	}
+	exStartBodyRow += 2
+	idx := (y - 2) - exStartBodyRow
+	if idx < 0 || idx >= len(plan.exampleLines) {
+		return "", false
+	}
+	return stripExampleBullet(plan.exampleLines[idx]), true
+}
 
 func runeDisplayWidth(r rune) int {
 	if r >= 0x20 && r <= 0x7e {
@@ -152,52 +201,9 @@ func labStrapLabel(mode physics.StrapMode) string {
 	}
 }
 
-func (m *LabModel) renderHeaderLine(w int) string {
-	volStr := physics.FormatVolume(m.active.VolumeML) + " mL"
-	condStr := m.condLabel(m.active.Condition)
-	motStr := m.motionLabel(m.active.Motion)
-
-	playSym := "▶"
-	if !m.playing {
-		playSym = "❚❚"
-	}
-	curT, durT := 0.0, 0.0
-	if len(m.active.Frames) > 0 {
-		durT = float64(len(m.active.Frames)) * m.active.DT
-		if m.cursor >= 0 && m.cursor < len(m.active.Frames) {
-			curT = m.active.Frames[m.cursor].TimeSec
-		}
-	}
-
-	compact := w < wideThreshold
-	left := fmt.Sprintf("yure  %s · %s · %s   %s x%.2f  %.2f/%.2f s",
-		volStr, condStr, motStr, playSym, labSpeeds[m.speedIdx], curT, durT)
-	if compact {
-		left = fmt.Sprintf("yure %smL·%s·%s %s x%.2f %.2f/%.2fs",
-			physics.FormatVolume(m.active.VolumeML), condStr, motStr, playSym, labSpeeds[m.speedIdx], curT, durT)
-	}
-
-	evText, evColor := m.evidenceStatusText(compact)
-	right := m.styleLine(evColor, evText)
-	if m.parts != physics.DefaultParts() {
-		badge := m.tr("部品を変更中", "Modified")
-		if compact {
-			badge = m.tr("改造中", "Mod")
-		}
-		right = m.styleLine(colorInfo, "["+badge+"]") + " " + right
-	}
-
-	rightW := lipgloss.Width(right)
-	maxLeftW := max(8, w-rightW-2)
-	if lipgloss.Width(left) > maxLeftW {
-		left = truncateLine(left, maxLeftW)
-	}
-	gap := max(1, w-lipgloss.Width(left)-rightW)
-	return left + strings.Repeat(" ", gap) + right
-}
-
 func (m *LabModel) hasActiveFEM() bool {
-	return m.active != nil && len(m.active.FEMMM) > 0
+	ref, _ := m.compareRefTraceAndParts()
+	return ref != nil && len(ref.FEMMM) > 0
 }
 
 func (m *LabModel) useTwoColumnNoFEM() bool {
@@ -548,10 +554,11 @@ func (m *LabModel) renderWideSummaryLine(leftW int) string {
 }
 
 func (m *LabModel) renderPtMapRows(width int) []string {
-	if !m.showPtMap || m.active == nil || m.cursor >= len(m.active.Frames) {
+	tr := m.stripTrace()
+	if !m.showPtMap || tr == nil || m.cursor >= len(tr.Frames) {
 		return nil
 	}
-	raw := strings.TrimSuffix(render.PointMap19(m.active.Frames[m.cursor], m.useColor), "\n")
+	raw := strings.TrimSuffix(render.PointMap19(tr.Frames[m.cursor], m.useColor), "\n")
 	lines := strings.Split(raw, "\n")
 	out := make([]string, 0, ptMapExtraRows)
 	for _, line := range lines {
@@ -595,7 +602,7 @@ func (m *LabModel) renderWideLeftPane(leftW, bodyH int, withSummary bool) []stri
 	}
 	rows = append(rows, m.styleLine(colorBorder, strings.Repeat("─", leftW)))
 
-	strips := render.LabStripsWithLabels(m.active, leftW, m.cursor, m.useColor, m.labStripLabels(true))
+	strips := render.LabStripsWithLabels(m.stripTrace(), leftW, m.cursor, m.useColor, m.labStripLabels(true))
 	for _, line := range strips {
 		rows = append(rows, padStyledRight(line, leftW))
 	}
@@ -798,7 +805,12 @@ func (m *LabModel) aiVisibleLines() (visibleLines int, wrapW int) {
 	bodyH := max(6, h-labFixedChrome)
 	if w >= wideThreshold {
 		_, rightW := m.widePaneWidths(w)
-		aiAreaH := m.rightPanePlan(rightW, bodyH).aiAreaH
+		var aiAreaH int
+		if m.mode == modeFreeSway {
+			aiAreaH = m.freeRightPanePlan(bodyH).aiAreaH
+		} else {
+			aiAreaH = m.rightPanePlan(rightW, bodyH).aiAreaH
+		}
 		// Reserve 1 line inside aiArea for status/source header.
 		return max(1, aiAreaH-1), max(12, rightW-1)
 	}
@@ -824,7 +836,8 @@ func (m *LabModel) scrollAI(delta int) {
 }
 
 func (m *LabModel) interpHintColor() string {
-	if m.active != nil && m.active.IsDoubtful() {
+	ref, _ := m.compareRefTraceAndParts()
+	if m.compareRefIsDoubtful(ref) {
 		return colorDanger
 	}
 	return colorInterp
@@ -840,6 +853,14 @@ func (m *LabModel) appendWrappedStyled(out []string, text, color string, rightW 
 func (m *LabModel) renderRightDefaultContent(rightW, aiAreaH int) []string {
 	out := make([]string, 0, aiAreaH)
 	out = append(out, m.styleLine(colorMuted, padRightPlain(m.tr("下の入力欄から質問や操作ができます。", "Use the input bar below to ask."), rightW)))
+	if m.mode == modeFreeSway {
+		if aiAreaH >= 4 {
+			out = append(out, "")
+			hint := m.tr("「比較モードに戻して」「ダンスにして」などの指示も送れます。", "Ask physics questions or say 'compare mode' / 'dance'.")
+			out = m.appendWrappedStyled(out, hint, colorMuted, rightW)
+		}
+		return out
+	}
 	isInterp := m.active != nil && m.active.Interpolated
 	if m.useTwoColumnNoFEM() {
 		if aiAreaH >= 6 {
@@ -865,6 +886,43 @@ func (m *LabModel) renderRightDefaultContent(rightW, aiAreaH int) []string {
 	return out
 }
 
+func compactAITitle(title string) string {
+	switch {
+	case strings.Contains(title, "OFFLINE"):
+		return "Offline RAG"
+	case strings.Contains(title, "LLM"):
+		return "AI (LLM)"
+	default:
+		return "AI"
+	}
+}
+
+func formatScrollHeader(title, hint string, maxW int) string {
+	if hint == "" {
+		return truncateLine(title, maxW)
+	}
+	full := title + " " + hint
+	if lipgloss.Width(full) <= maxW {
+		return full
+	}
+	shortTitle := compactAITitle(title)
+	hintW := lipgloss.Width(hint)
+	if hintW >= maxW {
+		return truncateLine(hint, maxW)
+	}
+	availTitle := maxW - hintW - 1
+	if availTitle <= 0 {
+		return hint
+	}
+	if lipgloss.Width(shortTitle) > availTitle {
+		shortTitle = truncateLine(shortTitle, availTitle)
+	}
+	if shortTitle == "" {
+		return hint
+	}
+	return shortTitle + " " + hint
+}
+
 func (m *LabModel) renderRightOpenAI(rightW, aiAreaH int) []string {
 	title := m.aiTitle
 	if title == "" {
@@ -876,7 +934,8 @@ func (m *LabModel) renderRightOpenAI(rightW, aiAreaH int) []string {
 	off := min(m.aiScroll, maxOff)
 	hdr := title
 	if maxOff > 0 {
-		hdr = fmt.Sprintf("%s (%d/%d PgUp/PgDn)", title, off+1, len(wrapped))
+		hint := fmt.Sprintf("%d/%d · PgUp/PgDn", off+1, len(wrapped))
+		hdr = formatScrollHeader(title, hint, rightW)
 	}
 	out := make([]string, 0, aiAreaH)
 	out = append(out, m.styleLine(colorAccent, padRightPlain(hdr, rightW)))
@@ -891,10 +950,7 @@ func (m *LabModel) renderRightAIContent(rightW, aiAreaH int) []string {
 	var out []string
 	switch {
 	case m.aiLoading:
-		msg := m.aiStatus
-		if msg == "" {
-			msg = m.tr("AI: 回答を作成中…", "AI: Generating response...")
-		}
+		msg := m.formatAILoadingStatus()
 		out = []string{
 			m.styleLine(colorInfo, padRightPlain(msg, rightW)),
 			m.styleLine(colorMuted, padRightPlain(m.tr("Esc でキャンセルできます。", "Press Esc to cancel."), rightW)),
@@ -995,10 +1051,7 @@ func (m *LabModel) renderNarrowGuideColumn(guideW, totalRows int) []string {
 func (m *LabModel) renderNarrowBottomAI(w int) []string {
 	rows := make([]string, 4)
 	if m.aiLoading {
-		msg := m.aiStatus
-		if msg == "" {
-			msg = m.tr("AI: 回答を作成中…", "AI: Generating response...")
-		}
+		msg := m.formatAILoadingStatus()
 		rows[0] = m.styleLine(colorInfo, padRightPlain(m.tr("AI の回答  Esc キャンセル", "AI Response  Esc Cancel"), w))
 		rows[1] = m.styleLine(colorText, padRightPlain("  "+msg, w))
 		rows[2] = strings.Repeat(" ", w)
@@ -1011,7 +1064,9 @@ func (m *LabModel) renderNarrowBottomAI(w int) []string {
 	off := min(m.aiScroll, maxOff)
 	hdr := m.tr("AI の回答  Esc 閉じる  PgUp/PgDn 続き", "AI Response  Esc Close  PgUp/PgDn Scroll")
 	if maxOff > 0 {
-		hdr = fmt.Sprintf("%s (%d/%d)", hdr, off+1, len(wrapped))
+		base := m.tr("AI の回答", "AI Response")
+		hint := m.tr(fmt.Sprintf("Esc 閉じる %d/%d · PgUp/PgDn", off+1, len(wrapped)), fmt.Sprintf("Esc Close %d/%d · PgUp/PgDn", off+1, len(wrapped)))
+		hdr = formatScrollHeader(base, hint, w)
 	}
 	rows[0] = m.styleLine(colorAccent, padRightPlain(hdr, w))
 	for i := range 3 {
@@ -1064,7 +1119,7 @@ func (m *LabModel) renderNarrowBody(w, bodyH int) []string {
 	if m.aiLoading || m.aiPanelOpen {
 		rows = append(rows, m.renderNarrowBottomAI(w)...)
 	} else {
-		for _, line := range render.LabStripsWithLabels(m.active, w, m.cursor, m.useColor, m.labStripLabels(false)) {
+		for _, line := range render.LabStripsWithLabels(m.stripTrace(), w, m.cursor, m.useColor, m.labStripLabels(false)) {
 			rows = append(rows, padStyledRight(line, w))
 		}
 	}
@@ -1087,20 +1142,23 @@ func (m *LabModel) renderBottomDivider(w int) string {
 		}
 		return m.styleLine(colorBorder, "──") + m.styleLine(msgColor, msg) + m.styleLine(colorBorder, strings.Repeat("─", fill))
 	}
-	if m.pinned != nil && m.active != nil {
-		aMax, aMin, _ := m.active.TipRangeMM()
-		aAI := physics.AsymmetryIndex(aMax, aMin)
-		aRMSE, hasFEM := m.active.RMSE19MM()
-		delta := fmt.Sprintf(
-			m.tr(" PIN Δ上=%+.1f Δ下=%+.1f Δ非対称=%+.3f", " PIN dUp=%+.1f dDown=%+.1f dAsym=%+.3f"),
-			aMax-m.pinned.MaxY, aMin-m.pinned.MinY, aAI-m.pinned.AI,
-		)
-		if hasFEM && m.pinned.HasFEM {
-			delta += fmt.Sprintf(m.tr(" Δ誤差=%+.2fmm", " dErr=%+.2fmm"), aRMSE-m.pinned.RMSE)
+	if m.mode == modeCompare && m.pinned != nil {
+		ref, _ := m.compareRefTraceAndParts()
+		if ref != nil {
+			aMax, aMin, _ := ref.TipRangeMM()
+			aAI := physics.AsymmetryIndex(aMax, aMin)
+			aRMSE, hasFEM := ref.RMSE19MM()
+			delta := fmt.Sprintf(
+				m.tr(" PIN Δ上=%+.1f Δ下=%+.1f Δ非対称=%+.3f", " PIN dUp=%+.1f dDown=%+.1f dAsym=%+.3f"),
+				aMax-m.pinned.MaxY, aMin-m.pinned.MinY, aAI-m.pinned.AI,
+			)
+			if hasFEM && m.pinned.HasFEM {
+				delta += fmt.Sprintf(m.tr(" Δ誤差=%+.2fmm", " dErr=%+.2fmm"), aRMSE-m.pinned.RMSE)
+			}
+			delta = truncateLine(delta+" ", max(6, w-4))
+			fill := max(0, w-2-lipgloss.Width(delta))
+			return m.styleLine(colorBorder, "──") + m.styleLine(colorWarn, delta) + m.styleLine(colorBorder, strings.Repeat("─", fill))
 		}
-		delta = truncateLine(delta+" ", max(6, w-4))
-		fill := max(0, w-2-lipgloss.Width(delta))
-		return m.styleLine(colorBorder, "──") + m.styleLine(colorWarn, delta) + m.styleLine(colorBorder, strings.Repeat("─", fill))
 	}
 	return m.styleLine(colorBorder, strings.Repeat("─", w))
 }
@@ -1141,9 +1199,14 @@ func (m *LabModel) viewLab() (string, *tea.Cursor) {
 
 	bodyH := max(6, h-labFixedChrome)
 	var body []string
-	if w >= wideThreshold {
+	switch {
+	case m.mode == modeFreeSway && w >= wideThreshold:
+		body = m.renderFreeSwayWideBody(w, bodyH)
+	case m.mode == modeFreeSway:
+		body = m.renderFreeSwayNarrowBody(w, bodyH)
+	case w >= wideThreshold:
 		body = m.renderWideBody(w, bodyH)
-	} else {
+	default:
 		body = m.renderNarrowBody(w, bodyH)
 	}
 	if h >= labFixedChrome && len(body) > h-labFixedChrome {
@@ -1152,7 +1215,7 @@ func (m *LabModel) viewLab() (string, *tea.Cursor) {
 
 	lines := make([]string, 0, len(body)+labFixedChrome)
 	lines = append(lines, m.renderHeaderLine(w))
-	lines = append(lines, m.styleLine(colorBorder, strings.Repeat("─", w)))
+	lines = append(lines, m.renderControlBar(w))
 	lines = append(lines, body...)
 	lines = append(lines, m.renderBottomDivider(w))
 	inputRow := len(lines)

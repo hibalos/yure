@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/hibalos/yure/internal/config"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
@@ -19,7 +20,9 @@ func assertNoJapaneseText(t *testing.T, label, content string) {
 		if strings.Contains(line, "言語 / Language") {
 			continue
 		}
-		for _, r := range line {
+		sanitized := strings.ReplaceAll(line, langBtnWideJAPlain, "")
+		sanitized = strings.ReplaceAll(sanitized, langBtnWideENPlain, "")
+		for _, r := range sanitized {
 			if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana) {
 				t.Fatalf("%s line %d leaked Japanese rune %q: %q", label, i, r, line)
 			}
@@ -373,4 +376,134 @@ func TestLabModel500SportsInterpDoubtAndENSplash(t *testing.T) {
 	_, eCmd := m.Update(rCmd())
 	_, _ = m.Update(eCmd())
 	assertContainsAll(t, m.View().Content, "Interpolated estimate (400–534.21 mL", "No matching RAG card.")
+}
+
+func findHeaderLangHits(t *testing.T, m *LabModel, w int) (jaHit, enHit barHit) {
+	t.Helper()
+	_, hits := m.buildHeaderBar(w)
+	for _, h := range hits {
+		switch h.action.kind {
+		case barActLangJA:
+			jaHit = h
+		case barActLangEN:
+			enHit = h
+		case barActNone, barActModeCompare, barActModeFreeSway, barActVolPrev, barActVolNext, barActCond, barActViewNext, barActMotionNext, barActSpeedNext, barActOpenSettings:
+		}
+	}
+	if jaHit.x1 <= jaHit.x0 || enHit.x1 <= enHit.x0 {
+		t.Fatalf("w=%d: missing lang hits in %+v", w, hits)
+	}
+	return jaHit, enHit
+}
+
+func TestLabModelHeaderLangButtonClickAndPersist(t *testing.T) {
+	t.Parallel()
+	for _, sz := range []struct {
+		w, h  int
+		btnJA string
+		btnEN string
+	}{
+		{w: 120, h: 34, btnJA: langBtnWideJAPlain, btnEN: langBtnWideENPlain},
+		{w: 80, h: 24, btnJA: langBtnNarrowJAPlain, btnEN: langBtnNarrowENPlain},
+	} {
+		cfgPath := filepath.Join(t.TempDir(), "yure", "config.toml")
+		m, err := NewLabModelWithOptions(LabOptions{
+			VolumeML:   physics.ReferenceVolumeML,
+			Condition:  physics.CondNone,
+			Motion:     physics.MotionRunFitted,
+			View:       render.DefaultView(),
+			Lang:       config.LangJA,
+			ConfigPath: cfgPath,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.useColor = false
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+
+		lines := assertFitsSize(t, m.View(), sz.w, sz.h)
+		jaHit, enHit := findHeaderLangHits(t, m, sz.w)
+		if !strings.HasSuffix(lines[0], sz.btnJA) {
+			t.Fatalf("%dx%d header missing suffix %q: %q", sz.w, sz.h, sz.btnJA, lines[0])
+		}
+		if gotStart := lipgloss.Width(strings.TrimSuffix(lines[0], sz.btnJA)); gotStart != jaHit.x0 || enHit.x1 != sz.w {
+			t.Fatalf("%dx%d button bounds mismatch: rendered [%d,%d), hits [%d,%d)", sz.w, sz.h, gotStart, sz.w, jaHit.x0, enHit.x1)
+		}
+
+		// Click outside button does not toggle.
+		_, _ = m.Update(tea.MouseClickMsg{X: jaHit.x0 - 1, Y: 0, Button: tea.MouseLeft})
+		if m.lang != config.LangJA {
+			t.Fatalf("%dx%d: click outside button toggled lang to %q", sz.w, sz.h, m.lang)
+		}
+
+		// Click EN button switches ja -> en and saves config.toml.
+		_, _ = m.Update(tea.MouseClickMsg{X: enHit.x0, Y: 0, Button: tea.MouseLeft})
+		linesEN := assertFitsSize(t, m.View(), sz.w, sz.h)
+		if m.lang != config.LangEN || !strings.HasSuffix(linesEN[0], sz.btnEN) {
+			t.Fatalf("%dx%d EN switch mismatch: lang=%q header=%q", sz.w, sz.h, m.lang, linesEN[0])
+		}
+		savedEN, err := config.Load(cfgPath)
+		if err != nil || savedEN.Lang != "en" {
+			t.Fatalf("%dx%d: expected saved lang=en, got %+v err=%v", sz.w, sz.h, savedEN, err)
+		}
+
+		// Color mode highlights active language with colorAccent.
+		m.useColor = true
+		if styled, _ := m.buildHeaderBar(sz.w); !strings.Contains(styled, colorAccent) {
+			t.Fatalf("%dx%d: expected active EN header to contain colorAccent (%s), got %q", sz.w, sz.h, colorAccent, styled)
+		}
+		m.useColor = false
+
+		// Click JA button switches en -> ja and saves config.toml.
+		_, _ = m.Update(tea.MouseClickMsg{X: jaHit.x0, Y: 0, Button: tea.MouseLeft})
+		savedJA, err := config.Load(cfgPath)
+		if m.lang != config.LangJA || err != nil || savedJA.Lang != "ja" {
+			t.Fatalf("%dx%d: expected saved lang=ja, got lang=%q saved=%+v err=%v", sz.w, sz.h, m.lang, savedJA, err)
+		}
+	}
+}
+
+func TestLabModelHeaderSizesNoOverflow(t *testing.T) {
+	t.Parallel()
+	for _, sz := range []struct{ w, h int }{{80, 24}, {120, 20}, {120, 34}} {
+		for _, lang := range []config.Lang{config.LangJA, config.LangEN} {
+			m, err := NewLabModelWithOptions(LabOptions{
+				VolumeML:  500,
+				Condition: physics.CondSports,
+				Motion:    physics.MotionRunFitted,
+				View:      render.DefaultView(),
+				Lang:      lang,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.useColor = false
+			m.parts.Strap = physics.StrapLinear
+			m.applyRecompute()
+			_, _ = m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+
+			for _, state := range []struct {
+				name    string
+				loading bool
+				open    bool
+			}{
+				{name: "default"},
+				{name: "loading", loading: true},
+				{name: "open", open: true},
+			} {
+				m.aiLoading = state.loading
+				m.aiPanelOpen = state.open
+				m.aiText = "test response"
+				v := m.View()
+				lines := assertFitsSize(t, v, sz.w, sz.h)
+				if len(lines) != sz.h {
+					t.Fatalf("%dx%d lang=%s %s: len(lines)=%d, want %d", sz.w, sz.h, lang, state.name, len(lines), sz.h)
+				}
+				wantBtn := m.langButtonPlain(sz.w)
+				if !strings.HasSuffix(lines[0], wantBtn) {
+					t.Fatalf("%dx%d lang=%s %s: header missing %q: %q", sz.w, sz.h, lang, state.name, wantBtn, lines[0])
+				}
+			}
+		}
+	}
 }

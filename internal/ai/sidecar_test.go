@@ -1,7 +1,9 @@
 package ai
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -105,6 +108,14 @@ func writeFakeServerWrapper(t *testing.T, mode string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS == goosWindows {
+		wrapper := filepath.Join(t.TempDir(), "llama-server.cmd")
+		script := fmt.Sprintf("@echo off\r\nset YURE_FAKE_LLAMA_HELPER=1\r\nset YURE_FAKE_LLAMA_MODE=%s\r\n\"%s\" -test.run=TestHelperFakeLlamaServer -- %%*\r\n", mode, exe)
+		if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil { //nolint:gosec // executable test wrapper script inside t.TempDir()
+			t.Fatal(err)
+		}
+		return wrapper
+	}
 	wrapper := filepath.Join(t.TempDir(), "llama-server")
 	script := fmt.Sprintf("#!/bin/sh\nYURE_FAKE_LLAMA_HELPER=1 YURE_FAKE_LLAMA_MODE=%q exec %q -test.run=TestHelperFakeLlamaServer -- \"$@\"\n", mode, exe)
 	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil { //nolint:gosec // executable test wrapper script inside t.TempDir()
@@ -177,10 +188,17 @@ func TestDefaultModelDirRespectsXDGCacheHome(t *testing.T) {
 	}
 }
 
+func isLlamaServerName(name string) bool {
+	return name == llamaServerBin || (runtime.GOOS == goosWindows && name == llamaServerExe)
+}
+
 func TestResolveLlamaServerPriority(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	makeExec := func(name string) string {
+		if runtime.GOOS == goosWindows {
+			name += ".exe"
+		}
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // test executable inside t.TempDir()
 			t.Fatal(err)
@@ -193,7 +211,7 @@ func TestResolveLlamaServerPriority(t *testing.T) {
 	fb := makeExec("fb-server")
 	noLook := func(string) (string, error) { return "", errors.New("not found") }
 	foundLook := func(name string) (string, error) {
-		if name == "llama-server" {
+		if isLlamaServerName(name) {
 			return pathBin, nil
 		}
 		return "", errors.New("not found")
@@ -216,6 +234,35 @@ func TestResolveLlamaServerPriority(t *testing.T) {
 	}
 	if _, err := resolveLlamaServerWith("", "", noLook, []string{filepath.Join(dir, "nope")}); !errors.Is(err, ErrLlamaServerNotFound) {
 		t.Fatalf("expected ErrLlamaServerNotFound, got %v", err)
+	}
+}
+
+func TestResolveLlamaServerWindows(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	winExe := touchFile(t, filepath.Join(dir, "llama.cpp", llamaServerExe), "mz")
+	nonExe := touchFile(t, filepath.Join(dir, "notes.txt"), "text")
+	pathExe := touchFile(t, filepath.Join(dir, "path", llamaServerExe), "mz")
+
+	noLook := func(string) (string, error) { return "", errors.New("not found") }
+	exeOnlyLook := func(name string) (string, error) {
+		if name == llamaServerExe {
+			return pathExe, nil
+		}
+		return "", errors.New("not found")
+	}
+
+	if got, err := resolveLlamaServerForOS("", "", goosWindows, exeOnlyLook, []string{winExe}); err != nil || got != pathExe {
+		t.Fatalf("windows lookPath(llama-server.exe): got=%q err=%v want=%q", got, err, pathExe)
+	}
+	if got, err := resolveLlamaServerForOS("", "", goosWindows, noLook, []string{winExe}); err != nil || got != winExe {
+		t.Fatalf("windows fallback: got=%q err=%v want=%q", got, err, winExe)
+	}
+	if _, err := resolveLlamaServerForOS(nonExe, "", goosWindows, noLook, nil); !errors.Is(err, ErrLlamaServerNotFound) {
+		t.Fatalf("expected .txt to be rejected as non-executable on Windows, got %v", err)
+	}
+	if _, err := resolveLlamaServerForOS("", "", goosWindows, noLook, []string{filepath.Join(dir, "missing.exe")}); !errors.Is(err, ErrLlamaServerNotFound) || !strings.Contains(err.Error(), llamaServerExe) {
+		t.Fatalf("expected Windows ErrLlamaServerNotFound mentioning %s, got %v", llamaServerExe, err)
 	}
 }
 
@@ -278,6 +325,9 @@ func TestStartManagedServerLifecycle(t *testing.T) {
 
 	t.Run("sigkill_escalation_when_sigterm_ignored", func(t *testing.T) {
 		t.Parallel()
+		if runtime.GOOS == goosWindows {
+			t.Skip("Windows has no SIGTERM ignore semantics")
+		}
 		wrapper := writeFakeServerWrapper(t, "ignore_term")
 		srv, err := StartManagedServer(t.Context(), SidecarOptions{
 			ModelPath:      model,
@@ -349,14 +399,36 @@ func TestEnsureClientAutoAndFallback(t *testing.T) {
 	}
 }
 
+func makeValidGGUF(version uint32, extra string) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("GGUF")
+	var ver [4]byte
+	binary.LittleEndian.PutUint32(ver[:], version)
+	buf.Write(ver[:])
+	buf.Write(make([]byte, 16))
+	buf.WriteString(extra)
+	return buf.Bytes()
+}
+
+func assertNoPullTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, ".yure-pull-*.part"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) > 0 {
+		t.Fatalf("expected no temp pull files in %s, found %v", dir, matches)
+	}
+}
+
 func TestPullModel(t *testing.T) {
 	t.Parallel()
-	const payload = "GGUF-test-model-bytes-0123456789"
+	payload := makeValidGGUF(3, "-test-model-bytes-0123456789")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/model.gguf":
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(payload))
+			_, _ = w.Write(payload)
 		case "/missing.gguf":
 			w.WriteHeader(http.StatusNotFound)
 		case "/slow.gguf":
@@ -376,20 +448,16 @@ func TestPullModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(dst) //nolint:gosec // reads test output written under t.TempDir()
-	if err != nil || string(got) != payload {
-		t.Fatalf("downloaded bytes = %q err=%v", string(got), err)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("downloaded bytes mismatch err=%v len=%d want=%d", err, len(got), len(payload))
 	}
-	if _, err := os.Stat(dst + ".part"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected no .part file left behind, err=%v", err)
-	}
+	assertNoPullTempFiles(t, filepath.Dir(dst))
 
 	missingDst := filepath.Join(t.TempDir(), "missing.gguf")
 	if err := PullModel(t.Context(), srv.URL+"/missing.gguf", missingDst, nil); err == nil {
 		t.Fatal("expected HTTP 404 error")
 	}
-	if _, err := os.Stat(missingDst + ".part"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected .part cleaned after 404, err=%v", err)
-	}
+	assertNoPullTempFiles(t, filepath.Dir(missingDst))
 
 	cancelCtx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 	defer cancel()
@@ -397,7 +465,63 @@ func TestPullModel(t *testing.T) {
 	if err := PullModel(cancelCtx, srv.URL+"/slow.gguf", slowDst, nil); err == nil {
 		t.Fatal("expected cancellation error")
 	}
-	if _, err := os.Stat(slowDst + ".part"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected .part cleaned after cancel, err=%v", err)
+	assertNoPullTempFiles(t, filepath.Dir(slowDst))
+}
+
+func TestPullModelRejectsInvalidGGUFAndPreservesExisting(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dst := filepath.Join(dir, modelFileV2)
+	existing := makeValidGGUF(3, "existing-good-model")
+	if err := os.WriteFile(dst, existing, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		switch r.URL.Path {
+		case "/html":
+			_, _ = w.Write([]byte("<html><body>login required</body></html>"))
+		case "/short":
+			_, _ = w.Write([]byte("GGUF\x03\x00\x00\x00"))
+		case "/v1":
+			_, _ = w.Write(makeValidGGUF(1, "old"))
+		case "/v99":
+			_, _ = w.Write(makeValidGGUF(99, "future"))
+		}
+	}))
+	defer srv.Close()
+
+	for _, p := range []string{"/html", "/short", "/v1", "/v99"} {
+		if err := PullModel(t.Context(), srv.URL+p, dst, nil); err == nil {
+			t.Fatalf("expected PullModel(%s) to reject invalid GGUF", p)
+		}
+		got, err := os.ReadFile(dst) //nolint:gosec // reads test fixture under t.TempDir()
+		if err != nil || !bytes.Equal(got, existing) {
+			t.Fatalf("existing model altered after %s: err=%v got=%q", p, err, string(got))
+		}
+		assertNoPullTempFiles(t, dir)
+	}
+}
+
+func TestPullModelRedactsURLCredentials(t *testing.T) {
+	t.Parallel()
+	dst := filepath.Join(t.TempDir(), modelFileV2)
+	urls := []string{
+		"ftp://user:supersecret@example.com/m.gguf?token=tok123",
+		"http://user:supersecret@bad host/m.gguf?token=tok123",
+		"http://user:supersecret@127.0.0.1:1/m.gguf?token=tok123",
+	}
+	for _, raw := range urls {
+		err := PullModel(t.Context(), raw, dst, nil)
+		if err == nil {
+			t.Fatalf("expected error for %s", raw)
+		}
+		msg := err.Error()
+		for _, secret := range []string{"user", "supersecret", "tok123"} {
+			if strings.Contains(msg, secret) {
+				t.Fatalf("PullModel error leaked %q for URL %s: %q", secret, raw, msg)
+			}
+		}
 	}
 }

@@ -33,6 +33,7 @@ const (
 	keyVolumeML           = "volume_ml"
 	keyCondition          = "condition"
 	keyMotion             = "motion"
+	keyAxis               = "axis"
 	keyEvidence           = "evidence"
 	keyFEMQuality         = "fem_quality"
 	keyInterpLoML         = "interp_lo_ml"
@@ -84,6 +85,11 @@ const PlannerSystemPrompt = "yure の実験プランナーとして文法に従�
 const AskExplainSystemPrompt = "あなたは yure の生体力学・OpenOPPAI専門助手です。" +
 	"GROUNDED METRICS の数値と EVIDENCE (FEM/MODEL/DOUBTFUL/INTERPOLATED) に忠実に、日本語で3〜5文で簡潔に解説してください。" +
 	"FEM結果と人体実測は混同しないでください。"
+
+// AskExplainSystemPromptEN is the English system prompt used for grounded yure ask explanations.
+const AskExplainSystemPromptEN = "You are the yure biomechanics & OpenOPPAI specialist. " +
+	"Answer concisely in 3-5 English sentences strictly grounded in GROUNDED METRICS and EVIDENCE (FEM/MODEL/DOUBTFUL/INTERPOLATED/INTERP/DOUBT). " +
+	"Never confuse FEM results with direct human measurements."
 
 // EncyclopediaSystemPrompt is the system prompt used for card-grounded living-encyclopedia answers.
 const EncyclopediaSystemPrompt = "あなたは yure の軟組織物理・関連実装集の生き字引です。" +
@@ -150,8 +156,19 @@ func (p ExperimentPlan) Validate() error {
 // Client talks to a local llama-server instance (e.g. edama-petit micro GGUF).
 type Client struct {
 	BaseURL    string
+	Lang       string
 	HTTP       *http.Client
 	HealthHTTP *http.Client
+}
+
+func (c *Client) effectiveLang(override string) string {
+	if strings.TrimSpace(override) != "" {
+		return override
+	}
+	if c != nil && strings.TrimSpace(c.Lang) != "" {
+		return c.Lang
+	}
+	return langJA
 }
 
 // NewClient constructs a Client using baseURL, YURE_LLM_URL, or localhost:8080.
@@ -475,10 +492,14 @@ func extractVolumeML(q string) (float64, bool) {
 	return 0, false
 }
 
-func extractSingleInterpolatedVolumeML(query string) (float64, bool) {
+func extractSingleExplicitVolumeML(query string) (float64, bool) {
 	cands := extractVolumeCandidates(strings.ToLower(norm.NFC.String(query)))
 	var distinct []float64
+	hasExplicit := false
 	for _, c := range cands {
+		if c.explicit {
+			hasExplicit = true
+		}
 		dup := false
 		for _, prev := range distinct {
 			if math.Abs(prev-c.vol) < 1e-6 {
@@ -490,13 +511,21 @@ func extractSingleInterpolatedVolumeML(query string) (float64, bool) {
 			distinct = append(distinct, c.vol)
 		}
 	}
-	if len(distinct) != 1 {
-		return 0, false
-	}
-	if _, disc := physics.IsDiscreteVolume(distinct[0]); disc {
+	if len(distinct) != 1 || !hasExplicit {
 		return 0, false
 	}
 	return distinct[0], true
+}
+
+func extractSingleInterpolatedVolumeML(query string) (float64, bool) {
+	vol, ok := extractSingleExplicitVolumeML(query)
+	if !ok {
+		return 0, false
+	}
+	if _, disc := physics.IsDiscreteVolume(vol); disc {
+		return 0, false
+	}
+	return vol, true
 }
 
 func hasExplicitExperimentCue(q string) bool {
@@ -519,6 +548,10 @@ func FallbackPlan(query string) ExperimentPlan {
 		AmpMS2:    20.0,
 		FreqHz:    2.7,
 	}
+	if IsFreeSwayConceptQuery(q) {
+		plan.Action = actionExplain
+		return plan
+	}
 	hasVol := false
 	if vol, ok := extractVolumeML(q); ok {
 		plan.VolumeML = vol
@@ -528,12 +561,9 @@ func FallbackPlan(query string) ExperimentPlan {
 		plan.Action = actionExplain
 		return plan
 	}
-	cq := conditionStripper.Replace(q)
-	plan.Condition = matchRule(cq, []keywordRule{
-		{terms: []string{"スポ", "sport"}, value: physics.CondSports},
-		{terms: []string{"ビキニ", "bikini"}, value: physics.CondBikini},
-		{terms: []string{"ブラ", "bra"}, value: physics.CondBra},
-	}, plan.Condition)
+	if cond := parseLabCondition(q); cond != "" {
+		plan.Condition = cond
+	}
 	plan.Action = matchRule(q, []keywordRule{
 		{terms: []string{"共振", "周波数", actionSweep}, value: actionSweep},
 		{terms: []string{"反転", "非対称", actionFold}, value: actionFold},
@@ -541,6 +571,9 @@ func FallbackPlan(query string) ExperimentPlan {
 	plan.Axis = matchRule(q, []keywordRule{
 		{terms: []string{"横", "左右"}, value: "x"},
 	}, plan.Axis)
+	if mot, ok := extractExplicitMotion(q); ok {
+		plan.Motion = mot
+	}
 	return plan
 }
 
@@ -550,14 +583,22 @@ type planResolution struct {
 	fallbackReason string
 }
 
-func formatPlanHeader(res planResolution) string {
+func formatPlanHeader(res planResolution, vols []float64) string {
 	p := res.plan
 	var summary string
 	if p.Action == actionExplain {
 		summary = "action=explain (OpenOPPAI encyclopedia)"
 	} else {
-		summary = fmt.Sprintf("action=%s volume=%s mL condition=%s motion=%s axis=%s amp=%.1f m/s² freq=%.2f Hz",
-			p.Action, physics.FormatVolume(p.VolumeML), p.Condition, p.Motion, p.Axis, p.AmpMS2, p.FreqHz)
+		volPart := "volume=" + physics.FormatVolume(p.VolumeML) + " mL"
+		if len(vols) >= 2 {
+			parts := make([]string, len(vols))
+			for i, v := range vols {
+				parts[i] = physics.FormatVolume(v)
+			}
+			volPart = "volumes=[" + strings.Join(parts, ", ") + "] mL"
+		}
+		summary = fmt.Sprintf("action=%s %s condition=%s motion=%s axis=%s amp=%.1f m/s² freq=%.2f Hz",
+			p.Action, volPart, p.Condition, p.Motion, p.Axis, p.AmpMS2, p.FreqHz)
 		if p.Lens != "" {
 			summary += " lens=" + p.Lens
 		}
@@ -570,11 +611,15 @@ func formatPlanHeader(res planResolution) string {
 
 // Ask orchestrates: (1) GBNF-constrained plan -> (2) real Go physics execution -> (3) RAG + grounded explanation.
 func (c *Client) Ask(ctx context.Context, query string, adult bool, useColor bool) (string, error) {
-	return c.AskWithLens(ctx, query, "", adult, useColor)
+	return c.AskWithLensLang(ctx, query, "", "", adult, useColor)
 }
 
 // AskWithLens runs Ask, optionally forcing a Compare3 lens (ablation|garment|fps|physbone) on fig execution.
 func (c *Client) AskWithLens(ctx context.Context, query, lens string, adult bool, useColor bool) (string, error) {
+	return c.AskWithLensLang(ctx, query, lens, "", adult, useColor)
+}
+
+func validateAskPreconditions(query, lens, effLang string, adult bool) (render.LensMode, error) {
 	if !adult {
 		return "", physics.ErrNotAdult
 	}
@@ -586,8 +631,33 @@ func (c *Client) AskWithLens(ctx context.Context, query, lens string, adult bool
 			return "", err
 		}
 	}
+	if !hasNoChangeNegation(query) {
+		if rawTok, _, outOfRange := detectOutOfRangeExplicitVolume(query); outOfRange {
+			if isEnglishLang(effLang) {
+				return "", fmt.Errorf("volume %s is out of supported range [%.1f, %g] mL", rawTok, physics.MinVolumeML, physics.MaxVolumeML)
+			}
+			return "", fmt.Errorf("体積 %s は対応範囲（%.1f〜%g mL）外です", rawTok, physics.MinVolumeML, physics.MaxVolumeML)
+		}
+	}
+	return parsedLens, nil
+}
+
+// AskWithLensLang runs Ask with optional Compare3 lens override and explicit language ("ja" or "en").
+func (c *Client) AskWithLensLang(ctx context.Context, query, lens, lang string, adult bool, useColor bool) (string, error) {
+	effLang := c.effectiveLang(lang)
+	parsedLens, err := validateAskPreconditions(query, lens, effLang, adult)
+	if err != nil {
+		return "", err
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if IsFreeSwayConceptQuery(query) && parsedLens == "" {
+		res := planResolution{
+			plan:           ExperimentPlan{Action: actionExplain},
+			fallbackReason: "built-in free-sway guide",
+		}
+		return formatPlanHeader(res, nil) + formatFreeSwayConceptAnswer(effLang) + "\n", nil
 	}
 	online, healthReason := c.healthStatus(ctx)
 	if err := ctx.Err(); err != nil {
@@ -601,8 +671,20 @@ func (c *Client) AskWithLens(ctx context.Context, query, lens string, adult bool
 		res.plan.Action = actionFig
 		res.plan.Lens = string(parsedLens)
 	}
-
-	visual, metricsJSON, err := executePlan(res.plan, useColor)
+	var compareVols []float64
+	if res.plan.Action != actionExplain && !hasNoChangeNegation(query) {
+		compareVols = extractDistinctVolumesForCompare(query)
+	}
+	var (
+		visual      string
+		metricsJSON string
+		meta        groundedCheckMeta
+	)
+	if len(compareVols) >= 2 {
+		visual, metricsJSON, meta, err = executeMultiVolumeCompare(res.plan, compareVols, useColor, effLang)
+	} else {
+		visual, metricsJSON, meta, err = executePlanWithMeta(res.plan, useColor)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -610,13 +692,11 @@ func (c *Client) AskWithLens(ctx context.Context, query, lens string, adult bool
 	if res.plan.Action == actionExplain {
 		k = EncyclopediaTopK(query)
 	}
-	chunks := RetrieveTopK(query, k)
-	header := formatPlanHeader(res)
-	ans := c.formatAnswer(ctx, query, visual, metricsJSON, chunks, online)
+	ans := c.formatAnswer(ctx, query, visual, metricsJSON, meta, RetrieveTopK(query, k), online, effLang)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return header + ans, nil
+	return formatPlanHeader(res, compareVols) + ans, nil
 }
 
 func (c *Client) resolvePlan(ctx context.Context, query string, online bool, healthReason string) planResolution {
@@ -638,8 +718,11 @@ func (c *Client) resolvePlan(ctx context.Context, query string, online bool, hea
 		return planResolution{plan: FallbackPlan(query), fallbackReason: fmt.Sprintf("invalid planner output: %v", err)}
 	}
 	if plan.Action != actionExplain && !hasNoChangeNegation(query) {
-		if vol, ok := extractSingleInterpolatedVolumeML(query); ok {
+		if vol, ok := extractSingleExplicitVolumeML(query); ok {
 			plan.VolumeML = vol
+		}
+		if mot, ok := extractExplicitMotion(query); ok {
+			plan.Motion = mot
 		}
 	}
 	plan.Condition, _ = physics.NormalizeCondition(plan.Condition)
@@ -665,7 +748,7 @@ func BuildFoldMetricsJSON(res *physics.FoldResult) (string, error) {
 	}
 	m := map[string]any{
 		keyMode: actionFold, keyEvidence: ev, keyVolumeML: res.VolumeML, keyCondition: res.Condition,
-		"axis": res.Axis, "freq_hz": res.FreqHz, "amp_ms2": res.AmpMS2,
+		keyAxis: res.Axis, "freq_hz": res.FreqHz, "amp_ms2": res.AmpMS2,
 		"natupy_upper_mm": res.MaxUpMM, "natupy_lower_mm": -res.MaxDownMM, "natupy_ai": res.AI,
 		"linear_upper_mm": res.LinearUpMM, "linear_lower_mm": -res.LinearDown, "linear_ai": res.LinearAI,
 	}
@@ -690,7 +773,7 @@ func BuildSweepMetricsJSON(sm *physics.SweepMap) (string, error) {
 	}
 	m := map[string]any{
 		keyMode: actionSweep, keyEvidence: ev, keyVolumeML: sm.VolumeML, keyCondition: sm.Condition,
-		"axis": sm.Axis, "peaks": peaks,
+		keyAxis: sm.Axis, "peaks": peaks,
 	}
 	if sm.Interpolated {
 		m[keyInterpLoML] = sm.InterpLoML
@@ -785,13 +868,13 @@ func buildPhysBoneMetrics(res *physics.PhysBoneComparisonResult) map[string]any 
 	return m
 }
 
-func executeFigLens(plan ExperimentPlan, opts render.FigureOptions) (visual, metricsJSON string, err error) {
+func executeFigLensWithMeta(plan ExperimentPlan, opts render.FigureOptions) (visual, metricsJSON string, meta groundedCheckMeta, err error) {
 	motion := physics.MotionPreset(plan.Motion)
 	switch render.LensMode(plan.Lens) {
 	case render.LensGarment:
 		res, err := physics.SimulateGarmentComparison(plan.VolumeML, motion, true)
 		if err != nil {
-			return "", "", err
+			return "", "", groundedCheckMeta{}, err
 		}
 		gm := map[string]any{
 			keyMode: "fig_garment", keyVolumeML: res.VolumeML, keyMotion: res.Motion,
@@ -807,59 +890,64 @@ func executeFigLens(plan ExperimentPlan, opts render.FigureOptions) (visual, met
 			}
 		}
 		mj, err := marshalJSONMap(gm)
-		return render.FigureGarment(res, opts), mj, err
+		return render.FigureGarment(res, opts), mj, metaFromGarment(res), err
 	case render.LensFPS:
 		res, err := physics.SimulateFPSComparison(plan.VolumeML, plan.Condition, motion, true)
 		if err != nil {
-			return "", "", err
+			return "", "", groundedCheckMeta{}, err
 		}
 		mj, err := marshalJSONMap(buildFPSMetrics(res))
-		return render.FigureFPS(res, opts), mj, err
+		return render.FigureFPS(res, opts), mj, metaFromFPS(res), err
 	case render.LensPhysBone:
 		res, err := physics.SimulatePhysBoneComparison(plan.VolumeML, plan.Condition, motion, true)
 		if err != nil {
-			return "", "", err
+			return "", "", groundedCheckMeta{}, err
 		}
 		mj, err := marshalJSONMap(buildPhysBoneMetrics(res))
-		return render.FigurePhysBone(res, opts), mj, err
+		return render.FigurePhysBone(res, opts), mj, metaFromPhysBone(res), err
 	case render.LensAblation:
 		act, err := physics.SimulatePreset(physics.Options{VolumeML: plan.VolumeML, Condition: plan.Condition, Adult: true}, motion)
 		if err != nil {
-			return "", "", err
+			return "", "", groundedCheckMeta{}, err
 		}
 		tw, err := physics.SimulatePreset(physics.Options{VolumeML: plan.VolumeML, Condition: plan.Condition, Adult: true, Parts: new(physics.LinearTwinParts())}, motion)
 		if err != nil {
-			return "", "", err
+			return "", "", groundedCheckMeta{}, err
 		}
 		metricsJSON, err = BuildFigMetricsJSON(act, tw)
-		return render.Figure(act, tw, opts), metricsJSON, err
+		return render.Figure(act, tw, opts), metricsJSON, metaFromFig(act, tw), err
 	default:
-		return "", "", fmt.Errorf("invalid lens %q", plan.Lens)
+		return "", "", groundedCheckMeta{}, fmt.Errorf("invalid lens %q", plan.Lens)
 	}
 }
 
 func executePlan(plan ExperimentPlan, useColor bool) (visual, metricsJSON string, err error) {
+	visual, metricsJSON, _, err = executePlanWithMeta(plan, useColor)
+	return visual, metricsJSON, err
+}
+
+func executePlanWithMeta(plan ExperimentPlan, useColor bool) (visual, metricsJSON string, meta groundedCheckMeta, err error) {
 	switch plan.Action {
 	case actionExplain:
-		return "", "", nil
+		return "", "", groundedCheckMeta{Mode: actionExplain}, nil
 
 	case actionFold:
 		res, err := physics.RunFoldExperiment(plan.VolumeML, plan.Condition, true, plan.Axis, plan.AmpMS2, plan.FreqHz)
 		if err != nil {
-			return "", "", err
+			return "", "", groundedCheckMeta{}, err
 		}
 		visual = render.Fold(res, 56, 10, useColor)
 		metricsJSON, err = BuildFoldMetricsJSON(res)
-		return visual, metricsJSON, err
+		return visual, metricsJSON, metaFromFold(res), err
 
 	case actionSweep:
 		sm, err := physics.RunSweepMap(plan.VolumeML, plan.Condition, true, plan.Axis, DefaultSweepFreqs(), DefaultSweepAmps())
 		if err != nil {
-			return "", "", err
+			return "", "", groundedCheckMeta{}, err
 		}
 		visual = render.Sweep(sm, useColor)
 		metricsJSON, err = BuildSweepMetricsJSON(sm)
-		return visual, metricsJSON, err
+		return visual, metricsJSON, metaFromSweep(sm), err
 
 	default:
 		figOpts := render.FigureOptions{
@@ -872,7 +960,7 @@ func executePlan(plan ExperimentPlan, useColor bool) (visual, metricsJSON string
 		if plan.Lens == "" {
 			plan.Lens = string(render.LensAblation)
 		}
-		return executeFigLens(plan, figOpts)
+		return executeFigLensWithMeta(plan, figOpts)
 	}
 }
 
@@ -902,7 +990,34 @@ func FormatAskExplainPrompt(query, metricsJSON string, chunks []Chunk) string {
 	return fmt.Sprintf("質問: %s\nMETRICS: %s\n知識:\n%s", query, metricsJSON, FormatRAGContextBudget(chunks, GroundedRAGRunes))
 }
 
-func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON string, chunks []Chunk, online bool) string {
+func (c *Client) writeOfflineAnswer(out *strings.Builder, metricsJSON string, meta groundedCheckMeta, chunks []Chunk, lang string) {
+	en := isEnglishLang(lang)
+	if metricsJSON != "" {
+		out.WriteString(formatDeterministicSummary(meta, lang) + "\n\n")
+	}
+	out.WriteString("─── LOCAL RAG CONTEXT (llama-server offline at " + config.SanitizeURL(c.BaseURL) + ") ──────────\n")
+	switch {
+	case len(chunks) == 0:
+		out.WriteString("• (no matching knowledge chunks)\n")
+	case en:
+		out.WriteString(formatEnglishKnowledgeSummary(chunks) + "\n")
+	default:
+		for _, ch := range chunks {
+			fmt.Fprintf(out, "• %s\n", ch.Title)
+			if metricsJSON == "" {
+				writeChunkExcerpt(out, ch, 4)
+			}
+		}
+	}
+	if en {
+		out.WriteString("\nTo connect a local model (e.g. edama-yure), start it in another terminal:\n")
+	} else {
+		out.WriteString("\nローカル国産モデル（edama-yure 等）を繋ぐには別ターミナルで次を起動してください:\n")
+	}
+	out.WriteString("  llama-server -m /path/to/edama-yure-m20-v2.gguf --port 8080\n")
+}
+
+func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON string, meta groundedCheckMeta, chunks []Chunk, online bool, lang string) string {
 	var out strings.Builder
 	if visual != "" {
 		out.WriteString(visual + "\n")
@@ -911,42 +1026,74 @@ func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON st
 		out.WriteString("─── GROUNDED METRICS ───────────────────────────────────────────────────────\n")
 		out.WriteString(metricsJSON + "\n\n")
 	}
-
 	if !online {
-		out.WriteString("─── LOCAL RAG CONTEXT (llama-server offline at " + config.SanitizeURL(c.BaseURL) + ") ──────────\n")
-		if len(chunks) == 0 {
-			out.WriteString("• (no matching knowledge chunks)\n")
-		} else {
-			for _, ch := range chunks {
-				fmt.Fprintf(&out, "• %s\n", ch.Title)
-				if metricsJSON == "" {
-					writeChunkExcerpt(&out, ch, 4)
-				}
-			}
-		}
-		out.WriteString("\nローカル国産モデル（edama-yure 等）を繋ぐには別ターミナルで次を起動してください:\n")
-		out.WriteString("  llama-server -m /path/to/edama-yure-m20-v1.gguf --port 8080\n")
+		c.writeOfflineAnswer(&out, metricsJSON, meta, chunks, lang)
 		return out.String()
 	}
 
+	en := isEnglishLang(lang)
 	sysPrompt := AskExplainSystemPrompt
+	userPrompt := FormatAskExplainPrompt(query, metricsJSON, chunks)
 	opts := completeOpts{temperature: 0.3, maxTokens: 220, minP: 0.06, dryMultiplier: 0.8}
 	if metricsJSON == "" {
 		sysPrompt = EncyclopediaSystemPrompt
 		opts = completeOpts{temperature: encyclopediaTemp, maxTokens: encyclopediaMaxTokens, minP: 0.06, dryMultiplier: 0.8}
+		if en {
+			sysPrompt = EncyclopediaSystemPromptEN
+			userPrompt = fmt.Sprintf("Question: %s\nKnowledge:\n%s", query, FormatRAGContextBudget(chunks, EncyclopediaRAGRunes))
+		}
+	} else if en {
+		sysPrompt = AskExplainSystemPromptEN
+		userPrompt = fmt.Sprintf("Question: %s\nMETRICS: %s\nKnowledge:\n%s", query, metricsJSON, FormatRAGContextBudget(chunks, GroundedRAGRunes))
 	}
-	userPrompt := FormatAskExplainPrompt(query, metricsJSON, chunks)
+
 	ans, err := c.complete(ctx, []chatMsg{
 		{Role: roleSystem, Content: sysPrompt},
 		{Role: roleUser, Content: userPrompt},
 	}, opts)
 	if err != nil {
+		if metricsJSON != "" {
+			out.WriteString("─── yure AI (grounded fallback: LLM error) ─────────────────────────────────\n")
+			out.WriteString(formatDeterministicSummary(meta, lang) + "\n")
+			return out.String()
+		}
 		fmt.Fprintf(&out, "[LLM error: %v]\n", err)
 		return out.String()
 	}
-	out.WriteString("─── yure AI (local llama-server) ───────────────────────────────────────────\n")
-	out.WriteString(ans + "\n")
+	writeOnlineAnswer(&out, ans, metricsJSON, meta, chunks, lang)
 	return out.String()
+}
+
+func writeOnlineAnswer(out *strings.Builder, ans, metricsJSON string, meta groundedCheckMeta, chunks []Chunk, lang string) {
+	en := isEnglishLang(lang)
+	if metricsJSON == "" {
+		if reason, ok := checkGenerationCollapse(ans); !ok {
+			fmt.Fprintf(out, "─── yure AI (offline fallback: %s) ─────────────────────────────────────────\n", reason)
+			out.WriteString(formatOfflineKnowledgeWithLang(chunks, lang) + "\n")
+			return
+		}
+		if en && isMostlyJapanese(ans) {
+			out.WriteString("─── yure AI (English knowledge summary: local micro-model is JP-tuned) ─────\n")
+			out.WriteString(formatEnglishKnowledgeSummary(chunks) + "\n")
+			return
+		}
+		out.WriteString("─── yure AI (local llama-server) ───────────────────────────────────────────\n")
+		out.WriteString(ans + "\n")
+		return
+	}
+	if en && isMostlyJapanese(ans) {
+		out.WriteString("─── yure AI (grounded fallback: language mismatch) ─────────────────────────\n")
+		out.WriteString(formatDeterministicSummary(meta, lang) + "\n")
+		return
+	}
+	if reason, ok := validateGroundedAnswer(ans, meta); !ok {
+		fmt.Fprintf(out, "─── yure AI (grounded fallback: %s) ────────────────────────────────────────\n", reason)
+		out.WriteString(formatDeterministicSummary(meta, lang) + "\n")
+		return
+	}
+	out.WriteString("─── yure AI (local llama-server) ───────────────────────────────────────────\n")
+	out.WriteString(formatVerifiedHeaderLine(meta, lang) + "\n")
+	out.WriteString(ans + "\n")
 }
 
 func writeChunkExcerpt(out *strings.Builder, ch Chunk, maxLines int) {

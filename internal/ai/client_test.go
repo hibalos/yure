@@ -59,6 +59,14 @@ func TestFallbackPlan(t *testing.T) {
 		{name: "encyclopedia_sports_weakness", query: "スポーツブラ走行の弱点は？", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "encyclopedia_naturust_symplect3d", query: "NatuRustとsymplect3dの違いは？", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "encyclopedia_bra_direction", query: "ブラ効果の方向・共振周波数依存とは？", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "nobura_500_run", query: "500mL ノーブラ 走行", wantAction: actionFig, wantVol: 500, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "branashi_500_run", query: "500mL ブラなし 走行", wantAction: actionFig, wantVol: 500, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "branashi_kanji_500_run", query: "500mL ブラ無し 走行", wantAction: actionFig, wantVol: 500, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "no_bra_en_500_run", query: "500mL no bra run", wantAction: actionFig, wantVol: 500, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "without_bra_en_500_run", query: "500mL without bra run", wantAction: actionFig, wantVol: 500, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "none_en_500_run", query: "500mL none run", wantAction: actionFig, wantVol: 500, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "free_sway_concept_en", query: "What is free sway?", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "what_is_natupy_en", query: "What is NatuPy?", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -316,12 +324,49 @@ func TestIsKnowledgeQueryAndExplainKnowledge(t *testing.T) {
 	if !IsKnowledgeQuery("NatuRustとsymplect3dの違いは？") {
 		t.Fatal("expected encyclopedia query to be detected")
 	}
+	if !IsKnowledgeQuery("What is NatuPy?") {
+		t.Fatal("expected English NatuPy encyclopedia query to be detected")
+	}
 	if IsKnowledgeQuery("この画面ではなぜ下に沈まない？") {
 		t.Fatal("expected live-screen query not to be treated as pure encyclopedia")
+	}
+	if IsKnowledgeQuery("What is the current frame displacement?") {
+		t.Fatal("expected English live-frame query not to be treated as pure encyclopedia")
 	}
 	offline := (*Client)(nil).ExplainKnowledge(t.Context(), "Scurr 2009の論文について")
 	if offline.FromLLM || !strings.Contains(offline.Text, "Scurr") {
 		t.Fatalf("unexpected offline ExplainKnowledge result: %+v", offline)
+	}
+}
+
+func TestEnglishKnowledgeCoverageAndFreeSwayAsk(t *testing.T) {
+	t.Parallel()
+	enOffline := (*Client)(nil).ExplainKnowledgeWithLang(t.Context(), "What is NatuPy?", "en")
+	if enOffline.FromLLM || !strings.Contains(enOffline.Text, "NatuPy v0.1.0") || isMostlyJapanese(enOffline.Text) {
+		t.Fatalf("unexpected EN offline ExplainKnowledge result: %+v", enOffline)
+	}
+	// Every embedded card must map to an English summary with no Japanese text.
+	for _, ch := range LoadChunks() {
+		sum := formatEnglishKnowledgeSummary([]Chunk{ch})
+		if strings.Contains(sum, "Japanese originals") || isMostlyJapanese(sum) {
+			t.Fatalf("card %q missing English knowledge mapping: %s", ch.Title, sum)
+		}
+	}
+	// Offline EN Ask should also emit English summaries without Japanese originals note.
+	c := NewClient("http://127.0.0.1:1")
+	askOut, err := c.AskWithLensLang(t.Context(), "What is NatuPy?", "", "en", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(askOut, "Japanese originals") || !strings.Contains(askOut, "NatuPy v0.1.0") || isMostlyJapanese(askOut) {
+		t.Fatalf("unexpected EN offline Ask output:\n%s", askOut)
+	}
+	fsAsk, err := c.AskWithLensLang(t.Context(), "What is free sway?", "", "en", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fsAsk, "NOT local contact FEM") || isMostlyJapanese(fsAsk) {
+		t.Fatalf("unexpected EN free sway Ask output:\n%s", fsAsk)
 	}
 }
 
@@ -374,6 +419,48 @@ func TestResolvePlanPreservesExplainAndNegation(t *testing.T) {
 	}
 }
 
+func TestResolvePlanOverridesExplicitSingleDiscreteVolume(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == healthPath {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		encodeFakeChoice(w, testFinishStop, `{"action":"fig","volume_ml":300,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	for _, tc := range []struct {
+		query   string
+		wantVol float64
+	}{
+		{query: "743.54mL ノーブラ 走行", wantVol: 743.54},
+		{query: "400mL 走行", wantVol: 400},
+		{query: "743mL 走行", wantVol: 743.54},
+		{query: "400mLに変更しないで説明して", wantVol: 300},
+		{query: "400mLと743.54mLを比較して", wantVol: 300},
+	} {
+		res := c.resolvePlan(t.Context(), tc.query, true, "")
+		if !res.fromLLM || res.plan.VolumeML != tc.wantVol {
+			t.Fatalf("resolvePlan(%q) = %+v, want vol=%g", tc.query, res.plan, tc.wantVol)
+		}
+	}
+
+	explainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == healthPath {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		encodeFakeChoice(w, testFinishStop, `{"action":"explain","volume_ml":300,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`)
+	}))
+	defer explainSrv.Close()
+	expRes := NewClient(explainSrv.URL).resolvePlan(t.Context(), "400mLとは？", true, "")
+	if expRes.plan.Action != actionExplain || expRes.plan.VolumeML != 300 {
+		t.Fatalf("expected explain plan untouched for 400mL question, got %+v", expRes.plan)
+	}
+}
+
 func TestLensGroundedMetricsIncludeEvidenceAndInterpBounds(t *testing.T) {
 	t.Parallel()
 	for _, lens := range []string{"garment", "fps", "physbone"} {
@@ -403,5 +490,329 @@ func TestLensGroundedMetricsIncludeEvidenceAndInterpBounds(t *testing.T) {
 		if lens == "garment" && m["sports_evidence"] != string(physics.EvidenceInterpolated) {
 			t.Fatalf("garment lens expected sports_evidence=INTERPOLATED, got %#v", m)
 		}
+	}
+}
+
+func TestValidateGroundedAnswer(t *testing.T) {
+	t.Parallel()
+	interpMeta := groundedCheckMeta{
+		Mode:         actionFig,
+		VolumeML:     500,
+		Condition:    physics.CondNone,
+		Motion:       string(physics.MotionRunFitted),
+		Evidence:     physics.EvidenceInterpolated,
+		Interpolated: true,
+		InterpLoML:   400,
+		InterpHiML:   534.21,
+	}
+	doubtMeta := groundedCheckMeta{
+		Mode:      actionFig,
+		VolumeML:  400,
+		Condition: physics.CondSports,
+		Motion:    string(physics.MotionRunUnseen),
+		Evidence:  physics.EvidenceDoubtful,
+		Doubtful:  true,
+	}
+	noneFEMMeta := groundedCheckMeta{
+		Mode:      actionFig,
+		VolumeML:  743.54,
+		Condition: physics.CondNone,
+		Motion:    string(physics.MotionRunFitted),
+		Evidence:  physics.EvidenceFEM,
+	}
+
+	rejectCases := []struct {
+		name string
+		ans  string
+		meta groundedCheckMeta
+	}{
+		{name: "interp_claimed_model", ans: "根拠レベルは MODEL です。", meta: interpMeta},
+		{name: "interp_claimed_fem", ans: "根拠レベルは FEM で直接検証されています。", meta: interpMeta},
+		{name: "interp_claimed_fem_verified_en", ans: "This result is FEM-verified.", meta: interpMeta},
+		{name: "doubtful_claimed_fem", ans: "根拠レベル: FEM です。", meta: doubtMeta},
+		{name: "doubtful_claimed_model_en", ans: "Evidence level is MODEL.", meta: doubtMeta},
+		{name: "none_claimed_sports_kv", ans: "condition=sports の結果です。", meta: noneFEMMeta},
+		{name: "none_claimed_bra_jp", ans: "ブラ条件での動きは抑制されます。", meta: noneFEMMeta},
+		{name: "none_claimed_bikini_en", ans: "In the bikini condition, displacement drops.", meta: noneFEMMeta},
+		{name: "rune_repeat", ans: "片片片方向のストラップです。", meta: noneFEMMeta},
+		{name: "phrase_repeat", ans: "片方向片方向片方向の挙動です。", meta: noneFEMMeta},
+		{name: "hallucinated_unicode_flag", ans: "yure fig --f₁ 2.7 で確認できます。", meta: noneFEMMeta},
+		{name: "hallucinated_unknown_flag", ans: "yure fig --bogus-flag で確認できます。", meta: noneFEMMeta},
+		{name: "leaked_think_tag", ans: "<think>hidden</think>通常解説", meta: noneFEMMeta},
+	}
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if reason, ok := validateGroundedAnswer(tc.ans, tc.meta); ok {
+				t.Fatalf("expected rejection for %q, got ok=true", tc.ans)
+			} else if reason == "" {
+				t.Fatalf("expected non-empty rejection reason for %q", tc.ans)
+			}
+		})
+	}
+
+	acceptCases := []struct {
+		name string
+		ans  string
+		meta groundedCheckMeta
+	}{
+		{name: "interp_ok", ans: "根拠レベルは INTERPOLATED（400–534.21 mL）で FEM-verified ではありません。", meta: interpMeta},
+		{name: "doubtful_ok", ans: "根拠レベルは DOUBTFUL です。スポーツブラ条件で過小評価があります。", meta: doubtMeta},
+		{name: "comparison_condition_allowed", ans: "743.54mL/none の結果です。スポーツブラと比較すると振れ幅が大きめです。", meta: noneFEMMeta},
+		{name: "valid_cli_flag_allowed", ans: "yure fig --adult --volume 743.54 --condition none で再現できます。", meta: noneFEMMeta},
+	}
+	for _, tc := range acceptCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if reason, ok := validateGroundedAnswer(tc.ans, tc.meta); !ok {
+				t.Fatalf("expected acceptance for %q, got rejected: %s", tc.ans, reason)
+			}
+		})
+	}
+}
+
+func TestAskOutOfRangeVolumeReturnsError(t *testing.T) {
+	t.Parallel()
+	c := NewClient("http://127.0.0.1:1")
+	for _, q := range []string{"99mL 走行", "50mL running", "1200mL 走行", "-500mL 走行", "985.5mL 走行", "volume 50"} {
+		if _, err := c.Ask(t.Context(), q, true, false); err == nil || !strings.Contains(err.Error(), "984.55") {
+			t.Fatalf("expected out-of-range error for %q, got %v", q, err)
+		}
+		if _, err := c.AskWithLensLang(t.Context(), q, "", "en", true, false); err == nil || !strings.Contains(err.Error(), "out of supported range") {
+			t.Fatalf("expected EN out-of-range error for %q, got %v", q, err)
+		}
+	}
+
+	// Non-volume numbers and integer shorthand 985 mL must remain allowed.
+	for _, q := range []string{"985mL 走行", "100%の力で走る", "Scurr 2009年の論文", "200Hzの振動", "200 bpm 走行"} {
+		if _, err := c.Ask(t.Context(), q, true, false); err != nil {
+			t.Fatalf("expected %q to be allowed, got err=%v", q, err)
+		}
+	}
+}
+
+func TestAskMultiVolumeComparison(t *testing.T) {
+	t.Parallel()
+	c := NewClient("http://127.0.0.1:1")
+	const interpEv = string(physics.EvidenceInterpolated)
+	for _, tc := range []struct {
+		lang  string
+		query string
+		wants []string
+	}{
+		{lang: "ja", query: "400mLと500mLを比較して", wants: []string{"volumes=[400, 500] mL", "400 mL", "500 mL", "FEM", interpEv, "人体での直接実測ではありません"}},
+		{lang: "en", query: "Compare 400mL and 500mL when running.", wants: []string{"volumes=[400, 500] mL", "MULTI-VOLUME COMPARISON", "400 mL", "500 mL", "FEM", interpEv, "not a direct human measurement"}},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			t.Parallel()
+			out, err := c.AskWithLensLang(t.Context(), tc.query, "", tc.lang, true, false)
+			if err != nil {
+				t.Fatalf("Ask(%q) failed: %v", tc.query, err)
+			}
+			for _, w := range tc.wants {
+				if !strings.Contains(out, w) {
+					t.Fatalf("multi-volume %s output missing %q:\n%s", tc.lang, w, out)
+				}
+			}
+		})
+	}
+}
+
+func TestExplicitMotionPreservedOnlineAndOffline(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{query: "400mL run_unseen", want: string(physics.MotionRunUnseen)},
+		{query: "400mL 未学習の走行", want: string(physics.MotionRunUnseen)},
+		{query: "400mL 学習済み走行", want: string(physics.MotionRunFitted)},
+		{query: "400mL ダンス", want: string(physics.MotionDance)},
+		{query: "400mL dance", want: string(physics.MotionDance)},
+		{query: "400mL 正弦波", want: string(physics.MotionSineY)},
+		{query: "400mL sine_y", want: string(physics.MotionSineY)},
+	}
+	for _, tc := range cases {
+		if got := FallbackPlan(tc.query).Motion; got != tc.want {
+			t.Fatalf("FallbackPlan(%q).Motion = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == healthPath {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		encodeFakeChoice(w, testFinishStop, `{"action":"fig","volume_ml":400,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	for _, tc := range cases {
+		res := c.resolvePlan(t.Context(), tc.query, true, "")
+		if res.plan.Motion != tc.want {
+			t.Fatalf("online resolvePlan(%q).Motion = %q, want %q", tc.query, res.plan.Motion, tc.want)
+		}
+	}
+}
+
+func TestAskGroundedFallbackOnContradictionAndEN(t *testing.T) {
+	t.Parallel()
+	call := 0
+	var explainSys string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == healthPath {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var req chatReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		call++
+		if call == 1 {
+			encodeFakeChoice(w, testFinishStop, `{"action":"fig","volume_ml":400,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`)
+			return
+		}
+		explainSys = req.Messages[0].Content
+		encodeFakeChoice(w, testFinishStop, "Evidence level is MODEL. yure fig --f₁ confirms it. 片片片")
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	out, err := c.AskWithLensLang(t.Context(), "500mL running", "", "en", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explainSys != AskExplainSystemPromptEN {
+		t.Fatalf("expected EN explain system prompt, got %q", explainSys)
+	}
+	for _, w := range []string{"grounded fallback:", "INTERPOLATED", "400–534.21 mL", "not a direct human measurement"} {
+		if !strings.Contains(out, w) {
+			t.Fatalf("expected %q in grounded EN fallback:\n%s", w, out)
+		}
+	}
+}
+
+func TestValidateGroundedAnswer_CompoundMMAndMetricRoles(t *testing.T) {
+	t.Parallel()
+	meta := groundedCheckMeta{
+		Mode:         actionFig,
+		VolumeML:     743.54,
+		Condition:    physics.CondNone,
+		Motion:       string(physics.MotionRunFitted),
+		Evidence:     physics.EvidenceFEM,
+		N3MaxYMM:     45.0,
+		N3MinYMM:     -20.9,
+		N3PtPMM:      65.9,
+		LinearPtPMM:  60.0,
+		HasFEM:       true,
+		RMSEMM:       0.85,
+		LinearRMSEMM: 9.12,
+		FEMPtPMM:     66.0,
+	}
+
+	rejects := []struct {
+		name string
+		ans  string
+	}{
+		{name: "slash_pair_bad_first", ans: "+999.9 / -20.9 mm"},
+		{name: "wave_pair_bad_second", ans: "-20.9〜+999.9 mm"},
+		{name: "to_pair_bad_first", ans: "+999.9 to -20.9 mm"},
+		{name: "hyphen_pair_bad_first", ans: "999.9-20.9 mm"},
+		{name: "ptp_en_wrong_metric", ans: "peak-to-peak range is 20.9 mm"},
+		{name: "ptp_jp_furehaba_wrong", ans: "振れ幅は 20.9 mm です"},
+		{name: "ptp_jp_zenshimpuku_wrong", ans: "全振幅は 45.0 mm"},
+		{name: "rmse_wrong_metric", ans: "19-pt RMSE is 20.9 mm"},
+		{name: "leaked_json_fragment", ans: `30fps縮小・run_fitted・view":"","strap":"","seek":""}`},
+	}
+	for _, tc := range rejects {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if reason, ok := validateGroundedAnswer(tc.ans, meta); ok {
+				t.Fatalf("expected rejection for %q, got ok=true", tc.ans)
+			} else if reason == "" {
+				t.Fatalf("expected non-empty reason for %q", tc.ans)
+			}
+		})
+	}
+
+	accepts := []struct {
+		name string
+		ans  string
+	}{
+		{name: "slash_pair_ok", ans: "+45.0 / -20.9 mm"},
+		{name: "wave_pair_ok", ans: "-20.9〜+45.0 mm"},
+		{name: "to_pair_ok", ans: "+45.0 to -20.9 mm"},
+		{name: "ptp_fem_ok", ans: "peak-to-peak range is 66.0 mm"},
+		{name: "multi_ptp_and_rmse_ok", ans: "PtP is 65.9 mm (linear twin PtP 60.0 mm, RMSE 0.85 mm)"},
+		{name: "downward_then_ptp_ok", ans: "downward -20.9 mm (PtP 66.0 mm)"},
+		{name: "n3_prefix_not_pair", ans: "N3 -20.9 mm"},
+	}
+	for _, tc := range accepts {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if reason, ok := validateGroundedAnswer(tc.ans, meta); !ok {
+				t.Fatalf("expected acceptance for %q, got rejected: %s", tc.ans, reason)
+			}
+		})
+	}
+}
+
+func TestValidateGroundedAnswer_AIGuard(t *testing.T) {
+	t.Parallel()
+	meta := groundedCheckMeta{
+		Mode:        actionFig,
+		VolumeML:    743.54,
+		Condition:   physics.CondNone,
+		Motion:      string(physics.MotionRunFitted),
+		Evidence:    physics.EvidenceFEM,
+		N3MaxYMM:    34.2,
+		N3MinYMM:    -12.1,
+		N3PtPMM:     46.3,
+		AI:          0.477,
+		LinearPtPMM: 40.0,
+		LinearAI:    0.012,
+	}
+
+	rejects := []struct {
+		name string
+		ans  string
+	}{
+		{name: "over_one_ai_eq", ans: "AI=+1.130 です。"},
+		{name: "over_one_jp", ans: "非対称度 +1.13 となります。"},
+		{name: "under_neg_one_jp", ans: "非対称度=-1.05"},
+		{name: "mismatch_positive", ans: "AI=+0.800"},
+		{name: "wrong_sign", ans: "AI=-0.477"},
+		{name: "en_asymmetry_index_mismatch", ans: "asymmetry index is +0.200"},
+	}
+	for _, tc := range rejects {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if reason, ok := validateGroundedAnswer(tc.ans, meta); ok {
+				t.Fatalf("expected rejection for %q, got ok=true", tc.ans)
+			} else if reason == "" {
+				t.Fatalf("expected non-empty reason for %q", tc.ans)
+			}
+		})
+	}
+
+	accepts := []struct {
+		name string
+		ans  string
+	}{
+		{name: "exact_ai", ans: "AI=+0.477"},
+		{name: "within_tolerance", ans: "非対称度 +0.48"},
+		{name: "both_model_and_linear", ans: "非対称度 AI=+0.477（線形双子 AI=+0.012）"},
+		{name: "range_definition_then_value", ans: "AI は -1.0〜+1.0 の範囲で今回は AI=+0.477"},
+		{name: "unrelated_gain", ans: "gain 1.5"},
+		{name: "unrelated_ai_fps", ans: "AI 30fps"},
+		{name: "unrelated_ai_ident", ans: "AI123"},
+	}
+	for _, tc := range accepts {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if reason, ok := validateGroundedAnswer(tc.ans, meta); !ok {
+				t.Fatalf("expected acceptance for %q, got rejected: %s", tc.ans, reason)
+			}
+		})
 	}
 }

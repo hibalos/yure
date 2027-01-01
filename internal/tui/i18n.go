@@ -49,6 +49,91 @@ func (m *LabModel) condLabel(cond string) string {
 	}
 }
 
+func (m *LabModel) barCondLabel(cond string) string {
+	if m.isEN() {
+		switch cond {
+		case physics.CondNone:
+			return "None"
+		case physics.CondBra:
+			return "Bra"
+		case physics.CondBikini:
+			return "Bikini"
+		case physics.CondSports:
+			return "Sports"
+		default:
+			return cond
+		}
+	}
+	switch cond {
+	case physics.CondNone:
+		return "ノーブラ"
+	case physics.CondBra:
+		return "ブラ"
+	case physics.CondBikini:
+		return "ビキニ"
+	case physics.CondSports:
+		return "スポブラ"
+	default:
+		return cond
+	}
+}
+
+func (m *LabModel) barViewLabel() string {
+	if m.mode == modeFreeSway {
+		if m.freeSway != nil && m.freeSway.view == render.ViewMesh {
+			return m.tr("正面格子", "Front Mesh")
+		}
+		return m.tr("側面断面", "Side Profile")
+	}
+	v := labViews[m.viewIdx]
+	switch v.Mode {
+	case render.ViewProfile:
+		return m.tr("側面断面", "Side Profile")
+	case render.ViewMesh:
+		return m.tr("正面格子", "Front Mesh")
+	case render.ViewOrbit:
+		switch v.Plane {
+		case render.PlaneSide:
+			return m.tr("側面軌道", "Side Orbit")
+		case render.PlanePhase:
+			return m.tr("位相図", "Phase Plot")
+		case render.PlaneFront:
+			return m.tr("正面軌道", "Front Orbit")
+		default:
+			return m.tr("正面軌道", "Front Orbit")
+		}
+	default:
+		return m.tr("側面断面", "Side Profile")
+	}
+}
+
+func (m *LabModel) barMotionLabel(motion physics.MotionPreset, compact bool) string {
+	if !m.isEN() {
+		if compact {
+			switch motion {
+			case physics.MotionRunFitted:
+				return "走行(学)"
+			case physics.MotionRunUnseen:
+				return "走行(未)"
+			case physics.MotionDance, physics.MotionSineY:
+			}
+		}
+		return labMotionLabel(motion)
+	}
+	switch motion {
+	case physics.MotionRunFitted:
+		return "Run(fit)"
+	case physics.MotionRunUnseen:
+		return "Run(unseen)"
+	case physics.MotionDance:
+		return "Dance"
+	case physics.MotionSineY:
+		return "Sine"
+	default:
+		return string(motion)
+	}
+}
+
 func (m *LabModel) motionLabel(motion physics.MotionPreset) string {
 	if !m.isEN() {
 		return labMotionLabel(motion)
@@ -162,10 +247,11 @@ func (m *LabModel) interpRangeLabel(lo, hi float64) string {
 }
 
 func (m *LabModel) evidenceStatusText(compact bool) (text, color string) {
-	if m.active == nil {
+	ref, _ := m.compareRefTraceAndParts()
+	if ref == nil {
 		return m.tr("読込中", "Loading"), colorMuted
 	}
-	switch m.active.Evidence {
+	switch ref.Evidence {
 	case physics.EvidenceFEM:
 		if compact {
 			return m.tr("FEM照合あり", "FEM Ref"), colorOK
@@ -177,8 +263,8 @@ func (m *LabModel) evidenceStatusText(compact bool) (text, color string) {
 		}
 		return m.tr("要確認（DOUBTFUL）", "DOUBTFUL"), colorDanger
 	case physics.EvidenceInterpolated:
-		rng := m.interpRangeLabel(m.active.InterpLoML, m.active.InterpHiML)
-		if m.active.IsDoubtful() {
+		rng := m.interpRangeLabel(ref.InterpLoML, ref.InterpHiML)
+		if m.compareRefIsDoubtful(ref) {
 			if compact {
 				return "[INTERP/DOUBT]", colorDanger
 			}
@@ -348,11 +434,12 @@ func (m *LabModel) exampleQuestions() []string {
 }
 
 func (m *LabModel) interpolatedNote() string {
-	if m.active == nil || !m.active.Interpolated {
+	ref, _ := m.compareRefTraceAndParts()
+	if ref == nil || !ref.Interpolated {
 		return ""
 	}
-	rng := m.interpRangeLabel(m.active.InterpLoML, m.active.InterpHiML)
-	if m.active.IsDoubtful() {
+	rng := m.interpRangeLabel(ref.InterpLoML, ref.InterpHiML)
+	if m.compareRefIsDoubtful(ref) {
 		return m.tr(
 			fmt.Sprintf("補間推定（%s から線形補間・隣接FEMに要確認[DOUBTFUL]あり）。\n[f] で最寄りの FEM 条件へ切替。", rng),
 			fmt.Sprintf("Interpolated from %s\n(adjacent FEM endpoint is DOUBTFUL).\nPress [f] for a FEM case.", rng),
@@ -392,6 +479,18 @@ func (m *LabModel) footerText(w int) string {
 			"Enter Send  ↑↓ History  Tab Canvas  Ctrl+C Quit",
 		)
 	case focusCanvas:
+		if m.mode == modeFreeSway {
+			if w >= wideThreshold {
+				return m.tr(
+					"ドラッグ 引く/押す   クリック/i 衝撃   r 静止リセット   Space 停止/再開   Tab 入力へ   s 設定   ? ヘルプ   q 終了",
+					"Drag Pull/Push  Click/i Pulse  r Reset  Space Pause/Run  Tab Input  s Settings  ? Help  q Quit",
+				)
+			}
+			return m.tr(
+				"ドラッグ 引く/押す  クリック/i 衝撃  r リセット  Space 停止  Tab 入力  q 終了",
+				"Drag Pull/Push  Click/i Pulse  r Reset  Space Pause  Tab Input  s Set  q Quit",
+			)
+		}
 		if w >= wideThreshold {
 			return m.tr(
 				"Space 再生/停止   ←→ コマ送り   Tab 入力へ   f FEM切替   s 設定   ? ヘルプ   q 終了",
@@ -415,8 +514,18 @@ func (m *LabModel) footerText(w int) string {
 }
 
 func (m *LabModel) volumeBadgeSuffix(hasFEM bool) string {
-	if m.active != nil && m.active.Interpolated {
-		if m.active.IsDoubtful() {
+	if m.mode == modeFreeSway {
+		if _, _, interp := physics.InterpolationBounds(m.volumeML); interp {
+			if m.freeSwayIsDoubtful() {
+				return " [INTERP/DOUBT]"
+			}
+			return m.tr(" [補間]", " [INTERPOLATED]")
+		}
+		return ""
+	}
+	ref, _ := m.compareRefTraceAndParts()
+	if ref != nil && ref.Interpolated {
+		if m.compareRefIsDoubtful(ref) {
 			return " [INTERP/DOUBT]"
 		}
 		return m.tr(" [補間]", " [INTERPOLATED]")
@@ -447,6 +556,8 @@ func (m *LabModel) helpOverlayLines() (title string, sections [][]string, tip st
 					"  1-5 部品切替 0 標準リセット  a 設定の「モデルの部品」を開く",
 					"  [f] FEM 正解データあり条件へ切替（ダンス ⇄ 走行）",
 					"  PgUp/PgDn AI 回答スクロール  x / Esc 回答を閉じる",
+					"  マウス: ヘッダー右上 [日本語] EN  クリック（または s 設定）で日英切替",
+					"  自由揺れ: ドラッグで引っ張り・クリック/iで縦衝撃・←/→で水平衝撃・rで静止リセット",
 				},
 			},
 			"日本語の質問は図操作中に入力しても自動で入力欄へ移ります"
@@ -469,6 +580,8 @@ func (m *LabModel) helpOverlayLines() (title string, sections [][]string, tip st
 				"  1-5 Toggle parts  0 Reset  a Open model parts in Settings",
 				"  [f] Jump to FEM-verified case (Dance <-> Run)",
 				"  PgUp/PgDn Scroll AI  x / Esc Close AI response",
+				"  Mouse: click [JA] EN  top-right (or s Settings) to switch lang",
+				"  Free Sway: drag to pull, click/i pulse, Left/Right horiz., r reset to rest",
 			},
 		},
 		"Setting volume uses +/- in Settings (s) for +/-10 mL interpolation"

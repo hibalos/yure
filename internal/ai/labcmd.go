@@ -57,6 +57,11 @@ const (
 	// LabLensPhysBone selects the NatuPy vs PhysBone (amp vs phase) comparison lens.
 	LabLensPhysBone = "physbone"
 
+	// LabModeCompare selects the synchronized comparison mode.
+	LabModeCompare = "compare"
+	// LabModeFree selects the real-time 60Hz interactive free-sway mode.
+	LabModeFree = "free"
+
 	labCmdMaxTokens     = 160
 	labExplainMaxTokens = 200
 	offlineRAGMaxLines  = 3
@@ -110,6 +115,7 @@ type LabCommand struct {
 	Strap     string  `json:"strap"`          // "" (unchanged) | "on" | "linear" | "off"
 	Seek      string  `json:"seek"`           // "" (unchanged) | "play" | "pause" | "max" | "min"
 	Lens      string  `json:"lens,omitempty"` // "" (unchanged) | "ablation" | "garment" | "fps" | "physbone"
+	Mode      string  `json:"mode,omitempty"` // "" (unchanged) | "compare" | "free"
 }
 
 // HasControl reports whether the command changes at least one lab parameter or playback state.
@@ -120,7 +126,8 @@ func (c LabCommand) HasControl() bool {
 		c.View != "" ||
 		c.Strap != "" ||
 		c.Seek != "" ||
-		c.Lens != ""
+		c.Lens != "" ||
+		c.Mode != ""
 }
 
 // NeedsExplain reports whether the command requests an AI/RAG explanation panel update.
@@ -180,6 +187,9 @@ func (c LabCommand) Validate() error {
 		return err
 	}
 	if err := validateOptionalEnum("lens", c.Lens, LabLensAblation, LabLensGarment, LabLensFPS, LabLensPhysBone); err != nil {
+		return err
+	}
+	if err := validateOptionalEnum("mode", c.Mode, LabModeCompare, LabModeFree); err != nil {
 		return err
 	}
 	return nil
@@ -311,7 +321,7 @@ var (
 		"ストラップをなし", "",
 		"no strap", "",
 		"strap none", "",
-		"evolved-bra", "",
+		topicEvolvedBra, "",
 		"evolved_bra", "",
 		"evolved bra", "",
 	)
@@ -320,7 +330,146 @@ var (
 		"non-linear", "",
 		"nonlinear", "",
 	)
+	modeSwitchPhraseStripper = strings.NewReplacer(
+		"switch from free sway to compare mode", "",
+		"switch from free sway to compare", "",
+		"switch from free-sway to compare mode", "",
+		"switch from free-sway to compare", "",
+		"exit free sway", "",
+		"exit free-sway", "",
+		"exit freesway", "",
+		"exit free mode", "",
+		"leave free sway", "",
+		"leave free-sway", "",
+		"leave freesway", "",
+		"leave free mode", "",
+		"stop free sway", "",
+		"stop free-sway", "",
+		"stop freesway", "",
+		"stop free mode", "",
+		"switch to compare mode", "",
+		"switch to comparison mode", "",
+		"switch to compare", "",
+		"back to compare mode", "",
+		"back to compare", "",
+		"switch to free sway", "",
+		"switch to free-sway", "",
+		"switch to freesway", "",
+		"switch to free mode", "",
+		"switch to free", "",
+		"自由揺れモードをやめて", "",
+		"自由揺れモードをやめ", "",
+		"自由揺れをやめて", "",
+		"自由揺れをやめ", "",
+		"自由揺れモードを終了", "",
+		"自由揺れを終了", "",
+		"自由揺れ終了", "",
+		"自由揺れモードを止めて", "",
+		"自由揺れモードを止め", "",
+		"自由揺れを止めて", "",
+		"自由揺れを止め", "",
+		"自由揺れモードから", "",
+		"自由揺れから", "",
+		"比較に切り替えて", "",
+		"比較に切替", "",
+		"比較に切", "",
+		"比較にして", "",
+		"比較モード", "",
+		"比較画面", "",
+		"比較に戻", "",
+		"compare mode", "",
+		"comparison mode", "",
+		"自由揺れモード", "",
+		"自由揺れ", "",
+		"自由ゆれ", "",
+		"フリー揺れ", "",
+		"フリーモード", "",
+		"free sway", "",
+		"free-sway", "",
+		"freesway", "",
+		"free mode", "",
+	)
 )
+
+func isModeConceptQuestion(q string) bool {
+	hasConceptQ := containsAny(q, "とは", "って何", "ってなに", "違い", "について", "説明", "解説", "何ができ", "どんな", "仕組み", "what is", "what's", "how does", "how do") ||
+		hasAnyASCIIWord(q, "difference", "differences", "explain")
+	hasSwitchVerb := containsAny(q, "にして", "に切", "切替", "切り替", "戻して", "戻す", "戻り", "もどして", "変えて", "替えて", "やめて", "やめ", "終了", "抜け", "入って", "開いて") ||
+		hasAnyASCIIWord(q, "switch", "enter", "exit", "leave", "stop", "back", "return", "go", "open")
+	return hasConceptQ && !hasSwitchVerb
+}
+
+func isFreeSwayExitQuery(q string) bool {
+	return containsAny(q,
+		"自由揺れをやめ", "自由揺れやめ", "自由揺れを終了", "自由揺れ終了", "自由揺れを止め", "自由揺れを抜け",
+		"自由揺れモードをやめ", "自由揺れモードを終了", "自由揺れモードを止め", "自由揺れモードを抜け",
+		"自由揺れから", "自由揺れモードから", "フリー揺れから", "フリーモードから",
+		"exit free sway", "exit free-sway", "exit freesway", "exit free mode",
+		"leave free sway", "leave free-sway", "leave freesway", "leave free mode",
+		"stop free sway", "stop free-sway", "stop freesway", "stop free mode",
+		"from free sway", "from free-sway", "from freesway", "from free mode",
+	)
+}
+
+func hasCompareModeTarget(q string) bool {
+	return containsAny(q,
+		"比較モードに", "比較画面に", "比較に戻", "比較にして", "比較に切",
+		"to compare", "to comparison", "back to compare", "switch to compare", "return to compare",
+	)
+}
+
+func hasFreeModeTarget(q string) bool {
+	return containsAny(q,
+		"自由揺れに", "自由ゆれに", "フリー揺れに", "フリーモードに", "自由揺れモードに",
+		"to free sway", "to free-sway", "to freesway", "to free mode",
+		"switch to free", "go to free", "enter free",
+	)
+}
+
+func parseLabMode(q string) string {
+	if isModeConceptQuestion(q) {
+		return ""
+	}
+	if isFreeSwayExitQuery(q) {
+		return LabModeCompare
+	}
+	cmpTarget := hasCompareModeTarget(q)
+	freeTarget := hasFreeModeTarget(q)
+	if cmpTarget && !freeTarget {
+		return LabModeCompare
+	}
+	if freeTarget && !cmpTarget {
+		return LabModeFree
+	}
+	hasFree := containsAny(q, "自由揺れ", "自由ゆれ", "フリー揺れ", "フリーモード", "free sway", "free-sway", "freesway", "free mode")
+	hasCompare := containsAny(q, "比較モード", "比較画面", "比較に戻", "compare mode", "comparison mode", "back to compare")
+	switch {
+	case hasFree && hasCompare:
+		return ""
+	case hasFree:
+		return LabModeFree
+	case hasCompare:
+		return LabModeCompare
+	default:
+		return ""
+	}
+}
+
+func sanitizeFreeModeCommand(cmd *LabCommand) {
+	if cmd.Mode != LabModeFree {
+		return
+	}
+	cmd.Motion = ""
+	cmd.Lens = ""
+	switch cmd.View {
+	case LabViewOrbitFront, LabViewOrbitSide, LabViewPhase:
+		cmd.View = ""
+	}
+	switch cmd.Seek {
+	case LabSeekMax, LabSeekMin:
+		cmd.Seek = ""
+	}
+}
 
 func containsAny(s string, terms ...string) bool {
 	for _, t := range terms {
@@ -373,9 +522,9 @@ func hasAnyASCIIWord(s string, words ...string) bool {
 func parseLabCondition(q string) string {
 	cq := conditionStripper.Replace(q)
 	switch {
-	case containsAny(cq, "ノーブラ", "ブラなし", "ブラ無し", "no bra", "no-bra"):
+	case containsAny(cq, "ノーブラ", "ブラなし", "ブラ無し", "no bra", "no-bra", "without bra", "without a bra"):
 		return physics.CondNone
-	case containsAny(cq, "スポ") || hasAnyASCIIWord(cq, "sport", "sports"):
+	case containsAny(cq, "スポ", "sportsbra") || hasAnyASCIIWord(cq, "sport", "sports"):
 		return physics.CondSports
 	case containsAny(cq, "ビキニ") || hasASCIIWord(cq, "bikini"):
 		return physics.CondBikini
@@ -463,7 +612,7 @@ func parseLabSeek(q string) string {
 		return LabSeekMax
 	case containsAny(q, "一時停止", "停止", "止め") || hasAnyASCIIWord(q, "pause", "stop"):
 		return LabSeekPause
-	case containsAny(q, "再生", "動かし", "動かして") || hasASCIIWord(q, "play"):
+	case containsAny(q, "再生", "動かし", "動かして", "動いて", "再開", "スタート") || hasAnyASCIIWord(q, "play", "resume", "start"):
 		return LabSeekPlay
 	default:
 		return ""
@@ -471,7 +620,7 @@ func parseLabSeek(q string) string {
 }
 
 func hasExplainCue(q string) bool {
-	return containsAny(q, "なぜ", "理由", "違い", "教えて", "とは", "?", "？", "解説", "比較", "どうして", "説明") ||
+	return containsAny(q, "なぜ", "理由", "違い", "教えて", "とは", "?", "？", "解説", "比較", "比べて", "どうして", "説明") ||
 		hasAnyASCIIWord(q, "why", "how", "what", "explain", "compare")
 }
 
@@ -501,18 +650,41 @@ func parseLabFEMJump(q string, cmd *LabCommand) (matched, forceBoth bool) {
 	return true, hasExplainCue(q)
 }
 
+func isGarmentCompareQuery(q string) bool {
+	if isModeConceptQuestion(q) {
+		return false
+	}
+	if containsAny(q, "ブラあり", "着衣比較", "ブラ比較", "garment") {
+		return true
+	}
+	hasCompare := containsAny(q, "比較", "比べて", "比べたい", "並べ", "一覧") || hasAnyASCIIWord(q, "compare", "comparison")
+	if !hasCompare {
+		return false
+	}
+	// Do not hijack multi-volume, strap/spring/FEM/FPS/PhysBone, or encyclopedia project comparisons.
+	if len(extractDistinctVolumesForCompare(q)) >= 2 ||
+		containsAny(q, "直線ばね", "バネ", "ばね", "ストラップ", "strap", "spring", "linear", "fem", "fps", "physbone") ||
+		IsKnowledgeQuery(q) {
+		return false
+	}
+	if containsAny(q, "ブラ", "スポ", "ビキニ", "ノーブラ", "下着", "着衣") || hasAnyASCIIWord(q, "bra", "bikini", "sports") {
+		return true
+	}
+	// Generic "比較して" / "比較して欲しい" / "compare" without another target switches to the visible garment comparison lens.
+	return containsAny(q, "比較して", "比べて", "比べたい") || hasAnyASCIIWord(q, "compare")
+}
+
 func parseLabLensGarmentOrPhysBone(q string, cmd *LabCommand) (matched, forceBoth bool) {
 	if containsAny(q, "physbone", "springbone") &&
-		containsAny(q, "硬さ", "硬く", "見せて", "比較", "レンズ", "切替", "にして", "再現", "compare", "show", "switch", "lens") {
+		containsAny(q, "硬さ", "硬く", "見せて", "比較", "比べて", "レンズ", "切替", "にして", "再現", "compare", "show", "switch", "lens") {
 		cmd.Lens = LabLensPhysBone
 		cmd.Strap = ""
 		return true, hasExplainCue(q) || containsAny(q, "硬さ", "見せて", "show")
 	}
-	if containsAny(q, "ブラあり", "着衣比較", "ブラ比較", "garment") ||
-		(containsAny(q, "ブラ") && containsAny(q, "スポ") && containsAny(q, "並べ", "比較", "見せて", "一覧")) {
+	if isGarmentCompareQuery(q) {
 		cmd.Lens = LabLensGarment
 		cmd.Condition = ""
-		return true, hasExplainCue(q) || containsAny(q, "並べ", "見せて")
+		return true, true
 	}
 	return false, false
 }
@@ -531,7 +703,7 @@ func parseLabLensAndPreset(q string, cmd *LabCommand) (forceBoth bool) {
 		return true
 	}
 	if containsAny(q, "30fps", "60fps", "30 fps", "60 fps", "fps比較", "fpsレンズ", "fps lens", "fps compare", "fps comparison") &&
-		containsAny(q, "比較", "見せて", "レンズ", "切替", "にして", "並べ", "縮小", "compare", "comparison", "show", "switch", "lens") {
+		containsAny(q, "比較", "比べて", "見せて", "レンズ", "切替", "にして", "並べ", "縮小", "compare", "comparison", "show", "switch", "lens") {
 		cmd.Lens = LabLensFPS
 		return hasExplainCue(q) || containsAny(q, "縮小", "見せて", "show")
 	}
@@ -560,6 +732,8 @@ func ParseLabCommandFallback(query string) LabCommand {
 		return LabCommand{Intent: IntentExplain}
 	}
 	var cmd LabCommand
+	cmd.Mode = parseLabMode(q)
+	qNoMode := strings.TrimSpace(modeSwitchPhraseStripper.Replace(q))
 	if vol, ok := extractVolumeML(q); ok {
 		cmd.VolumeML = vol
 	}
@@ -567,11 +741,19 @@ func ParseLabCommandFallback(query string) LabCommand {
 	cmd.Motion = parseLabMotion(q)
 	cmd.View = parseLabView(q)
 	cmd.Strap = parseLabStrap(q)
-	cmd.Seek = parseLabSeek(q)
-	forceBoth := parseLabLensAndPreset(q, &cmd)
+	if cmd.Mode != "" {
+		cmd.Seek = parseLabSeek(qNoMode)
+	} else {
+		cmd.Seek = parseLabSeek(q)
+	}
+	forceBoth := false
+	if cmd.Mode != LabModeFree && !isModeConceptQuestion(q) {
+		forceBoth = parseLabLensAndPreset(qNoMode, &cmd)
+	}
+	sanitizeFreeModeCommand(&cmd)
 
 	switch {
-	case cmd.HasControl() && (forceBoth || hasExplainCue(q)):
+	case cmd.HasControl() && (forceBoth || hasExplainCue(qNoMode)):
 		cmd.Intent = IntentBoth
 	case cmd.HasControl():
 		cmd.Intent = IntentControl
@@ -624,26 +806,130 @@ func (c *Client) ResolveLabCommand(ctx context.Context, query string) LabCommand
 			FallbackReason: fmt.Sprintf("invalid command output: %v", err),
 		}
 	}
-	if cmd.Intent != IntentExplain && !hasNoChangeNegation(query) {
-		if vol, ok := extractSingleInterpolatedVolumeML(query); ok {
+	out, fromLLM, reason := normalizeResolvedLabCommand(query, cmd)
+	return LabCommandResult{Command: out, FromLLM: fromLLM, FallbackReason: reason}
+}
+
+func queryHasExplicitVolume(qNorm, rawQuery string) bool {
+	if vol, ok := extractVolumeML(qNorm); ok && vol > 0 {
+		return true
+	}
+	vol, ok := extractSingleInterpolatedVolumeML(rawQuery)
+	return ok && vol > 0
+}
+
+// IsFreeSwayConceptQuery reports whether query asks what Free Sway mode is or how it differs from Compare mode.
+func IsFreeSwayConceptQuery(query string) bool {
+	q := strings.ToLower(norm.NFC.String(strings.TrimSpace(query)))
+	hasFree := containsAny(q, "自由揺れ", "自由ゆれ", "フリー揺れ", "フリーモード", "free sway", "free-sway", "freesway", "free mode")
+	return hasFree && isModeConceptQuestion(q)
+}
+
+func formatFreeSwayConceptAnswer(lang string) string {
+	if isEnglishLang(lang) {
+		return "Free Sway mode runs NatuPy physics interactively at 60 Hz with virtual external forces: " +
+			"drag inside the canvas and release to measure free decay, click or press i for a vertical impulse, " +
+			"use Left/Right for horizontal impulses, and press r to reset to rest.\n" +
+			"It is a thorax-drive (translational acceleration) approximation, NOT local contact FEM; " +
+			"results are always model estimates (MODEL / INTERPOLATED / INTERP/DOUBT) with no FEM reference.\n" +
+			"By contrast, Compare mode replays preset motions (run_fitted, run_unseen, dance, sine_y) " +
+			"with FEM vs NatuPy vs Linear Twin and Garment/FPS/PhysBone comparison lenses."
+	}
+	return "自由揺れモードは、NatuPy 物理モデルを 60Hz でリアルタイム計算し、仮想外力を直接加えて揺れを試せるモードです。" +
+		"キャンバス内のドラッグ＆リリースで自由減衰を計測でき、クリック／i で縦衝撃、←/→ で水平衝撃、r で静止状態へリセットできます。\n" +
+		"本モードは胸郭駆動（並進加速度）の近似であり、局所接触 FEM ではありません。" +
+		"FEM 照合なしのモデル推定（MODEL / INTERPOLATED / INTERP/DOUBT）として動作します。\n" +
+		"比較モードは事前定義の運動（run_fitted / run_unseen / dance / sine_y）を再生し、" +
+		"FEM 正解・NatuPy・線形双子や着衣／FPS／PhysBone レンズで横並び検証するためのモードです。"
+}
+
+func applyNonNegatedLabRules(qNorm, query string, cmd *LabCommand) {
+	if hasNoChangeNegation(query) {
+		cmd.VolumeML = 0
+		return
+	}
+	enrichLabCommandMode(query, cmd)
+	if cmd.Intent != IntentExplain {
+		if vol, ok := extractSingleExplicitVolumeML(query); ok {
 			cmd.VolumeML = vol
 		}
 	}
-	if !hasNoChangeNegation(query) {
-		enrichLabCommandLens(query, &cmd)
+	presetVolumeSet := enrichLabCommandLens(query, cmd)
+	if cmd.VolumeML > 0 && !presetVolumeSet && !queryHasExplicitVolume(qNorm, query) {
+		cmd.VolumeML = 0
 	}
-	return LabCommandResult{Command: cmd, FromLLM: true}
 }
 
-func enrichLabCommandLens(query string, cmd *LabCommand) {
-	if cmd.Lens != "" {
+func normalizeResolvedLabCommand(query string, cmd LabCommand) (out LabCommand, fromLLM bool, fallbackReason string) {
+	if IsFreeSwayConceptQuery(query) {
+		return LabCommand{Intent: IntentExplain}, true, ""
+	}
+	qNorm := strings.ToLower(norm.NFC.String(strings.TrimSpace(query)))
+	applyNonNegatedLabRules(qNorm, query, &cmd)
+	// Never freeze playback on pause/min/max unless the user explicitly requested stopping or seeking.
+	qForSeek := qNorm
+	if cmd.Mode != "" {
+		qForSeek = strings.TrimSpace(modeSwitchPhraseStripper.Replace(qNorm))
+	}
+	if (cmd.Seek == LabSeekPause || cmd.Seek == LabSeekMin || cmd.Seek == LabSeekMax) && parseLabSeek(qForSeek) == "" {
+		cmd.Seek = ""
+	}
+	sanitizeFreeModeCommand(&cmd)
+	if cmd.Intent == IntentControl && !cmd.HasControl() {
+		fb := ParseLabCommandFallback(query)
+		if fb.HasControl() {
+			return fb, false, "empty control command; fell back to rules"
+		}
+		cmd.Intent = IntentExplain
+	}
+	return cmd, true, ""
+}
+
+func enrichLabCommandMode(query string, cmd *LabCommand) {
+	qNorm := strings.ToLower(norm.NFC.String(strings.TrimSpace(query)))
+	if cmd.Mode == "" {
+		cmd.Mode = parseLabMode(qNorm)
+	}
+	if cmd.Mode == "" {
 		return
 	}
+	qNoMode := strings.TrimSpace(modeSwitchPhraseStripper.Replace(qNorm))
+	if cmd.Intent == IntentExplain {
+		if hasExplainCue(qNoMode) {
+			cmd.Intent = IntentBoth
+		} else {
+			cmd.Intent = IntentControl
+		}
+	}
+	if cmd.Mode == LabModeFree {
+		if cmd.Condition == "" {
+			cmd.Condition = parseLabCondition(qNorm)
+		}
+		if cmd.VolumeML == 0 {
+			if vol, ok := extractVolumeML(qNorm); ok {
+				cmd.VolumeML = vol
+			}
+		}
+	}
+}
+
+func enrichLabCommandLens(query string, cmd *LabCommand) (presetVolumeSet bool) {
+	if cmd.Mode == LabModeFree {
+		return false
+	}
 	q := strings.ToLower(norm.NFC.String(strings.TrimSpace(query)))
-	var enriched LabCommand
-	matched := parseLabLensAndPreset(q, &enriched)
-	if !matched && enriched.Lens == "" {
-		return
+	if isModeConceptQuestion(q) {
+		return false
+	}
+	qNoMode := strings.TrimSpace(modeSwitchPhraseStripper.Replace(q))
+	enriched := LabCommand{Motion: parseLabMotion(qNoMode)}
+	forceBoth := parseLabLensAndPreset(qNoMode, &enriched)
+	if !forceBoth && enriched.Lens == "" {
+		return false
+	}
+	presetVolumeSet = enriched.VolumeML > 0
+	if cmd.Lens != "" {
+		return presetVolumeSet
 	}
 	cmd.Lens = enriched.Lens
 	if enriched.VolumeML != 0 {
@@ -660,9 +946,10 @@ func enrichLabCommandLens(query string, cmd *LabCommand) {
 	if enriched.Lens == LabLensPhysBone {
 		cmd.Strap = ""
 	}
-	if cmd.Intent == IntentExplain {
+	if cmd.Intent == IntentExplain || forceBoth || hasExplainCue(qNoMode) {
 		cmd.Intent = IntentBoth
 	}
+	return presetVolumeSet
 }
 
 func isEnglishLang(lang string) bool {
@@ -688,7 +975,7 @@ func offlineExplainPrefix(snapshot LabSnapshot, lang string) (prefix, evLabel st
 	if isInterp {
 		return "補間推定: ", evLabel
 	}
-	return "実測: ", evLabel
+	return "モデル推定値: ", evLabel
 }
 
 func formatOfflineSummary(snapshot LabSnapshot, en bool) string {
@@ -748,6 +1035,10 @@ func formatOfflineExplainWithLang(snapshot LabSnapshot, chunks []Chunk, lang str
 		}
 		return out.String()
 	}
+	if en {
+		out.WriteString("\n" + formatEnglishKnowledgeSummary(chunks[:1]))
+		return out.String()
+	}
 
 	ch := chunks[0]
 	fmt.Fprintf(&out, "\n[%s]", ch.Title)
@@ -772,12 +1063,16 @@ func formatOfflineExplainWithLang(snapshot LabSnapshot, chunks []Chunk, lang str
 // rather than the live frame metrics on screen.
 func IsKnowledgeQuery(query string) bool {
 	q := strings.ToLower(norm.NFC.String(query))
-	if containsAny(q, "この画面", "現在", "今の", "このフレーム", "なぜ止ま", "沈まない", "バネと比較") {
+	if containsAny(q,
+		"この画面", "現在", "今の", "このフレーム", "なぜ止ま", "沈まない", "バネと比較",
+		"this screen", "this frame", "current frame", "current state",
+		"current displacement", "current rmse", "on screen", "right now",
+	) {
 		return false
 	}
 	return containsAny(q,
-		"naturust", "form-softbody", "softbody", "openoppai", "symplect3d", "comfyui",
-		"evolved bra", "evolved-bra", "evolved_bra", "tawawa", "scurr", "zhou",
+		"natupy", "naturust", "form-softbody", "softbody", "openoppai", "symplect3d", "comfyui",
+		"evolved bra", topicEvolvedBra, "evolved_bra", "tawawa", "scurr", "zhou",
 		"nedo", "mengyizhang", "nyxyujin", "gmstudent", "yu_muimi", "hspeeddigital",
 		"tuzuminami", "皆実", "honsunrise", "wasm", "webassembly", "yuyexili",
 		"pyrin3", "rtx 5080", "5080", "cuda", "haribote", "plotphysics", "vrchat",
@@ -788,17 +1083,26 @@ func IsKnowledgeQuery(query string) bool {
 		"弱点", "38.7", "休止", "条件未公開", "未検証", "関連実装",
 		"論文", "エコシステム", "ライセンス",
 		"関連", "oss", "プロジェクト", "とは", "違い", "特徴", "使い分け", "まとめ",
+		"what is", "what's", "tell me about", "difference between", "differences between",
+		"overview of", "paper", "papers", "ecosystem", "license",
+		"evidence level", "evidence levels", "yure", "one-sided strap",
+		"nonlinear resonance", "figure-of-eight", "butterfly-like",
+		"chord-length", "natural frequency",
 	)
 }
 
 func formatOfflineKnowledgeWithLang(chunks []Chunk, lang string) string {
+	en := isEnglishLang(lang)
 	if len(chunks) == 0 {
-		if isEnglishLang(lang) {
+		if en {
 			return "No matching RAG card."
 		}
 		return "知識: 該当する RAG セクションなし（別表現で質問できます）"
 	}
 	var out strings.Builder
+	if en {
+		return formatEnglishKnowledgeSummary(chunks)
+	}
 	for i, ch := range chunks {
 		if i > 0 {
 			out.WriteString("\n")
@@ -822,14 +1126,22 @@ func formatOfflineKnowledgeWithLang(chunks []Chunk, lang string) string {
 	return out.String()
 }
 
-// ExplainKnowledge answers pure OpenOPPAI encyclopedia questions using only RAG chunks in Japanese.
+// ExplainKnowledge answers pure OpenOPPAI encyclopedia questions using only RAG chunks.
 func (c *Client) ExplainKnowledge(ctx context.Context, query string) LabExplainResult {
-	return c.ExplainKnowledgeWithLang(ctx, query, langJA)
+	return c.ExplainKnowledgeWithLang(ctx, query, c.effectiveLang(""))
 }
 
 // ExplainKnowledgeWithLang answers pure OpenOPPAI encyclopedia questions using only RAG chunks
 // localized to lang ("ja" or "en").
 func (c *Client) ExplainKnowledgeWithLang(ctx context.Context, query, lang string) LabExplainResult {
+	effLang := c.effectiveLang(lang)
+	if IsFreeSwayConceptQuery(query) {
+		return LabExplainResult{
+			Text:           formatFreeSwayConceptAnswer(effLang),
+			FallbackReason: "guard: built-in free-sway guide",
+			MatchedTitles:  []string{"Free Sway Mode"},
+		}
+	}
 	chunks := RetrieveTopK(query, EncyclopediaTopK(query))
 	titles := make([]string, len(chunks))
 	for i, ch := range chunks {
@@ -837,7 +1149,7 @@ func (c *Client) ExplainKnowledgeWithLang(ctx context.Context, query, lang strin
 	}
 	if c == nil {
 		return LabExplainResult{
-			Text:           formatOfflineKnowledgeWithLang(chunks, lang),
+			Text:           formatOfflineKnowledgeWithLang(chunks, effLang),
 			FallbackReason: "LLM client disabled",
 			MatchedTitles:  titles,
 		}
@@ -845,7 +1157,7 @@ func (c *Client) ExplainKnowledgeWithLang(ctx context.Context, query, lang strin
 	online, healthReason := c.healthStatus(ctx)
 	if !online {
 		return LabExplainResult{
-			Text:           formatOfflineKnowledgeWithLang(chunks, lang),
+			Text:           formatOfflineKnowledgeWithLang(chunks, effLang),
 			FallbackReason: healthReason,
 			MatchedTitles:  titles,
 		}
@@ -853,7 +1165,7 @@ func (c *Client) ExplainKnowledgeWithLang(ctx context.Context, query, lang strin
 
 	sysPrompt := EncyclopediaSystemPrompt
 	userPrompt := FormatEncyclopediaPrompt(query, chunks)
-	if isEnglishLang(lang) {
+	if isEnglishLang(effLang) {
 		sysPrompt = EncyclopediaSystemPromptEN
 		userPrompt = fmt.Sprintf("Question: %s\nKnowledge:\n%s", query, FormatRAGContextBudget(chunks, EncyclopediaRAGRunes))
 	}
@@ -868,8 +1180,22 @@ func (c *Client) ExplainKnowledgeWithLang(ctx context.Context, query, lang strin
 	})
 	if err != nil {
 		return LabExplainResult{
-			Text:           formatOfflineKnowledgeWithLang(chunks, lang),
+			Text:           formatOfflineKnowledgeWithLang(chunks, effLang),
 			FallbackReason: fmt.Sprintf("explain error: %v", err),
+			MatchedTitles:  titles,
+		}
+	}
+	if reason, ok := checkGenerationCollapse(ans); !ok {
+		return LabExplainResult{
+			Text:           formatOfflineKnowledgeWithLang(chunks, effLang),
+			FallbackReason: "guard: " + reason,
+			MatchedTitles:  titles,
+		}
+	}
+	if isEnglishLang(effLang) && isMostlyJapanese(ans) {
+		return LabExplainResult{
+			Text:           formatEnglishKnowledgeSummary(chunks),
+			FallbackReason: "local micro-model is JP-tuned; English summary",
 			MatchedTitles:  titles,
 		}
 	}
@@ -885,15 +1211,23 @@ func FormatLabExplainPrompt(query string, snapshot LabSnapshot, chunks []Chunk) 
 	return fmt.Sprintf("質問: %s\nSTATE: %s\n知識:\n%s", query, snapshot.CompactJSON(), FormatRAGContext(chunks))
 }
 
-// ExplainLabState generates a concise grounded Japanese explanation using the live lab snapshot
+// ExplainLabState generates a concise grounded explanation using the live lab snapshot
 // and embedded OpenOPPAI RAG chunks, or returns a RAG + live metrics summary when offline.
 func (c *Client) ExplainLabState(ctx context.Context, query string, snapshot LabSnapshot) LabExplainResult {
-	return c.ExplainLabStateWithLang(ctx, query, snapshot, langJA)
+	return c.ExplainLabStateWithLang(ctx, query, snapshot, c.effectiveLang(""))
 }
 
 // ExplainLabStateWithLang generates a concise grounded explanation localized to lang ("ja" or "en")
 // using the live lab snapshot and embedded OpenOPPAI RAG chunks.
 func (c *Client) ExplainLabStateWithLang(ctx context.Context, query string, snapshot LabSnapshot, lang string) LabExplainResult {
+	effLang := c.effectiveLang(lang)
+	if IsFreeSwayConceptQuery(query) {
+		return LabExplainResult{
+			Text:           formatFreeSwayConceptAnswer(effLang),
+			FallbackReason: "guard: built-in free-sway guide",
+			MatchedTitles:  []string{"Free Sway Mode"},
+		}
+	}
 	chunks := RetrieveTopK(query, 2)
 	titles := make([]string, len(chunks))
 	for i, ch := range chunks {
@@ -902,7 +1236,7 @@ func (c *Client) ExplainLabStateWithLang(ctx context.Context, query string, snap
 
 	if c == nil {
 		return LabExplainResult{
-			Text:           formatOfflineExplainWithLang(snapshot, chunks, lang),
+			Text:           formatOfflineExplainWithLang(snapshot, chunks, effLang),
 			FallbackReason: "LLM client disabled",
 			MatchedTitles:  titles,
 		}
@@ -910,15 +1244,16 @@ func (c *Client) ExplainLabStateWithLang(ctx context.Context, query string, snap
 	online, healthReason := c.healthStatus(ctx)
 	if !online {
 		return LabExplainResult{
-			Text:           formatOfflineExplainWithLang(snapshot, chunks, lang),
+			Text:           formatOfflineExplainWithLang(snapshot, chunks, effLang),
 			FallbackReason: healthReason,
 			MatchedTitles:  titles,
 		}
 	}
 
+	meta := metaFromLabSnapshot(snapshot)
 	sysPrompt := LabExplainSystemPrompt
 	userPrompt := FormatLabExplainPrompt(query, snapshot, chunks)
-	if isEnglishLang(lang) {
+	if isEnglishLang(effLang) {
 		sysPrompt = LabExplainSystemPromptEN
 		userPrompt = fmt.Sprintf("Question: %s\nSTATE: %s\nKnowledge:\n%s", query, snapshot.CompactJSON(), FormatRAGContext(chunks))
 	}
@@ -933,13 +1268,27 @@ func (c *Client) ExplainLabStateWithLang(ctx context.Context, query string, snap
 	})
 	if err != nil {
 		return LabExplainResult{
-			Text:           formatOfflineExplainWithLang(snapshot, chunks, lang),
+			Text:           formatOfflineExplainWithLang(snapshot, chunks, effLang),
 			FallbackReason: fmt.Sprintf("explain error: %v", err),
 			MatchedTitles:  titles,
 		}
 	}
+	if isEnglishLang(effLang) && isMostlyJapanese(ans) {
+		return LabExplainResult{
+			Text:           formatDeterministicSummary(meta, effLang),
+			FallbackReason: "guard: language mismatch",
+			MatchedTitles:  titles,
+		}
+	}
+	if reason, ok := validateGroundedAnswer(ans, meta); !ok {
+		return LabExplainResult{
+			Text:           formatDeterministicSummary(meta, effLang),
+			FallbackReason: "guard: " + reason,
+			MatchedTitles:  titles,
+		}
+	}
 	return LabExplainResult{
-		Text:          ans,
+		Text:          formatVerifiedHeaderLine(meta, effLang) + "\n" + ans,
 		FromLLM:       true,
 		MatchedTitles: titles,
 	}

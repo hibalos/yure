@@ -15,9 +15,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/coder/acp-go-sdk"
 	"github.com/hibalos/yure/internal/ai"
+	"github.com/hibalos/yure/internal/config"
 )
 
 type recordedToolStart struct {
@@ -261,7 +263,7 @@ func newMockLlamaServer(t *testing.T, hits *atomic.Int64, completionReply func(b
 
 func TestInitialize(t *testing.T) {
 	t.Parallel()
-	h := startWireHarness(t, Options{Version: "0.2.0-test"})
+	h := startWireHarness(t, Options{Version: "0.1.0-test"})
 	start := time.Now()
 	resp, err := h.conn.Initialize(t.Context(), acp.InitializeRequest{
 		ProtocolVersion: acp.ProtocolVersionNumber,
@@ -278,11 +280,22 @@ func TestInitialize(t *testing.T) {
 	if resp.AgentInfo == nil {
 		t.Fatal("AgentInfo is nil")
 	}
-	if resp.AgentInfo.Name != "yure" || resp.AgentInfo.Version != "0.2.0-test" {
+	if resp.AgentInfo.Name != "yure" || resp.AgentInfo.Version != "0.1.0-test" {
 		t.Fatalf("unexpected AgentInfo: %+v", resp.AgentInfo)
 	}
 	if resp.AgentInfo.Title == nil || !strings.Contains(*resp.AgentInfo.Title, "OpenOPPAI") {
 		t.Fatalf("unexpected AgentInfo.Title: %v", resp.AgentInfo.Title)
+	}
+
+	hDef := startWireHarness(t, Options{})
+	defResp, err := hDef.conn.Initialize(t.Context(), acp.InitializeRequest{
+		ProtocolVersion: acp.ProtocolVersionNumber,
+	})
+	if err != nil {
+		t.Fatalf("default Initialize failed: %v", err)
+	}
+	if DefaultVersion != "0.1.0" || defResp.AgentInfo == nil || defResp.AgentInfo.Version != "0.1.0" {
+		t.Fatalf("expected default AgentInfo.Version 0.1.0, got %+v (DefaultVersion=%q)", defResp.AgentInfo, DefaultVersion)
 	}
 }
 
@@ -604,4 +617,114 @@ func TestInterpolatedRawOutputDefaultsAndSanitizedModel(t *testing.T) {
 		}
 	}
 	assertSanitizedModelCommand(t, h, sid)
+}
+
+func TestModelHealthCheckAndEnglishMode(t *testing.T) {
+	t.Parallel()
+	// Healthy server -> llm_ready: true
+	okSrv := newMockLlamaServer(t, nil, func(_ string, _ *http.Request) string { return "ok" })
+	hOK := startWireHarness(t, Options{
+		Adult:     true,
+		Lang:      config.LangEN,
+		LLMClient: ai.NewClient(okSrv.URL),
+	})
+	if _, err := hOK.conn.Initialize(t.Context(), acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber}); err != nil {
+		t.Fatal(err)
+	}
+	sidOK := mustNewSession(t, hOK, t.TempDir())
+	_, msgOK, _, updOK := mustPromptText(t, hOK, sidOK, "/model")
+	if updOK[0].rawOutput["llm_ready"] != true || !strings.Contains(msgOK, "yure Local Model Status") {
+		t.Fatalf("expected llm_ready=true and EN heading, got ready=%#v msg=%q", updOK[0].rawOutput["llm_ready"], msgOK)
+	}
+	_, badMsg, _, _ := mustPromptText(t, hOK, sidOK, "/fig --bogus-flag")
+	if !strings.Contains(badMsg, "argument error:") {
+		t.Fatalf("expected EN argument error, got %q", badMsg)
+	}
+
+	// Unreachable server -> llm_ready: false + EN offline /ask.
+	hDown := startWireHarness(t, Options{
+		Adult:     true,
+		Lang:      config.LangEN,
+		LLMClient: ai.NewClient("http://127.0.0.1:1"),
+	})
+	if _, err := hDown.conn.Initialize(t.Context(), acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber}); err != nil {
+		t.Fatal(err)
+	}
+	sidDown := mustNewSession(t, hDown, t.TempDir())
+	_, msgDown, _, updDown := mustPromptText(t, hDown, sidDown, "/model")
+	if updDown[0].rawOutput["llm_ready"] != false || !strings.Contains(msgDown, "offline") {
+		t.Fatalf("expected llm_ready=false when server unreachable, got ready=%#v msg=%q", updDown[0].rawOutput["llm_ready"], msgDown)
+	}
+	_, askMsg, _, _ := mustPromptText(t, hDown, sidDown, "/ask 400mL running")
+	if !strings.Contains(askMsg, "not a direct human measurement") || !strings.Contains(askMsg, "To connect a local model") {
+		t.Fatalf("expected EN offline /ask output, got:\n%s", askMsg)
+	}
+
+	// HTTP 503 server -> llm_ready: false via lazy ensureClientFn.
+	srv503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv503.Close()
+	s := NewServer(Options{Adult: true, Lang: config.LangEN})
+	s.ensureClientFn = func(_ context.Context, _ ai.AutoClientOptions) (*ai.Client, func(), string, error) {
+		return ai.NewClient(srv503.URL), func() {}, "loading", nil
+	}
+	if _, err := s.ensureLLM(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ready := s.currentLLMInfo(t.Context()); ready {
+		t.Fatal("expected currentLLMInfo ready=false for HTTP 503 server")
+	}
+}
+
+func TestEnglishSlashCommandSummariesHaveNoJapanese(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	csvPath := filepath.Join(dir, "drive.csv")
+	csvData := "t,fx,fy,fz,wx,wy,wz,ax,ay,az\n" +
+		"0.000,0,-9.81,0,0.1,0,0,0,0,0\n" +
+		"0.016,0,-9.81,0,0.1,0,0,0,0,0\n" +
+		"0.032,0,-9.81,0,0.1,0,0,0,0,0\n"
+	if err := os.WriteFile(csvPath, []byte(csvData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := startWireHarness(t, Options{
+		Adult:     true,
+		Lang:      config.LangEN,
+		LLMClient: ai.NewClient("http://127.0.0.1:1"),
+	})
+	if _, err := h.conn.Initialize(t.Context(), acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber}); err != nil {
+		t.Fatal(err)
+	}
+	sid := mustNewSession(t, h, dir)
+
+	cases := []struct {
+		cmd  string
+		want string
+	}{
+		{cmd: "/fig 743.54 none run_fitted", want: "**Case**:"},
+		{cmd: "/fps 743.54 none run_fitted", want: "**FPS Comparison**:"},
+		{cmd: "/physbone 743.54 none run_fitted", want: "**PhysBone Comparison**:"},
+		{cmd: "/garment 743.54 run_fitted", want: "**Garment Comparison (NONE | BRA | SPORTS)**:"},
+		{cmd: "/garment 400 run_unseen", want: "unverified/doubtful in NatuPy v0.1.0"},
+		{cmd: "/fold 400 none y 2.7 20", want: "**Half-Cycle Overlay Analysis**:"},
+		{cmd: "/sweep 743.54 none --freqs 2,3 --amps 5", want: "**Nonlinear Resonance Map**:"},
+		{cmd: "/sweep 743.54 bra --axes x,y --freqs 2,3 --amps 5", want: "**Axis Suppression Sweep**:"},
+		{cmd: "/doctor drive.csv", want: "**Diagnostic Summary**:"},
+	}
+
+	for _, tc := range cases {
+		_, msg, _, updates := mustPromptText(t, h, sid, tc.cmd)
+		if len(updates) != 1 || updates[0].status != acp.ToolCallStatusCompleted {
+			t.Fatalf("%s: expected completed tool update, got %+v", tc.cmd, updates)
+		}
+		if !strings.Contains(msg, tc.want) {
+			t.Fatalf("%s: missing %q in:\n%s", tc.cmd, tc.want, msg)
+		}
+		for _, r := range msg {
+			if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana) {
+				t.Fatalf("%s: leaked Japanese rune %q in EN output:\n%s", tc.cmd, r, msg)
+			}
+		}
+	}
 }

@@ -389,6 +389,11 @@ func drawMesh(cv *BrailleCanvas, vp Viewport, surf [physics.NumPoints]physics.Ve
 	}
 }
 
+// DrawFrontMesh draws the 19-point front surface lattice on cv using the given viewport and style.
+func DrawFrontMesh(cv *BrailleCanvas, vp Viewport, surf [physics.NumPoints]physics.Vec3, col ColorCode, prio uint8, dashed bool) {
+	drawMesh(cv, vp, surf, col, prio, dashed)
+}
+
 func traceExtremes(tr *physics.Trace, useFEM bool) (maxIdx, minIdx int, ok bool) {
 	if useFEM {
 		return tr.FEMTipExtremes()

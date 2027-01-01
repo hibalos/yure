@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -13,11 +14,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hibalos/yure/internal/config"
 )
 
 const (
@@ -29,6 +33,9 @@ const (
 	maxCapturedStderrBytes = 4096
 	modelFileV2            = "edama-yure-m20-v2.gguf"
 	modelFileV1            = "edama-yure-m20-v1.gguf"
+	goosWindows            = "windows"
+	llamaServerBin         = "llama-server"
+	llamaServerExe         = "llama-server.exe"
 )
 
 // ErrModelNotFound indicates that no local edama-yure GGUF model could be located.
@@ -182,25 +189,68 @@ func ResolveModelPath(explicit string) (string, error) {
 	return resolveModelPathWith(explicit, os.Getenv("YURE_MODEL"), cwd, exeDir, cacheDirs)
 }
 
-func isExecutableFile(path string) bool {
+func isWindowsExecutableExt(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".exe", ".bat", ".cmd", ".com":
+		return true
+	default:
+		return false
+	}
+}
+
+func isExecutableFileForOS(path, goos string) bool {
 	if strings.TrimSpace(path) == "" {
 		return false
 	}
-	info, err := os.Stat(path) //nolint:gosec // checks executable bit of resolved local llama-server binary
+	info, err := os.Stat(path) //nolint:gosec // checks executable bit or extension of resolved local llama-server binary
 	if err != nil || info.IsDir() {
 		return false
+	}
+	if goos == goosWindows {
+		return isWindowsExecutableExt(path)
 	}
 	return info.Mode()&0o111 != 0
 }
 
-func resolveLlamaServerWith(
+func lookUpLlamaServer(goos string, lookPath func(string) (string, error)) (string, error) {
+	if goos == goosWindows {
+		if p, err := lookPath(llamaServerExe); err == nil {
+			return p, nil
+		}
+	}
+	return lookPath(llamaServerBin)
+}
+
+func llamaServerFallbacks(goos string) []string {
+	if goos == goosWindows {
+		var out []string
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+			out = append(out,
+				filepath.Join(localApp, "llama.cpp", llamaServerExe),
+				filepath.Join(localApp, "Programs", "llama.cpp", llamaServerExe),
+				filepath.Join(localApp, "Microsoft", "WinGet", "Links", llamaServerExe),
+			)
+		}
+		if progFiles := strings.TrimSpace(os.Getenv("ProgramFiles")); progFiles != "" {
+			out = append(out, filepath.Join(progFiles, "llama.cpp", llamaServerExe))
+		}
+		if profile := strings.TrimSpace(os.Getenv("USERPROFILE")); profile != "" {
+			out = append(out, filepath.Join(profile, "scoop", "shims", llamaServerExe))
+		}
+		return out
+	}
+	return []string{"/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"}
+}
+
+func resolveLlamaServerForOS(
 	explicit string,
 	envBin string,
+	goos string,
 	lookPath func(string) (string, error),
 	fallbacks []string,
 ) (string, error) {
 	if strings.TrimSpace(explicit) != "" {
-		if isExecutableFile(explicit) {
+		if isExecutableFileForOS(explicit, goos) {
 			return explicit, nil
 		}
 		if p, err := lookPath(explicit); err == nil {
@@ -209,31 +259,44 @@ func resolveLlamaServerWith(
 		return "", fmt.Errorf("%w: %q is not executable", ErrLlamaServerNotFound, explicit)
 	}
 	if strings.TrimSpace(envBin) != "" {
-		if isExecutableFile(envBin) {
+		if isExecutableFileForOS(envBin, goos) {
 			return envBin, nil
 		}
 		if p, err := lookPath(envBin); err == nil {
 			return p, nil
 		}
 	}
-	if p, err := lookPath("llama-server"); err == nil {
+	if p, err := lookUpLlamaServer(goos, lookPath); err == nil {
 		return p, nil
 	}
 	for _, fb := range fallbacks {
-		if isExecutableFile(fb) {
+		if isExecutableFileForOS(fb, goos) {
 			return fb, nil
 		}
+	}
+	if goos == goosWindows {
+		return "", fmt.Errorf("%w: checked YURE_LLAMA_SERVER, PATH (llama-server.exe), %%LOCALAPPDATA%%\\llama.cpp, %%ProgramFiles%%\\llama.cpp, and scoop shims", ErrLlamaServerNotFound)
 	}
 	return "", fmt.Errorf("%w: checked YURE_LLAMA_SERVER, PATH, /opt/homebrew/bin, and /usr/local/bin", ErrLlamaServerNotFound)
 }
 
+func resolveLlamaServerWith(
+	explicit string,
+	envBin string,
+	lookPath func(string) (string, error),
+	fallbacks []string,
+) (string, error) {
+	return resolveLlamaServerForOS(explicit, envBin, runtime.GOOS, lookPath, fallbacks)
+}
+
 // ResolveLlamaServer locates the llama-server executable.
 func ResolveLlamaServer(explicit string) (string, error) {
-	return resolveLlamaServerWith(
+	return resolveLlamaServerForOS(
 		explicit,
 		os.Getenv("YURE_LLAMA_SERVER"),
+		runtime.GOOS,
 		exec.LookPath,
-		[]string{"/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"},
+		llamaServerFallbacks(runtime.GOOS),
 	)
 }
 
@@ -557,25 +620,55 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 	return n, nil
 }
 
-func writeStreamToFile(ctx context.Context, srcURL, partPath string, progress io.Writer) (int64, error) {
+const minGGUFHeaderBytes = 24
+
+func validateGGUFFile(path string) error {
+	f, err := os.Open(filepath.Clean(path))
+	if err != nil {
+		return fmt.Errorf("open downloaded model file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat downloaded model file: %w", err)
+	}
+	if info.Size() < minGGUFHeaderBytes {
+		return fmt.Errorf("invalid GGUF file: size %d bytes is smaller than minimum header (%d bytes)", info.Size(), minGGUFHeaderBytes)
+	}
+	var hdr [8]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return fmt.Errorf("read GGUF header: %w", err)
+	}
+	if string(hdr[0:4]) != "GGUF" {
+		return errors.New("invalid GGUF file: missing GGUF magic header")
+	}
+	ver := binary.LittleEndian.Uint32(hdr[4:8])
+	if ver != 2 && ver != 3 {
+		return fmt.Errorf("invalid GGUF file: unsupported version %d (expected 2 or 3)", ver)
+	}
+	return nil
+}
+
+func writeStreamToFile(ctx context.Context, srcURL string, f *os.File, progress io.Writer) (int64, error) {
+	safeURL := config.SanitizeURL(srcURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srcURL, nil)
 	if err != nil {
-		return 0, err
+		_ = f.Close()
+		return 0, fmt.Errorf("build download request for %s: %s", safeURL, sanitizeNetErr(err))
 	}
 	httpClient := &http.Client{}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return 0, err
+		_ = f.Close()
+		return 0, fmt.Errorf("download model from %s: %s", safeURL, sanitizeNetErr(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("download model HTTP %d: %s", resp.StatusCode, resp.Status)
+		_ = f.Close()
+		return 0, fmt.Errorf("download model %s HTTP %d: %s", safeURL, resp.StatusCode, resp.Status)
 	}
 
-	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // user-requested destination path for GGUF download
-	if err != nil {
-		return 0, fmt.Errorf("create temp model file: %w", err)
-	}
 	var dst io.Writer = f
 	if progress != nil {
 		dst = io.MultiWriter(f, &progressWriter{w: progress, total: resp.ContentLength})
@@ -602,28 +695,42 @@ func writeStreamToFile(ctx context.Context, srcURL, partPath string, progress io
 	return written, nil
 }
 
-// PullModel downloads a GGUF file over HTTP(S) to dstPath.part and atomically renames it into place.
+// PullModel downloads a GGUF file over HTTP(S) to a unique temp file, validates its header,
+// and atomically renames it into place so existing models stay intact on failure.
 func PullModel(ctx context.Context, srcURL, dstPath string, progress io.Writer) error {
+	safeURL := config.SanitizeURL(srcURL)
 	parsed, err := url.Parse(strings.TrimSpace(srcURL))
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return fmt.Errorf("invalid model URL %q (expected http:// or https://)", srcURL)
+		return fmt.Errorf("invalid model URL %q (expected http:// or https://)", safeURL)
 	}
 	if strings.TrimSpace(dstPath) == "" {
 		return errors.New("destination model path must not be empty")
 	}
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
+	dir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("create model directory: %w", err)
 	}
 
-	partPath := dstPath + ".part"
+	tmp, err := os.CreateTemp(dir, ".yure-pull-*.part")
+	if err != nil {
+		return fmt.Errorf("create temp model file: %w", err)
+	}
+	partPath := tmp.Name()
 	removePart := true
 	defer func() {
 		if removePart {
 			_ = os.Remove(partPath)
 		}
 	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp model file: %w", err)
+	}
 
-	if _, err := writeStreamToFile(ctx, parsed.String(), partPath, progress); err != nil {
+	if _, err := writeStreamToFile(ctx, parsed.String(), tmp, progress); err != nil {
+		return err
+	}
+	if err := validateGGUFFile(partPath); err != nil {
 		return err
 	}
 	if err := os.Rename(partPath, dstPath); err != nil {

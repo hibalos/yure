@@ -330,7 +330,7 @@ var ragBridges = [][2]string{
 	{"蝶形", "zhou butterfly-like"},
 	{"論文", "scurr zhou"},
 	{"文献", "scurr zhou"},
-	{"evolved", "evolved-bra"},
+	{"evolved", topicEvolvedBra},
 	{"tawawa", "tawawa"},
 	{"fem", "fem"},
 	{"体積", "volume"},
@@ -343,8 +343,8 @@ var ragBridges = [][2]string{
 	{"太もも", "momophys"},
 	{"ギャザー", "symplect3d"},
 	{"二層布", "symplect3d"},
-	{"過圧縮", "evolved-bra"},
-	{"締め付け", "evolved-bra"},
+	{"過圧縮", topicEvolvedBra},
+	{"締め付け", topicEvolvedBra},
 }
 
 func queryTokens(normQuery string) map[string]struct{} {

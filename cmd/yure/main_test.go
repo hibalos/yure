@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"math"
 	"net/http"
@@ -105,23 +106,26 @@ func TestRunSubcommands(t *testing.T) {
 	}
 
 	const (
-		cmdFig     = "fig"
-		cmdLab     = "lab"
-		cmdFold    = "fold"
-		cmdAsk     = "ask"
-		cmdACP     = "acp"
-		cmdDoctor  = "doctor"
-		cmdModel   = "model"
-		cmdConfig  = "config"
-		subPath    = "path"
-		flagAdult  = "--adult"
-		flagVolume = "--volume"
-		flagCond   = "--condition"
-		flagMotion = "--motion"
-		flagLens   = "--lens"
-		flagModel  = "--model"
-		flagHelp   = "--help"
-		volRef     = "743.54"
+		cmdFig        = "fig"
+		cmdLab        = "lab"
+		cmdFold       = "fold"
+		cmdSweep      = "sweep"
+		cmdAsk        = "ask"
+		cmdACP        = "acp"
+		cmdDoctor     = "doctor"
+		cmdModel      = "model"
+		cmdConfig     = "config"
+		subPath       = "path"
+		flagAdult     = "--adult"
+		flagVolume    = "--volume"
+		flagCond      = "--condition"
+		flagMotion    = "--motion"
+		flagLens      = "--lens"
+		flagModel     = "--model"
+		flagHelp      = "--help"
+		flagLLMURL    = "--llm-url"
+		flagNoAutoLLM = "--no-auto-llm"
+		volRef        = "743.54"
 	)
 
 	tests := []struct {
@@ -131,7 +135,7 @@ func TestRunSubcommands(t *testing.T) {
 		wantStderr string
 		wantErr    bool
 	}{
-		{name: "help", args: []string{"help"}, wantOut: "yure acp"},
+		{name: cmdHelp, args: []string{cmdHelp}, wantOut: "yure acp"},
 		{name: "acp_help", args: []string{cmdACP, flagHelp}, wantStderr: "confirm adult-body model scope"},
 		{name: "unknown", args: []string{"bogus"}, wantErr: true},
 		{name: "fig_missing_adult", args: []string{cmdFig}, wantErr: true},
@@ -140,24 +144,24 @@ func TestRunSubcommands(t *testing.T) {
 		{name: "fig_lens_fps", args: []string{cmdFig, flagAdult, flagVolume, volRef, flagLens, "fps"}, wantOut: "30 FPS"},
 		{name: "fig_lens_physbone", args: []string{cmdFig, flagAdult, flagVolume, volRef, flagLens, "physbone"}, wantOut: "PB PHASE"},
 		{name: "fig_invalid_lens", args: []string{cmdFig, flagAdult, flagLens, "bogus"}, wantErr: true},
-		{name: "sweep_compare_axes", args: []string{"sweep", flagAdult, flagVolume, volRef, flagCond, physics.CondNone, "--compare", "bra", "--axes", "x,y", "--freqs", "2,3", "--amps", "5"}, wantOut: "SWEEP DIFF"},
+		{name: "sweep_compare_axes", args: []string{cmdSweep, flagAdult, flagVolume, volRef, flagCond, physics.CondNone, "--compare", "bra", "--axes", "x,y", "--freqs", "2,3", "--amps", "5"}, wantOut: "SWEEP DIFF"},
 		{name: "fig_mesh", args: []string{cmdFig, flagAdult, flagVolume, "400", "--view", "mesh"}, wantOut: "FRONT MESH (X-Y)"},
 		{name: "fig_orbit_front", args: []string{cmdFig, flagAdult, flagVolume, "400", "--view", "orbit", "--plane", "front"}, wantOut: "ORBIT FRONT (X-Y)"},
 		{name: "fig_plane_phase", args: []string{cmdFig, flagAdult, flagVolume, "400", "--plane", "phase"}, wantOut: "PHASE (Y-Vy)"},
 		{name: "fig_invalid_view", args: []string{cmdFig, flagAdult, "--view", "bad"}, wantErr: true},
 		{name: "lab_invalid_motion", args: []string{cmdLab, flagAdult, flagMotion, "jump"}, wantErr: true},
-		{name: "lab_accepts_llm_url", args: []string{cmdLab, flagAdult, "--llm-url", "http://127.0.0.1:1", flagMotion, "jump"}, wantErr: true},
+		{name: "lab_accepts_llm_url", args: []string{cmdLab, flagAdult, flagLLMURL, testOfflineURL, flagMotion, "jump"}, wantErr: true},
 		{name: cmdFold, args: []string{cmdFold, flagAdult, flagVolume, "400"}, wantOut: "FOLD (Half-Cycle Overlay)"},
 		{name: "fig_interp_500", args: []string{cmdFig, flagAdult, flagVolume, "500", flagCond, physics.CondNone, flagMotion, "run_fitted"}, wantOut: "[INTERPOLATED]"},
 		{name: "fold_interp_500", args: []string{cmdFold, flagAdult, flagVolume, "500", flagCond, physics.CondNone}, wantOut: "[INTERPOLATED]"},
-		{name: "sweep_interp_500", args: []string{"sweep", flagAdult, flagVolume, "500", flagCond, physics.CondNone, "--axis", "y", "--freqs", "2,3", "--amps", "5"}, wantOut: "[INTERPOLATED]"},
-		{name: "global_lang_invalid", args: []string{"--lang", "fr", "help"}, wantErr: true},
+		{name: "sweep_interp_500", args: []string{cmdSweep, flagAdult, flagVolume, "500", flagCond, physics.CondNone, "--axis", "y", "--freqs", "2,3", "--amps", "5"}, wantOut: "[INTERPOLATED]"},
+		{name: "global_lang_invalid", args: []string{"--lang", "fr", cmdHelp}, wantErr: true},
 		{name: "config_usage_error", args: []string{cmdConfig}, wantStderr: "yure config show", wantErr: true},
 		{name: cmdDoctor, args: []string{cmdDoctor, csvPath}, wantOut: "yure doctor"},
 		{name: "doctor_error_exit", args: []string{cmdDoctor, badCSVPath}, wantOut: "[ERROR]", wantErr: true},
 		{name: "doctor_help", args: []string{cmdDoctor, flagHelp}, wantStderr: "Usage: yure doctor"},
-		{name: "ask_flag_after_positional", args: []string{cmdAsk, "400mL ストラップ", flagAdult, "--llm-url", "http://127.0.0.1:1"}, wantOut: "PLAN: FALLBACK"},
-		{name: "ask_no_auto_llm", args: []string{cmdAsk, flagAdult, "--no-auto-llm", "--llm-url", "http://127.0.0.1:1", "400mL ストラップ"}, wantOut: "PLAN: FALLBACK"},
+		{name: "ask_flag_after_positional", args: []string{cmdAsk, "400mL ストラップ", flagAdult, flagLLMURL, testOfflineURL}, wantOut: "PLAN: FALLBACK"},
+		{name: "ask_no_auto_llm", args: []string{cmdAsk, flagAdult, flagNoAutoLLM, flagLLMURL, testOfflineURL, "400mL ストラップ"}, wantOut: "PLAN: FALLBACK"},
 		{name: "ask_missing_adult_skips_sidecar", args: []string{cmdAsk, flagModel, "/nonexistent/model.gguf", "test"}, wantErr: true},
 		{name: "model_usage_error", args: []string{cmdModel}, wantStderr: "yure model status", wantErr: true},
 		{name: "model_path_missing", args: []string{cmdModel, subPath, flagModel, "/nonexistent/model.gguf"}, wantErr: true},
@@ -214,9 +218,20 @@ func TestRunModelCommands(t *testing.T) {
 		t.Fatalf("model path = %q, want %q", got, fakeGGUF)
 	}
 
+	validGGUF := func(extra string) []byte {
+		var buf bytes.Buffer
+		buf.WriteString("GGUF")
+		var ver [4]byte
+		binary.LittleEndian.PutUint32(ver[:], 3)
+		buf.Write(ver[:])
+		buf.Write(make([]byte, 16))
+		buf.WriteString(extra)
+		return buf.Bytes()
+	}
+	wantGGUF := validGGUF("-remote-data")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("GGUF-remote-data"))
+		_, _ = w.Write(wantGGUF)
 	}))
 	defer srv.Close()
 
@@ -230,8 +245,8 @@ func TestRunModelCommands(t *testing.T) {
 		t.Fatalf("model pull stdout missing path: %s", stdout.String())
 	}
 	got, err := os.ReadFile(pullDst) //nolint:gosec // reads test output under t.TempDir()
-	if err != nil || string(got) != "GGUF-remote-data" {
-		t.Fatalf("unexpected downloaded file: %q err=%v", string(got), err)
+	if err != nil || !bytes.Equal(got, wantGGUF) {
+		t.Fatalf("unexpected downloaded file: len=%d err=%v", len(got), err)
 	}
 }
 
@@ -248,11 +263,20 @@ func TestReorderAskArgsWithModel(t *testing.T) {
 	}
 }
 
+const (
+	testFlagAdult     = "--adult"
+	testCmdLab        = "lab"
+	testCmdSweep      = "sweep"
+	testFlagLLMURL    = "--llm-url"
+	testFlagNoAutoLLM = "--no-auto-llm"
+	testOfflineURL    = "http://127.0.0.1:1"
+)
+
 func TestRunDatasetWritesFiles(t *testing.T) {
 	t.Parallel()
 	outDir := filepath.Join(t.TempDir(), "data")
 	var stdout, stderr bytes.Buffer
-	if err := run(t.Context(), []string{"dataset", "--adult", "-o", outDir, "--seed", "42"}, &stdout, &stderr, false); err != nil {
+	if err := run(t.Context(), []string{"dataset", testFlagAdult, "-o", outDir, "--seed", "42"}, &stdout, &stderr, false); err != nil {
 		t.Fatalf("run dataset failed: %v (stderr=%s)", err, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "Generated ") {
@@ -315,14 +339,14 @@ func TestConfirmAdultInteractive(t *testing.T) {
 func TestRunLabYesRequiresAdult(t *testing.T) {
 	t.Parallel()
 	var stdout, stderr bytes.Buffer
-	err := run(t.Context(), []string{"lab", "--yes"}, &stdout, &stderr, false)
-	if err == nil || !strings.Contains(err.Error(), "--adult") {
+	err := run(t.Context(), []string{testCmdLab, "--yes"}, &stdout, &stderr, false)
+	if err == nil || !strings.Contains(err.Error(), testFlagAdult) {
 		t.Fatalf("expected error requiring --adult when passing --yes alone, got %v", err)
 	}
 
 	stdout.Reset()
 	stderr.Reset()
-	err = run(t.Context(), []string{"lab", "--no-splash", "--motion", "jump"}, &stdout, &stderr, false)
+	err = run(t.Context(), []string{testCmdLab, "--no-splash", "--motion", "jump"}, &stdout, &stderr, false)
 	if err == nil || !strings.Contains(err.Error(), "motion preset") {
 		t.Fatalf("expected lab without --adult to proceed to motion validation, got %v", err)
 	}
@@ -512,9 +536,9 @@ func TestConfigPrecedenceAndBrokenConfigRecovery(t *testing.T) {
 	}
 	for _, helpArgs := range [][]string{
 		{"fig", flagHelp},
-		{"lab", flagHelp},
+		{testCmdLab, flagHelp},
 		{cmdFold, flagHelp},
-		{"sweep", flagHelp},
+		{testCmdSweep, flagHelp},
 		{cmdAsk, flagHelp},
 		{cmdACP, flagHelp},
 		{cmdModel, "status", flagHelp},
@@ -535,4 +559,121 @@ func TestConfigPrecedenceAndBrokenConfigRecovery(t *testing.T) {
 		t.Fatalf("expected recovery warning on stderr, got %q", stderr.String())
 	}
 	assertContainsStrings(t, mustRunCapture(t, []string{cmdConfig, "show"}), "lang              : en")
+}
+
+func TestIsTerminalFileRejectsDevNull(t *testing.T) {
+	t.Parallel()
+	if isTerminalFile(nil) {
+		t.Fatal("expected nil file not to be a terminal")
+	}
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = devNull.Close() }()
+	if isTerminalFile(devNull) {
+		t.Fatalf("expected %s not to be detected as a terminal", os.DevNull)
+	}
+	reg, err := os.CreateTemp(t.TempDir(), "reg-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reg.Close() }()
+	if isTerminalFile(reg) {
+		t.Fatal("expected regular file not to be detected as a terminal")
+	}
+}
+
+func TestRejectExtraArgsAndFlagCombos(t *testing.T) {
+	t.Parallel()
+	const extraArg = "extra"
+	cases := [][]string{
+		{"fig", testFlagAdult, extraArg},
+		{testCmdLab, testFlagAdult, extraArg},
+		{"fold", testFlagAdult, extraArg},
+		{testCmdSweep, testFlagAdult, extraArg},
+		{"acp", testFlagAdult, extraArg},
+		{"dataset", testFlagAdult, extraArg},
+		{"fig", testFlagAdult, "--lens", "garment", "--condition", "bad"},
+		{testCmdSweep, testFlagAdult, "--axes", "invalid"},
+		{testCmdSweep, testFlagAdult, "--axes", "x,y"},
+	}
+	for _, argv := range cases {
+		var stdout, stderr bytes.Buffer
+		if err := run(t.Context(), argv, &stdout, &stderr, false); err == nil {
+			t.Fatalf("expected error for %v, got nil", argv)
+		}
+	}
+}
+
+func TestAskLangENAndUsageAmps(t *testing.T) {
+	t.Parallel()
+	var stdout, stderr bytes.Buffer
+	if err := run(t.Context(), []string{cmdHelp}, &stdout, &stderr, false); err != nil {
+		t.Fatal(err)
+	}
+	assertContainsStrings(t, stdout.String(), "--amps 1,5,10,15,20", "--lang auto|ja|en")
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(t.Context(), []string{"ask", testFlagAdult, "--lang", "en", testFlagNoAutoLLM, testFlagLLMURL, testOfflineURL, "400mL running"}, &stdout, &stderr, false); err != nil {
+		t.Fatalf("ask --lang en failed: %v (stderr=%s)", err, stderr.String())
+	}
+	assertContainsStrings(t, stdout.String(), "not a direct human measurement", "To connect a local model")
+}
+
+func TestAskNegativeVolumeIsRangeErrorNotFlagError(t *testing.T) {
+	t.Parallel()
+	for _, argv := range [][]string{
+		{"ask", testFlagAdult, testFlagNoAutoLLM, "-500mL 走行"},
+		{"ask", testFlagAdult, testFlagNoAutoLLM, "--", "-500mL 走行"},
+	} {
+		var stdout, stderr bytes.Buffer
+		err := run(t.Context(), argv, &stdout, &stderr, false)
+		if err == nil {
+			t.Fatalf("expected range error for %v, got nil", argv)
+		}
+		if strings.Contains(err.Error(), "flag provided but not defined") {
+			t.Fatalf("negative volume query was misparsed as flag for %v: %v", argv, err)
+		}
+		if !strings.Contains(err.Error(), "100") || !strings.Contains(err.Error(), "984.55") {
+			t.Fatalf("expected volume range error for %v, got: %v", argv, err)
+		}
+	}
+}
+
+func TestVersionFlags(t *testing.T) {
+	t.Parallel()
+	want := "yure " + version + "\n"
+	for _, arg := range []string{"version", "--version", "-v"} {
+		var stdout, stderr bytes.Buffer
+		if err := run(t.Context(), []string{arg}, &stdout, &stderr, false); err != nil {
+			t.Fatalf("run(%q) failed: %v (stderr=%s)", arg, err, stderr.String())
+		}
+		if stdout.String() != want {
+			t.Fatalf("run(%q) stdout = %q, want %q", arg, stdout.String(), want)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("run(%q) expected empty stderr, got %q", arg, stderr.String())
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := run(t.Context(), []string{"version", "extra"}, &stdout, &stderr, false); err == nil {
+		t.Fatal("expected error for extra argument to version")
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(t.Context(), []string{"version", "--help"}, &stdout, &stderr, false); err != nil {
+		t.Fatalf("version --help failed: %v", err)
+	}
+	assertContainsStrings(t, stdout.String(), "--version", "yure version")
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(t.Context(), []string{cmdHelp}, &stdout, &stderr, false); err != nil {
+		t.Fatalf("help failed: %v", err)
+	}
+	assertContainsStrings(t, stdout.String(), "yure version | --version | -v")
 }

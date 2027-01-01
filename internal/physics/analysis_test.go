@@ -123,3 +123,55 @@ func TestRunFoldAndSweepRejectInvalidInputs(t *testing.T) {
 		})
 	}
 }
+
+func TestNaturalFrequenciesWithParts(t *testing.T) {
+	t.Parallel()
+	base, err := NaturalFrequencies(ReferenceVolumeML, CondNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withDef, err := NaturalFrequenciesWithParts(ReferenceVolumeML, CondNone, DefaultParts(), 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(base[0]-withDef[0]) > 1e-12 {
+		t.Fatalf("NaturalFrequencies f1=%g != NaturalFrequenciesWithParts default f1=%g", base[0], withDef[0])
+	}
+	if math.Abs(base[0]-2.74) >= 0.05 {
+		t.Fatalf("expected 743.54/none default f1 ~= 2.74 Hz, got %.4f Hz", base[0])
+	}
+
+	linParts := LinearTwinParts()
+	lin, err := NaturalFrequenciesWithParts(ReferenceVolumeML, CondNone, linParts, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(lin[0]-base[0]) > 1e-12 {
+		t.Fatalf("expected StrapLinear f1=%g to match StrapFull f1=%g", lin[0], base[0])
+	}
+
+	offParts := DefaultParts()
+	offParts.Strap = StrapOff
+	off, err := NaturalFrequenciesWithParts(ReferenceVolumeML, CondNone, offParts, 1.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off[0] >= base[0] || math.Abs(off[0]-2.03) >= 0.05 {
+		t.Fatalf("expected 743.54/none strap=OFF f1 ~= 2.03 Hz (< %.4f), got %.4f Hz", base[0], off[0])
+	}
+
+	soft, err := NaturalFrequenciesWithParts(ReferenceVolumeML, CondNone, DefaultParts(), 2.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSoft := base[0] / math.Sqrt(2.0)
+	if math.Abs(soft[0]-wantSoft) > 1e-9 {
+		t.Fatalf("expected softness=2.0 f1=%.9f, got %.9f", wantSoft, soft[0])
+	}
+
+	for _, badSoft := range []float64{-0.5, math.NaN(), math.Inf(1)} {
+		if _, err := NaturalFrequenciesWithParts(ReferenceVolumeML, CondNone, DefaultParts(), badSoft); err == nil {
+			t.Fatalf("expected error for invalid softness=%g", badSoft)
+		}
+	}
+}

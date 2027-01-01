@@ -40,6 +40,8 @@ const (
 	inputPromptPlain = "AI › "
 	inputPromptWidth = 5
 	inputPlaceholder = "質問や操作をどうぞ（例: スポーツブラに替えて）"
+	aiResolveTimeout = 12 * time.Second
+	aiExplainTimeout = 25 * time.Second
 
 	keyCtrlC = "ctrl+c"
 	keyEnter = "enter"
@@ -82,62 +84,73 @@ type pinnedSnapshot struct {
 
 // LabModel holds the state for the interactive yure lab TUI.
 type LabModel struct {
-	stage            labStage
-	focus            focusMode
-	ageGateAccept    bool
-	showSplash       bool
-	declinedAgeGate  bool
-	splash           *splashData
-	splashFrame      int
-	autoClientOpts   *ai.AutoClientOptions
-	ensureClient     ensureClientFunc
-	cleanup          func()
-	llmGuard         *llmCleanupGuard
-	llmWarmupStarted bool
-	llmWarming       bool
-	llmReady         bool
-	lang             config.Lang
-	configPath       string
-	volumeML         float64
-	volIdx           int
-	condIdx          int
-	motionIdx        int
-	viewIdx          int
-	lensIdx          int
-	speedIdx         int
-	parts            physics.PartsConfig
-	softness         float64
-	damping          float64
-	playing          bool
-	cursor           int
-	simTime          float64
-	lastTick         time.Time
-	showPtMap        bool
-	active           *physics.Trace
-	twin             *physics.Trace
-	garmentRes       *physics.GarmentComparisonResult
-	fpsRes           *physics.FPSComparisonResult
-	physboneRes      *physics.PhysBoneComparisonResult
-	pinned           *pinnedSnapshot
-	statusMsg        string
-	statusErr        bool
-	llm              *ai.Client
-	input            textinput.Model
-	history          []string
-	historyIdx       int
-	historyDraft     string
-	aiReqID          int
-	aiLoading        bool
-	aiStatus         string
-	aiPanelOpen      bool
-	aiTitle          string
-	aiText           string
-	aiScroll         int
-	helpScroll       int
-	settingsCursor   settingItem
-	width            int
-	height           int
-	useColor         bool
+	stage                labStage
+	mode                 labMode
+	focus                focusMode
+	prevFocus            focusMode
+	ageGateAccept        bool
+	showSplash           bool
+	declinedAgeGate      bool
+	splash               *splashData
+	splashFrame          int
+	autoClientOpts       *ai.AutoClientOptions
+	ensureClient         ensureClientFunc
+	cleanup              func()
+	llmGuard             *llmCleanupGuard
+	llmWarmupStarted     bool
+	llmWarming           bool
+	llmReady             bool
+	lang                 config.Lang
+	configPath           string
+	volumeML             float64
+	volIdx               int
+	condIdx              int
+	motionIdx            int
+	viewIdx              int
+	lensIdx              int
+	speedIdx             int
+	freeSpeedIdx         int
+	parts                physics.PartsConfig
+	softness             float64
+	damping              float64
+	playing              bool
+	comparePlaying       bool
+	freeSway             *freeSwayState
+	cursor               int
+	simTime              float64
+	lastTick             time.Time
+	showPtMap            bool
+	active               *physics.Trace
+	twin                 *physics.Trace
+	garmentRes           *physics.GarmentComparisonResult
+	fpsRes               *physics.FPSComparisonResult
+	physboneRes          *physics.PhysBoneComparisonResult
+	pinned               *pinnedSnapshot
+	statusMsg            string
+	statusErr            bool
+	llm                  *ai.Client
+	input                textinput.Model
+	history              []string
+	historyIdx           int
+	historyDraft         string
+	aiReqID              int
+	aiCancel             context.CancelFunc
+	aiStartedAt          time.Time
+	lastAIQuery          string
+	aiLoading            bool
+	aiStatus             string
+	aiPanelOpen          bool
+	aiTitle              string
+	aiText               string
+	aiScroll             int
+	helpScroll           int
+	settingsCursor       settingItem
+	settingsScroll       int
+	settingsManualScroll bool
+	exportDir            string
+	width                int
+	height               int
+	useColor             bool
 }
 
 var (
@@ -313,10 +326,12 @@ func NewLabModelWithOptions(opts LabOptions) (*LabModel, error) {
 		motionIdx:      mIdx,
 		viewIdx:        viewIdx,
 		speedIdx:       1, // 0.25x slow-motion by default for clear observation
+		freeSpeedIdx:   2, // 1.00x real-time default for Free Sway
 		parts:          physics.DefaultParts(),
 		softness:       1.0,
 		damping:        1.0,
 		playing:        true,
+		comparePlaying: true,
 		llm:            opts.LLM,
 		input:          newLabTextInput(),
 		historyIdx:     -1,
@@ -352,8 +367,9 @@ func (m *LabModel) DeclinedAgeGate() bool {
 	return m.declinedAgeGate
 }
 
-// Cleanup cancels any in-flight LLM warmup and shuts down any managed sidecar idempotently.
+// Cleanup cancels any in-flight LLM warmup or AI request and shuts down any managed sidecar idempotently.
 func (m *LabModel) Cleanup() {
+	m.cancelAICtx()
 	if m.llmGuard != nil {
 		m.llmGuard.Close()
 	}
@@ -413,21 +429,18 @@ func (m *LabModel) recompute() error {
 			return err
 		}
 		m.garmentRes = res
-		m.active = res.None
 	case render.LensFPS:
 		res, err := physics.SimulateFPSComparison(vol, cond, motion, true)
 		if err != nil {
 			return err
 		}
 		m.fpsRes = res
-		m.active = res.Native
 	case render.LensPhysBone:
 		res, err := physics.SimulatePhysBoneComparison(vol, cond, motion, true)
 		if err != nil {
 			return err
 		}
 		m.physboneRes = res
-		m.active = res.NatuPy
 	case render.LensAblation:
 	}
 
@@ -463,6 +476,12 @@ func (m *LabModel) clearStatus() {
 func (m *LabModel) applyRecompute() {
 	if err := m.recompute(); err != nil {
 		m.setStatusError(m.tr("計算エラー: ", "Simulation error: ") + err.Error())
+		return
+	}
+	if m.mode == modeFreeSway && m.freeSway != nil {
+		if err := m.rebuildFreeSwayModel(true); err != nil {
+			m.setStatusError(m.tr("計算エラー: ", "Simulation error: ") + err.Error())
+		}
 	}
 }
 
@@ -496,6 +515,10 @@ func (m *LabModel) handleLabTick(msg tickMsg) tea.Cmd {
 		elapsed = min(0.25, max(0.0, now.Sub(m.lastTick).Seconds()))
 	}
 	m.lastTick = now
+	if m.mode == modeFreeSway {
+		m.stepFreeSwayElapsed(elapsed)
+		return m.tickCmd()
+	}
 	if m.playing && m.active != nil && len(m.active.Frames) > 0 && m.active.DT > 0 {
 		duration := float64(len(m.active.Frames)) * m.active.DT
 		m.simTime = math.Mod(m.simTime+elapsed*labSpeeds[m.speedIdx], duration)
@@ -511,9 +534,13 @@ func (m *LabModel) handleLabTick(msg tickMsg) tea.Cmd {
 func (m *LabModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		m.releaseDrag(false)
 		m.width = msg.Width
 		m.height = msg.Height
 		m.syncInputAppearance(m.width)
+		return m, nil
+	case tea.BlurMsg:
+		m.releaseDrag(false)
 		return m, nil
 	case llmWarmupDoneMsg:
 		m.handleLLMWarmupDone(msg)
@@ -528,10 +555,32 @@ func (m *LabModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.handleExplainDone(msg)
 	case tea.PasteMsg:
 		return m, m.handlePaste(msg)
+	case tea.MouseClickMsg:
+		return m, m.handleMouseClick(msg)
+	case tea.MouseMotionMsg:
+		m.handleLabMouseMotion(msg)
+		return m, nil
+	case tea.MouseReleaseMsg:
+		m.handleLabMouseRelease(msg)
+		return m, nil
+	case tea.MouseWheelMsg:
+		return m, m.handleMouseWheel(msg)
 	case tea.KeyPressMsg:
 		return m, m.handleStageKey(msg)
 	}
 	return m, nil
+}
+
+func (m *LabModel) handleLabMouseMotion(msg tea.MouseMotionMsg) {
+	if m.stage == stageLab && m.mode == modeFreeSway {
+		m.freeSwayMouseMotion(msg.X, msg.Y, msg.Button)
+	}
+}
+
+func (m *LabModel) handleLabMouseRelease(msg tea.MouseReleaseMsg) {
+	if m.stage == stageLab && m.mode == modeFreeSway {
+		m.freeSwayMouseUp(msg.X, msg.Y, msg.Button)
+	}
 }
 
 func (m *LabModel) handleStageKey(msg tea.KeyPressMsg) tea.Cmd {
@@ -570,28 +619,42 @@ func (m *LabModel) handlePaste(msg tea.PasteMsg) tea.Cmd {
 	return batchNonNil(focusCmd, cmd)
 }
 
-func (m *LabModel) resolveCmdAsync(reqID int, query string) tea.Cmd {
+func (m *LabModel) cancelAICtx() {
+	if m.aiCancel != nil {
+		m.aiCancel()
+		m.aiCancel = nil
+	}
+}
+
+func (m *LabModel) startAICtx(timeout time.Duration) context.Context {
+	m.cancelAICtx()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	m.aiCancel = cancel
+	return ctx
+}
+
+func (m *LabModel) resolveCmdAsync(ctx context.Context, reqID int, query string) tea.Cmd {
 	client := m.llm
 	return func() tea.Msg {
-		res := client.ResolveLabCommand(context.Background(), query)
+		res := client.ResolveLabCommand(ctx, query)
 		return labCmdResolvedMsg{reqID: reqID, query: query, res: res}
 	}
 }
 
-func (m *LabModel) explainStateAsync(reqID int, query string, snap ai.LabSnapshot) tea.Cmd {
+func (m *LabModel) explainStateAsync(ctx context.Context, reqID int, query string, snap ai.LabSnapshot) tea.Cmd {
 	client := m.llm
 	lang := string(m.lang)
 	return func() tea.Msg {
-		res := client.ExplainLabStateWithLang(context.Background(), query, snap, lang)
+		res := client.ExplainLabStateWithLang(ctx, query, snap, lang)
 		return labExplainDoneMsg{reqID: reqID, query: query, res: res}
 	}
 }
 
-func (m *LabModel) explainKnowledgeAsync(reqID int, query string) tea.Cmd {
+func (m *LabModel) explainKnowledgeAsync(ctx context.Context, reqID int, query string) tea.Cmd {
 	client := m.llm
 	lang := string(m.lang)
 	return func() tea.Msg {
-		res := client.ExplainKnowledgeWithLang(context.Background(), query, lang)
+		res := client.ExplainKnowledgeWithLang(ctx, query, lang)
 		return labExplainDoneMsg{reqID: reqID, query: query, res: res}
 	}
 }
@@ -608,22 +671,39 @@ func (m *LabModel) handleCmdResolved(msg labCmdResolvedMsg) tea.Cmd {
 	if !msg.res.FromLLM {
 		source = "fallback"
 	}
-	if msg.res.Command.NeedsExplain() {
+	if msg.res.Command.NeedsExplain() || applied == "" {
 		m.aiLoading = true
 		m.aiStatus = m.tr("AI: 解説を生成中…", "AI: Generating explanation...")
 		if applied != "" {
 			m.setStatus(fmt.Sprintf("AI (%s): %s", source, applied))
 		}
-		if msg.res.Command.Intent == ai.IntentExplain && !msg.res.Command.HasControl() && ai.IsKnowledgeQuery(msg.query) {
-			return m.explainKnowledgeAsync(msg.reqID, msg.query)
+		ctx := m.startAICtx(aiExplainTimeout)
+		if !msg.res.Command.HasControl() && (ai.IsFreeSwayConceptQuery(msg.query) || ai.IsKnowledgeQuery(msg.query)) {
+			return m.explainKnowledgeAsync(ctx, msg.reqID, msg.query)
 		}
 		snap := m.buildLabSnapshot()
-		return m.explainStateAsync(msg.reqID, msg.query, snap)
+		return m.explainStateAsync(ctx, msg.reqID, msg.query, snap)
 	}
+	m.cancelAICtx()
 	m.aiLoading = false
+	m.aiStartedAt = time.Time{}
 	m.aiStatus = ""
-	if applied != "" {
-		m.setStatus(fmt.Sprintf("AI (%s): %s", source, applied))
+	m.setStatus(fmt.Sprintf("AI (%s): %s", source, applied))
+	m.aiPanelOpen = true
+	m.aiScroll = 0
+	if msg.res.FromLLM {
+		m.aiTitle = m.tr("AI 操作 (LLM)", "AI Control (LLM)")
+	} else {
+		m.aiTitle = m.tr("AI 操作 (ルール)", "AI Control (Rules)")
+	}
+	q := msg.query
+	if q == "" {
+		q = m.lastAIQuery
+	}
+	if q != "" {
+		m.aiText = fmt.Sprintf(m.tr("Q: %s\n✓ 適用しました: %s", "Q: %s\n✓ Applied: %s"), q, applied)
+	} else {
+		m.aiText = fmt.Sprintf(m.tr("✓ 適用しました: %s", "✓ Applied: %s"), applied)
 	}
 	return nil
 }
@@ -632,13 +712,18 @@ func (m *LabModel) handleExplainDone(msg labExplainDoneMsg) tea.Cmd {
 	if msg.reqID != m.aiReqID {
 		return nil
 	}
+	m.cancelAICtx()
 	m.aiLoading = false
+	m.aiStartedAt = time.Time{}
 	m.aiStatus = ""
 	m.aiPanelOpen = true
 	m.aiScroll = 0
-	if msg.res.FromLLM {
+	switch {
+	case msg.res.FromLLM:
 		m.aiTitle = m.tr("AI / 生き字引 (LLM)", "AI / Knowledge (LLM)")
-	} else {
+	case strings.HasPrefix(msg.res.FallbackReason, "guard:") || strings.Contains(msg.res.FallbackReason, "micro-model"):
+		m.aiTitle = m.tr("AI / 確定サマリー", "AI / Verified Summary")
+	default:
 		m.aiTitle = m.tr("AI / 生き字引 (OFFLINE RAG)", "AI / Knowledge (OFFLINE RAG)")
 	}
 	m.aiText = msg.res.Text
@@ -686,34 +771,42 @@ func (m *LabModel) historyNext() {
 	m.input.CursorEnd()
 }
 
-func (m *LabModel) submitInput() tea.Cmd {
-	query := strings.TrimSpace(norm.NFC.String(m.input.Value()))
-	m.input.Reset()
-	m.historyIdx = -1
-	m.historyDraft = ""
+func (m *LabModel) submitQuery(query string) tea.Cmd {
+	query = strings.TrimSpace(norm.NFC.String(query))
 	if query == "" {
 		return nil
 	}
 	m.pushHistory(query)
 	m.aiReqID++
 	m.aiLoading = true
+	m.aiStartedAt = time.Now()
+	m.lastAIQuery = query
 	m.aiStatus = m.tr("AI: 質問を読み取っています…", "AI: Parsing prompt...")
 	m.aiScroll = 0
-	return m.resolveCmdAsync(m.aiReqID, query)
+	ctx := m.startAICtx(aiResolveTimeout)
+	return m.resolveCmdAsync(ctx, m.aiReqID, query)
+}
+
+func (m *LabModel) submitInput() tea.Cmd {
+	query := m.input.Value()
+	m.input.Reset()
+	m.historyIdx = -1
+	m.historyDraft = ""
+	return m.submitQuery(query)
 }
 
 func (m *LabModel) cancelAILoading() {
 	m.aiReqID++
+	m.cancelAICtx()
 	m.aiLoading = false
+	m.aiStartedAt = time.Time{}
 	m.aiStatus = ""
 	m.setStatus(m.tr("AI の回答待ちをキャンセルしました。", "Cancelled pending AI response."))
 }
 
 func (m *LabModel) closeAI() {
-	m.aiReqID++
+	m.invalidateInFlightAI()
 	m.aiPanelOpen = false
-	m.aiLoading = false
-	m.aiStatus = ""
 	m.aiTitle = ""
 	m.aiText = ""
 	m.aiScroll = 0
@@ -741,11 +834,15 @@ func (m *LabModel) handleInputEmptyNav(key string) bool {
 	case isSpaceKey(key):
 		m.playing = !m.playing
 		return true
-	case key == keyLeft:
-		m.stepFrame(-1)
-		return true
-	case key == keyRight:
-		m.stepFrame(1)
+	case key == keyLeft || key == keyRight:
+		if m.mode == modeFreeSway {
+			return m.handleFreeSwayImpulseKey(key)
+		}
+		if key == keyLeft {
+			m.stepFrame(-1)
+		} else {
+			m.stepFrame(1)
+		}
 		return true
 	default:
 		return false
@@ -762,9 +859,14 @@ func (m *LabModel) handleInputKey(msg tea.KeyPressMsg) tea.Cmd {
 	case keyTab:
 		return m.setFocus(focusCanvas)
 	case keyEsc:
+		m.releaseDrag(false)
 		if m.aiLoading {
 			m.cancelAILoading()
 			return nil
+		}
+		w, _ := m.termSize()
+		if m.aiPanelOpen && w < wideThreshold {
+			m.closeAI()
 		}
 		return m.setFocus(focusCanvas)
 	case "up":
@@ -807,6 +909,7 @@ func (m *LabModel) handleCanvasActionKey(key string) (tea.Cmd, bool) {
 	case keyTab, keyEnter, ":":
 		return m.setFocus(focusInput), true
 	case keyEsc:
+		m.releaseDrag(false)
 		m.dismissAIOnEsc()
 		return nil, true
 	case "s":
@@ -814,8 +917,7 @@ func (m *LabModel) handleCanvasActionKey(key string) (tea.Cmd, bool) {
 	case "a":
 		return m.openSettings(settingStrap), true
 	case "?":
-		m.helpScroll = 0
-		return m.setFocus(focusHelp), true
+		return m.openHelp(), true
 	case "x":
 		m.closeAI()
 		return nil, true
@@ -829,8 +931,7 @@ func (m *LabModel) handleCanvasActionKey(key string) (tea.Cmd, bool) {
 		m.pinBaseline()
 		return nil, true
 	case "P":
-		m.pinned = nil
-		m.setStatus(m.tr("基準ピンを解除しました。", "Cleared baseline pin."))
+		m.clearPinnedBaseline()
 		return nil, true
 	case "e":
 		m.exportSnapshot()
@@ -850,7 +951,22 @@ func (m *LabModel) dismissAIOnEsc() {
 	}
 }
 
-func (m *LabModel) jumpToFEMCase() {
+func (m *LabModel) femJumpTag() string {
+	if m.active != nil && m.active.IsDoubtful() {
+		return m.tr("[FEM/要確認]", "[FEM/DOUBTFUL]")
+	}
+	return "[FEM]"
+}
+
+func (m *LabModel) switchMotionReset(idx int) {
+	if idx >= 0 {
+		m.motionIdx = idx
+		m.cursor = 0
+		m.simTime = 0
+	}
+}
+
+func (m *LabModel) jumpToFEMCase(wasFreeSway bool) {
 	wasInterpolated := false
 	if _, _, interp := physics.InterpolationBounds(m.volumeML); interp {
 		wasInterpolated = true
@@ -867,47 +983,29 @@ func (m *LabModel) jumpToFEMCase() {
 	m.lensIdx = 0
 
 	switch {
-	case wasOtherLens || wasInterpolated:
-		if _, ok := physics.LookupValidationMeta(curVol, curCond, curMotion); !ok && danceIdx >= 0 {
-			m.motionIdx = danceIdx
-			m.cursor = 0
-			m.simTime = 0
+	case wasOtherLens || wasInterpolated || wasFreeSway:
+		if _, ok := physics.LookupValidationMeta(curVol, curCond, curMotion); !ok {
+			m.switchMotionReset(danceIdx)
 		}
 	case !m.hasActiveFEM():
-		if danceIdx >= 0 {
-			m.motionIdx = danceIdx
-			m.cursor = 0
-			m.simTime = 0
-		}
+		m.switchMotionReset(danceIdx)
 	case curMotion == physics.MotionDance:
 		if _, ok := physics.LookupValidationMeta(curVol, curCond, physics.MotionRunFitted); !ok && refVolIdx >= 0 {
 			m.volIdx = refVolIdx
 			m.volumeML = physics.VolumesML[refVolIdx]
 		}
-		if runFittedIdx >= 0 {
-			m.motionIdx = runFittedIdx
-			m.cursor = 0
-			m.simTime = 0
-		}
+		m.switchMotionReset(runFittedIdx)
 	default:
-		if danceIdx >= 0 {
-			m.motionIdx = danceIdx
-			m.cursor = 0
-			m.simTime = 0
-		}
+		m.switchMotionReset(danceIdx)
 	}
 
 	m.applyRecompute()
-	tag := "[FEM]"
-	if m.active != nil && m.active.IsDoubtful() {
-		tag = m.tr("[FEM/要確認]", "[FEM/DOUBTFUL]")
-	}
 	m.setStatus(fmt.Sprintf(
 		m.tr("FEM照合ありへ切替: %s mL · %s · %s %s", "Switched to FEM case: %s mL · %s · %s %s"),
 		physics.FormatVolume(m.volumeML),
 		m.condLabel(physics.Conditions[m.condIdx]),
 		m.motionLabel(labMotions[m.motionIdx]),
-		tag,
+		m.femJumpTag(),
 	))
 }
 
@@ -916,7 +1014,18 @@ func (m *LabModel) handleCanvasKey(msg tea.KeyPressMsg) tea.Cmd {
 	m.clearStatus()
 
 	if key == "f" {
-		m.jumpToFEMCase()
+		wasFreeSway := m.mode == modeFreeSway
+		if wasFreeSway {
+			m.enterCompare()
+		}
+		m.jumpToFEMCase(wasFreeSway)
+		return nil
+	}
+	if m.mode == modeFreeSway && key == "r" {
+		m.resetFreeSwayToRest()
+		return nil
+	}
+	if m.mode == modeFreeSway && m.handleFreeSwayImpulseKey(key) {
 		return nil
 	}
 	if m.handlePlaybackKey(key) || m.handleModelKey(key) {
@@ -1081,9 +1190,59 @@ func appendChange(changes []string, need *bool, label string, changed bool) []st
 	return append(changes, label)
 }
 
+func (m *LabModel) handleFreeSwayImpulseKey(key string) bool {
+	isMesh := m.freeSway != nil && m.freeSway.view == render.ViewMesh
+	switch key {
+	case "i", "up":
+		m.triggerFreeSwayImpulse([3]float64{0, 1, 0})
+		return true
+	case keyDown:
+		m.triggerFreeSwayImpulse([3]float64{0, -1, 0})
+		return true
+	case keyRight:
+		if isMesh {
+			m.triggerFreeSwayImpulse([3]float64{1, 0, 0})
+		} else {
+			m.triggerFreeSwayImpulse([3]float64{0, 0, 1})
+		}
+		return true
+	case keyLeft:
+		if isMesh {
+			m.triggerFreeSwayImpulse([3]float64{-1, 0, 0})
+		} else {
+			m.triggerFreeSwayImpulse([3]float64{0, 0, -1})
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *LabModel) applyLabCommandMode(cmd ai.LabCommand) (changes []string, autoSwitched bool) {
+	switch cmd.Mode {
+	case ai.LabModeFree:
+		if m.mode != modeFreeSway {
+			m.enterFreeSwayFromAI()
+			changes = append(changes, "mode=free")
+		}
+	case ai.LabModeCompare:
+		if m.mode != modeCompare {
+			m.enterCompareFromAI()
+			changes = append(changes, "mode=compare")
+		}
+	}
+	if m.mode == modeFreeSway && isCompareOnlyLabCommand(cmd) {
+		m.enterCompareFromAI()
+		autoSwitched = true
+		changes = append(changes, "mode=compare(auto)")
+	}
+	return changes, autoSwitched
+}
+
 func (m *LabModel) applyLabCommand(cmd ai.LabCommand) string {
-	var changes []string
+	changes, autoSwitched := m.applyLabCommandMode(cmd)
 	needRecompute := false
+	leftGarmentCond := ""
 
 	if cmd.Lens != "" {
 		if ok, changed := m.applyLabLens(cmd.Lens); ok {
@@ -1092,12 +1251,18 @@ func (m *LabModel) applyLabCommand(cmd ai.LabCommand) string {
 	}
 	label, changed := m.applyLabVolume(cmd.VolumeML)
 	changes = appendChange(changes, &needRecompute, label, changed)
+	if cmd.Condition != "" && cmd.Lens == "" && m.mode == modeCompare && m.ActiveLens() == render.LensGarment {
+		m.lensIdx = 0
+		needRecompute = true
+		changes = append(changes, "lens=ablation")
+		leftGarmentCond = cmd.Condition
+	}
 	label, changed = m.applyLabCondition(cmd.Condition)
 	changes = appendChange(changes, &needRecompute, label, changed)
 	label, changed = m.applyLabMotion(cmd.Motion)
 	changes = appendChange(changes, &needRecompute, label, changed)
-	if cmd.View != "" && m.applyLabView(cmd.View) {
-		changes = append(changes, "view="+cmd.View)
+	if cmd.View != "" {
+		changes = append(changes, m.applyLabCommandView(cmd.View)...)
 	}
 	if cmd.Strap != "" {
 		if ok, ch := m.applyLabStrap(cmd.Strap); ok {
@@ -1110,7 +1275,45 @@ func (m *LabModel) applyLabCommand(cmd ai.LabCommand) string {
 	if cmd.Seek != "" && m.applyLabSeek(cmd.Seek) {
 		changes = append(changes, "seek="+cmd.Seek)
 	}
+	switch {
+	case autoSwitched:
+		m.setStatus(m.tr("比較専用の操作のため比較モードに切り替えました。", "Switched to Compare mode for comparison control."))
+	case leftGarmentCond != "":
+		m.notifyLeftGarmentLens(leftGarmentCond)
+	}
 	return strings.Join(changes, " ")
+}
+
+func isCompareOnlyLabCommand(cmd ai.LabCommand) bool {
+	if cmd.Mode == ai.LabModeFree {
+		return false
+	}
+	if cmd.Motion != "" || cmd.Lens != "" {
+		return true
+	}
+	if cmd.View == ai.LabViewOrbitFront || cmd.View == ai.LabViewOrbitSide || cmd.View == ai.LabViewPhase {
+		return true
+	}
+	return cmd.Seek == ai.LabSeekMax || cmd.Seek == ai.LabSeekMin
+}
+
+func (m *LabModel) applyLabCommandView(view string) []string {
+	if m.mode == modeFreeSway && m.freeSway != nil {
+		switch view {
+		case ai.LabViewMesh:
+			m.freeSway.view = render.ViewMesh
+			m.freeSway.viewChanged = true
+			return []string{"view=" + view}
+		case ai.LabViewProfile:
+			m.freeSway.view = render.ViewProfile
+			m.freeSway.viewChanged = true
+			return []string{"view=" + view}
+		}
+	}
+	if m.applyLabView(view) {
+		return []string{"view=" + view}
+	}
+	return nil
 }
 
 func (m *LabModel) activeLensSummary() string {
@@ -1138,34 +1341,58 @@ func (m *LabModel) activeLensSummary() string {
 	return ""
 }
 
+func (m *LabModel) compareRefTraceAndParts() (*physics.Trace, physics.PartsConfig) {
+	if labLenses[m.lensIdx] != render.LensAblation {
+		if tr := m.stripTrace(); tr != nil {
+			return tr, physics.DefaultParts()
+		}
+	}
+	return m.active, m.parts
+}
+
+func (m *LabModel) compareRefIsDoubtful(ref *physics.Trace) bool {
+	doubtful := ref.IsDoubtful()
+	if labLenses[m.lensIdx] == render.LensGarment && m.garmentRes != nil {
+		doubtful = doubtful || m.garmentRes.Bra.IsDoubtful() || m.garmentRes.Sports.IsDoubtful()
+	}
+	return doubtful
+}
+
 func (m *LabModel) buildLabSnapshot() ai.LabSnapshot {
+	if m.mode == modeFreeSway {
+		return m.buildFreeSwaySnapshot()
+	}
+	ref, parts := m.compareRefTraceAndParts()
 	snap := ai.LabSnapshot{
 		VolumeML:    m.volumeML,
 		Condition:   physics.Conditions[m.condIdx],
 		Motion:      string(labMotions[m.motionIdx]),
 		View:        labViewKey(labViews[m.viewIdx]),
 		Lens:        string(labLenses[m.lensIdx]),
-		Parts:       m.parts,
+		Parts:       parts,
 		Playing:     m.playing,
 		LensSummary: m.activeLensSummary(),
 	}
-	if m.active == nil {
+	if ref == nil {
 		return snap
 	}
-	aMax, aMin, aPtP := m.active.TipRangeMM()
-	aRMSE, hasFEM := m.active.RMSE19MM()
-	_, _, fPtP, hasFEMRange := m.active.FEMTipRangeMM()
-	topS, _ := m.active.TopActiveStraps(3)
+	aMax, aMin, aPtP := ref.TipRangeMM()
+	aRMSE, hasFEM := ref.RMSE19MM()
+	_, _, fPtP, hasFEMRange := ref.FEMTipRangeMM()
+	topS, _ := ref.TopActiveStraps(3)
 	strapNames := make([]string, len(topS))
 	for i, idx := range topS {
 		strapNames[i] = fmt.Sprintf("S%02d", idx+1)
 	}
-	snap.Evidence = m.active.Evidence
-	snap.Interpolated = m.active.Interpolated
-	snap.InterpLoML = m.active.InterpLoML
-	snap.InterpHiML = m.active.InterpHiML
-	snap.FEMQuality = m.active.FEMQuality
-	snap.ValidationRole = m.active.ValidationRole
+	snap.Evidence = ref.Evidence
+	snap.Interpolated = ref.Interpolated
+	snap.InterpLoML = ref.InterpLoML
+	snap.InterpHiML = ref.InterpHiML
+	snap.FEMQuality = ref.FEMQuality
+	if ref.Interpolated && m.compareRefIsDoubtful(ref) {
+		snap.FEMQuality = femQualityDoubtful
+	}
+	snap.ValidationRole = ref.ValidationRole
 	snap.N3MaxYMM = aMax
 	snap.N3MinYMM = aMin
 	snap.AI = physics.AsymmetryIndex(aMax, aMin)
@@ -1178,10 +1405,10 @@ func (m *LabModel) buildLabSnapshot() ai.LabSnapshot {
 	}
 	snap.TopStraps = strapNames
 	snap.FrameIndex = m.cursor
-	snap.TotalFrames = len(m.active.Frames)
-	if m.cursor >= 0 && m.cursor < len(m.active.Frames) {
-		snap.TimeSec = m.active.Frames[m.cursor].TimeSec
-		snap.CurrentN3YMM = m.active.Frames[m.cursor].DispMM[physics.TipIndex][1]
+	snap.TotalFrames = len(ref.Frames)
+	if m.cursor >= 0 && m.cursor < len(ref.Frames) {
+		snap.TimeSec = ref.Frames[m.cursor].TimeSec
+		snap.CurrentN3YMM = ref.Frames[m.cursor].DispMM[physics.TipIndex][1]
 	}
 	if m.twin != nil {
 		tMax, tMin, _ := m.twin.TipRangeMM()
@@ -1194,22 +1421,58 @@ func (m *LabModel) buildLabSnapshot() ai.LabSnapshot {
 	return snap
 }
 
+func (m *LabModel) stepFreeSwayOneTick() {
+	m.playing = false
+	if m.freeSway == nil {
+		return
+	}
+	if err := m.freeSway.stepPhysicsOnce(); err != nil {
+		m.setStatusError(m.tr("計算エラー: ", "Simulation error: ") + err.Error())
+	}
+}
+
+func (m *LabModel) stepPlaybackByKey(delta int) {
+	if m.mode == modeFreeSway {
+		m.stepFreeSwayOneTick()
+		return
+	}
+	m.stepFrame(delta)
+}
+
+func (m *LabModel) adjustSpeedByKey(delta int) {
+	if m.mode == modeFreeSway {
+		m.freeSpeedIdx = min(len(freeSpeeds)-1, max(0, m.freeSpeedIdx+delta))
+		return
+	}
+	m.speedIdx = min(len(labSpeeds)-1, max(0, m.speedIdx+delta))
+}
+
 func (m *LabModel) handlePlaybackKey(key string) bool {
-	switch {
-	case isSpaceKey(key):
+	switch key {
+	case "space", " ", "　":
 		m.playing = !m.playing
-	case key == "," || key == keyLeft || key == "h":
-		m.stepFrame(-1)
-	case key == "." || key == keyRight:
+	case ",":
+		m.stepPlaybackByKey(-1)
+	case ".":
+		m.stepPlaybackByKey(1)
+	case keyLeft, "h":
+		if m.mode == modeCompare {
+			m.stepFrame(-1)
+		}
+	case keyRight:
 		m.stepFrame(1)
-	case key == "[":
-		m.speedIdx = max(0, m.speedIdx-1)
-	case key == "]":
-		m.speedIdx = min(len(labSpeeds)-1, m.speedIdx+1)
-	case key == "w":
-		m.viewIdx = (m.viewIdx + 1) % len(labViews)
-	case key == "g":
-		m.showPtMap = !m.showPtMap
+	case "[":
+		m.adjustSpeedByKey(-1)
+	case "]":
+		m.adjustSpeedByKey(1)
+	case "w":
+		m.cycleBarView()
+	case "g":
+		if m.mode == modeFreeSway {
+			m.setStatus(m.tr("19点マップ表示は比較モード専用です。", "19-point surface map is only available in Compare mode."))
+		} else {
+			m.showPtMap = !m.showPtMap
+		}
 	default:
 		return false
 	}
@@ -1219,25 +1482,49 @@ func (m *LabModel) handlePlaybackKey(key string) bool {
 func (m *LabModel) switchToAblationForParts() {
 	if m.lensIdx != 0 {
 		m.lensIdx = 0
-		m.setStatus(m.tr("部品変更のためモデル比較に切り替えました。", "Switched to Model Compare for part change."))
+		if m.mode == modeCompare {
+			m.setStatus(m.tr("部品変更のためモデル比較に切り替えました。", "Switched to Model Compare for part change."))
+		}
 	}
+}
+
+func (m *LabModel) cycleLensKey() {
+	if m.mode == modeFreeSway {
+		m.enterCompare()
+	}
+	m.lensIdx = (m.lensIdx + 1) % len(labLenses)
+	m.setStatus(m.tr("比べかた: ", "Lens: ") + m.lensLabel(labLenses[m.lensIdx]))
+}
+
+func (m *LabModel) cycleConditionKey() {
+	m.condIdx = (m.condIdx + 1) % len(physics.Conditions)
+	if m.mode == modeCompare && m.ActiveLens() == render.LensGarment {
+		m.lensIdx = 0
+		m.notifyLeftGarmentLens(physics.Conditions[m.condIdx])
+	}
+}
+
+func (m *LabModel) cycleMotionKey() {
+	if m.mode == modeFreeSway {
+		m.enterCompare()
+	}
+	m.motionIdx = (m.motionIdx + 1) % len(labMotions)
+	m.cursor = 0
+	m.simTime = 0
 }
 
 func (m *LabModel) handleModelKey(key string) bool {
 	switch key {
 	case "l":
-		m.lensIdx = (m.lensIdx + 1) % len(labLenses)
-		m.setStatus(m.tr("比べかた: ", "Lens: ") + m.lensLabel(labLenses[m.lensIdx]))
+		m.cycleLensKey()
 	case "v":
 		m.stepDiscreteVolume(1)
 	case "V":
 		m.stepDiscreteVolume(-1)
 	case "c":
-		m.condIdx = (m.condIdx + 1) % len(physics.Conditions)
+		m.cycleConditionKey()
 	case "m":
-		m.motionIdx = (m.motionIdx + 1) % len(labMotions)
-		m.cursor = 0
-		m.simTime = 0
+		m.cycleMotionKey()
 	case "1":
 		m.switchToAblationForParts()
 		m.parts.Strap = (m.parts.Strap + 1) % 3
@@ -1271,15 +1558,32 @@ func (m *LabModel) handleModelKey(key string) bool {
 	return true
 }
 
+func (m *LabModel) clearPinnedBaseline() {
+	if m.mode == modeFreeSway {
+		m.setStatus(m.tr("基準ピンは比較モード専用です。", "Baseline pin is only available in Compare mode."))
+		return
+	}
+	m.pinned = nil
+	m.setStatus(m.tr("基準ピンを解除しました。", "Cleared baseline pin."))
+}
+
 func (m *LabModel) pinBaseline() {
-	maxY, minY, _ := m.active.TipRangeMM()
-	rmse, hasFEM := m.active.RMSE19MM()
+	if m.mode == modeFreeSway {
+		m.setStatus(m.tr("基準ピンは比較モード専用です。", "Baseline pin is only available in Compare mode."))
+		return
+	}
+	ref, parts := m.compareRefTraceAndParts()
+	if ref == nil {
+		return
+	}
+	maxY, minY, _ := ref.TipRangeMM()
+	rmse, hasFEM := ref.RMSE19MM()
 	m.pinned = &pinnedSnapshot{
 		Label: fmt.Sprintf("%smL/%s/%s strap=%s",
-			physics.FormatVolume(m.active.VolumeML),
-			m.condLabel(m.active.Condition),
-			m.motionLabel(m.active.Motion),
-			m.strapLabel(m.parts.Strap)),
+			physics.FormatVolume(ref.VolumeML),
+			m.condLabel(ref.Condition),
+			m.motionLabel(ref.Motion),
+			m.strapLabel(parts.Strap)),
 		MaxY:   maxY,
 		MinY:   minY,
 		AI:     physics.AsymmetryIndex(maxY, minY),
@@ -1289,25 +1593,178 @@ func (m *LabModel) pinBaseline() {
 	m.setStatus(m.tr("現在の状態を比較基準としてピン留めしました。", "Pinned current state as baseline."))
 }
 
-func (m *LabModel) exportSnapshot() {
-	view := labViews[m.viewIdx]
-	exp := recipe.Experiment{
-		Name:      "yure-lab-snapshot",
-		VolumeML:  m.active.VolumeML,
-		Condition: m.active.Condition,
-		Motion:    m.active.Motion,
-		Softness:  m.softness,
-		Damping:   m.damping,
-		Parts:     m.parts,
-		View:      view.Mode,
-		Plane:     view.Plane,
+func (m *LabModel) stripTrace() *physics.Trace {
+	switch labLenses[m.lensIdx] {
+	case render.LensGarment:
+		if m.garmentRes != nil && m.garmentRes.None != nil {
+			return m.garmentRes.None
+		}
+	case render.LensFPS:
+		if m.fpsRes != nil && m.fpsRes.Native != nil {
+			return m.fpsRes.Native
+		}
+	case render.LensPhysBone:
+		if m.physboneRes != nil && m.physboneRes.NatuPy != nil {
+			return m.physboneRes.NatuPy
+		}
+	case render.LensAblation:
 	}
-	tomlPath, mdPath, err := recipe.ExportBundle("exports", exp, m.active, m.twin, m.cursor)
+	return m.active
+}
+
+func (m *LabModel) exportSnapshot() {
+	if m.mode == modeFreeSway {
+		m.setStatus(m.tr("出力は比較モード専用です。", "Export is only available in Compare mode."))
+		return
+	}
+	view := labViews[m.viewIdx]
+	dir := m.exportDir
+	if dir == "" {
+		dir = "exports"
+	}
+	lens := labLenses[m.lensIdx]
+	ref, parts := m.compareRefTraceAndParts()
+	if ref == nil {
+		return
+	}
+	softness := m.softness
+	damping := m.damping
+	if lens != render.LensAblation {
+		// Comparison lenses (garment/fps/physbone) always simulate with standard NatuPy parts.
+		softness = 1.0
+		damping = 1.0
+	}
+	doubtful := m.compareRefIsDoubtful(ref)
+	exp := recipe.Experiment{
+		Name:         "yure-lab-snapshot",
+		VolumeML:     m.volumeML,
+		Condition:    physics.Conditions[m.condIdx],
+		Motion:       labMotions[m.motionIdx],
+		Softness:     softness,
+		Damping:      damping,
+		Parts:        parts,
+		View:         view.Mode,
+		Plane:        view.Plane,
+		Lens:         lens,
+		Evidence:     ref.Evidence,
+		Doubtful:     doubtful,
+		Interpolated: ref.Interpolated,
+		InterpLoML:   ref.InterpLoML,
+		InterpHiML:   ref.InterpHiML,
+		Garment:      m.garmentRes,
+		FPS:          m.fpsRes,
+		PhysBone:     m.physboneRes,
+	}
+	tomlPath, mdPath, err := recipe.ExportBundle(dir, exp, ref, m.twin, m.cursor)
 	if err != nil {
 		m.setStatusError(m.tr("出力に失敗しました: ", "Export failed: ") + err.Error())
 		return
 	}
 	m.setStatus(fmt.Sprintf(m.tr("出力しました: %s / %s", "Exported: %s / %s"), tomlPath, mdPath))
+}
+
+func (m *LabModel) handleMouseClick(msg tea.MouseClickMsg) tea.Cmd {
+	if msg.Button != tea.MouseLeft {
+		return nil
+	}
+	switch m.stage {
+	case stageAgeGate:
+		return m.handleAgeGateClick(msg)
+	case stageSplash:
+		return m.enterLab()
+	case stageLab:
+		return m.handleLabClick(msg)
+	default:
+		return nil
+	}
+}
+
+func (m *LabModel) handleAgeGateClick(msg tea.MouseClickMsg) tea.Cmd {
+	w, h := m.termSize()
+	boxX0, boxX1, yesY, noY := ageGateOptionLayout(w, h)
+	if msg.X < boxX0 || msg.X >= boxX1 {
+		return nil
+	}
+	if msg.Y == yesY {
+		return m.acceptAgeGate()
+	}
+	if msg.Y == noY {
+		return m.declineAgeGate()
+	}
+	return nil
+}
+
+func (m *LabModel) isFreeSwayDragging() bool {
+	return m.mode == modeFreeSway && m.freeSway != nil && m.freeSway.dragActive
+}
+
+func (m *LabModel) handleCanvasAreaClick(w, h, x, y int) tea.Cmd {
+	if m.mode == modeFreeSway {
+		if m.freeSwayMouseDown(x, y) && m.input.Value() == "" {
+			return m.setFocus(focusCanvas)
+		}
+		return nil
+	}
+	if example, ok := m.wideExampleAt(w, h, x, y); ok {
+		return m.submitQuery(example)
+	}
+	leftW := w
+	if w >= wideThreshold {
+		leftW, _ = m.widePaneWidths(w)
+	}
+	if y >= 2 && y < h-3 && x >= 0 && x < leftW {
+		return m.setFocus(focusCanvas)
+	}
+	return nil
+}
+
+func (m *LabModel) handleLabClick(msg tea.MouseClickMsg) tea.Cmd {
+	if m.isFreeSwayDragging() {
+		m.releaseDrag(false)
+	}
+	w, h := m.termSize()
+	if msg.Y == 0 {
+		return m.handleHeaderClick(msg.X, w)
+	}
+	if m.focus == focusSettings {
+		return m.handleSettingsClick(msg)
+	}
+	if m.focus == focusHelp {
+		return m.handleHelpClick(msg)
+	}
+	if msg.Y == 1 {
+		return m.handleControlBarClick(msg.X, w)
+	}
+	if msg.Y == h-2 {
+		return m.setFocus(focusInput)
+	}
+	return m.handleCanvasAreaClick(w, h, msg.X, msg.Y)
+}
+
+func (m *LabModel) handleMouseWheel(msg tea.MouseWheelMsg) tea.Cmd {
+	if m.stage != stageLab {
+		return nil
+	}
+	if msg.Button != tea.MouseWheelUp && msg.Button != tea.MouseWheelDown {
+		return nil
+	}
+	delta := 3
+	if msg.Button == tea.MouseWheelUp {
+		delta = -3
+	}
+	switch m.focus {
+	case focusHelp:
+		m.helpScroll = max(0, m.helpScroll+delta)
+	case focusInput, focusCanvas:
+		m.scrollAI(delta)
+	case focusSettings:
+		step := 1
+		if msg.Button == tea.MouseWheelUp {
+			step = -1
+		}
+		m.scrollSettings(step)
+	}
+	return nil
 }
 
 // View renders the active startup stage or workbench frame as a Bubble Tea v2 View.
@@ -1326,6 +1783,12 @@ func (m *LabModel) View() tea.View {
 	}
 	v := tea.NewView(content)
 	v.AltScreen = true
+	if m.stage == stageLab && m.isFreeSwayDragging() {
+		v.MouseMode = tea.MouseModeAllMotion
+	} else {
+		v.MouseMode = tea.MouseModeCellMotion
+	}
+	v.ReportFocus = true
 	v.Cursor = cur
 	return v
 }

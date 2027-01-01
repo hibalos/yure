@@ -28,6 +28,7 @@ import (
 	"github.com/hibalos/yure/internal/render"
 	"github.com/hibalos/yure/internal/tui"
 	"github.com/mattn/go-runewidth"
+	"golang.org/x/term"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -35,20 +36,24 @@ func init() {
 	runewidth.DefaultCondition.EastAsianWidth = false
 }
 
+// version is overridden at release build time via -ldflags "-X main.version=vX.Y.Z".
+var version = "v0.1.0"
+
 func usage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `yure — 2D TUI biomechanics workbench for soft-tissue motion physics (NatuPy Go port)
 
-	Usage:
-  yure fig    --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--lens ablation|garment|fps|physbone]
+Usage:
+  yure fig     --adult [--lang auto|ja|en] [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--lens ablation|garment|fps|physbone]
   yure lab     [--adult] [--yes] [--no-splash] [--lang auto|ja|en] [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm]
-  yure fold    --adult [--volume 743.54] [--condition none] [--axis y] [--freq 2.7] [--amp 20]
-  yure sweep   --adult [--volume 743.54] [--condition none] [--axis y] [--compare bra|sports|bikini] [--axes x,y,z] [--freqs 1:5.5:0.25] [--amps 1,5,10,20]
+  yure fold    --adult [--lang auto|ja|en] [--volume 743.54] [--condition none] [--axis y] [--freq 2.7] [--amp 20]
+  yure sweep   --adult [--lang auto|ja|en] [--volume 743.54] [--condition none] [--axis y] [--compare bra|sports|bikini] [--axes x,y,z] [--freqs 1:5.5:0.25] [--amps 1,5,10,15,20]
   yure doctor  <motion.csv>
-  yure ask     --adult [--lens ablation|garment|fps|physbone] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm] "<question>"
+  yure ask     --adult [--lang auto|ja|en] [--lens ablation|garment|fps|physbone] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm] "<question>"
   yure model   status|path|pull [--url <url>] [--out <path>] [--model <path>]
   yure config  show|path|set <key> <value>
   yure dataset --adult [-o train/data] [--seed 42]
-  yure acp     [--adult] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm]
+  yure acp     [--adult] [--lang auto|ja|en] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm]
+  yure version | --version | -v
 
 Notes:
   • Volumes (mL, one side): 100.0–984.55 (discrete FEM-anchored: 100, 200, 300, 400, 534.21, 635.07, 743.54, 859.93, 984.55; intermediate values are [INTERPOLATED])
@@ -87,11 +92,18 @@ func isTerminalFile(f *os.File) bool {
 	if f == nil {
 		return false
 	}
-	info, err := f.Stat()
-	if err != nil {
+	fd := f.Fd()
+	if fd > math.MaxInt {
 		return false
 	}
-	return info.Mode()&os.ModeCharDevice != 0
+	return term.IsTerminal(int(fd))
+}
+
+func rejectExtraArgs(fs *flag.FlagSet) error {
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected extra arguments: %v", fs.Args())
+	}
+	return nil
 }
 
 func confirmAdultInteractive(stdin io.Reader, stderr io.Writer, isTTY bool) error {
@@ -252,6 +264,16 @@ func dispatchCommand(ctx context.Context, cmd string, args []string, ioCfg cliIO
 		return runDataset(args, ioCfg)
 	case "acp":
 		return runACP(ctx, args, ioCfg)
+	case "-v", "--version", "version":
+		if len(args) > 0 {
+			if isHelpArg(args[0]) {
+				usage(ioCfg.out)
+				return nil
+			}
+			return fmt.Errorf("unexpected extra arguments: %v", args)
+		}
+		_, err := fmt.Fprintf(ioCfg.out, "yure %s\n", version)
+		return err
 	case "-h", flagHelp, cmdHelp:
 		usage(ioCfg.out)
 		return nil
@@ -306,6 +328,9 @@ func runFig(args []string, ioCfg cliIO) error {
 		}
 		return err
 	}
+	if err := rejectExtraArgs(fs); err != nil {
+		return err
+	}
 	cfg, _, err := loadRuntimeConfig()
 	if err != nil {
 		return err
@@ -330,6 +355,10 @@ func runFig(args []string, ioCfg cliIO) error {
 	if err != nil {
 		return err
 	}
+	c, err := physics.NormalizeCondition(*cond)
+	if err != nil {
+		return err
+	}
 	motion, err := physics.ValidateMotionPreset(*motionFlag)
 	if err != nil {
 		return err
@@ -345,7 +374,7 @@ func runFig(args []string, ioCfg cliIO) error {
 		ColH:     12,
 		UseColor: ioCfg.useColor,
 	}
-	out, err := renderFigLens(*vol, *cond, motion, confirmedAdult, lens, opts)
+	out, err := renderFigLens(*vol, c, motion, confirmedAdult, lens, opts)
 	if err != nil {
 		return err
 	}
@@ -419,6 +448,9 @@ func runLab(ctx context.Context, args []string, ioCfg cliIO) error {
 		}
 		return err
 	}
+	if err := rejectExtraArgs(fs); err != nil {
+		return err
+	}
 	cfg, cfgPath, err := loadRuntimeConfig()
 	if err != nil {
 		return err
@@ -432,10 +464,7 @@ func runLab(ctx context.Context, args []string, ioCfg cliIO) error {
 	}
 	effLLMURL := resolveFlagEnvConfig(*llmURL, seen["llm-url"], "YURE_LLM_URL", cfg.LLMURL)
 	effModel := resolveFlagEnvConfig(*modelPath, seen["model"], "YURE_MODEL", cfg.Model)
-	effNoAutoLLM := !cfg.AutoLLM
-	if seen["no-auto-llm"] {
-		effNoAutoLLM = *noAutoLLM
-	}
+	effNoAutoLLM := resolveNoAutoLLM(*noAutoLLM, seen["no-auto-llm"], cfg.AutoLLM)
 	if *yes && !*adult {
 		return errors.New("--yes requires --adult to skip the age confirmation gate")
 	}
@@ -443,41 +472,65 @@ func runLab(ctx context.Context, args []string, ioCfg cliIO) error {
 	if err != nil {
 		return err
 	}
-	spec, err := render.ResolveView(*viewFlag, *planeFlag, seen["view"], seen["plane"])
+	opts, err := buildLabOptions(*vol, *cond, *motionFlag, *viewFlag, *planeFlag, seen, cfg, cfgPath, effLang, *noSplash, effLLMURL, effModel, effNoAutoLLM, !*yes)
 	if err != nil {
 		return err
 	}
-	v, err := physics.ValidateVolume(*vol)
-	if err != nil {
-		return err
+	return tui.RunLabWithOptions(ctx, opts)
+}
+
+func resolveNoAutoLLM(flagVal, flagSet, cfgAutoLLM bool) bool {
+	if flagSet {
+		return flagVal
 	}
-	c, err := physics.NormalizeCondition(*cond)
+	return !cfgAutoLLM
+}
+
+func buildLabOptions(
+	vol float64,
+	cond, motionFlag, viewFlag, planeFlag string,
+	seen map[string]bool,
+	cfg config.Config,
+	cfgPath, effLang string,
+	noSplash bool,
+	effLLMURL, effModel string,
+	effNoAutoLLM, showAgeGate bool,
+) (tui.LabOptions, error) {
+	spec, err := render.ResolveView(viewFlag, planeFlag, seen["view"], seen["plane"])
 	if err != nil {
-		return err
+		return tui.LabOptions{}, err
 	}
-	motion, err := physics.ValidateMotionPreset(*motionFlag)
+	v, err := physics.ValidateVolume(vol)
 	if err != nil {
-		return err
+		return tui.LabOptions{}, err
+	}
+	c, err := physics.NormalizeCondition(cond)
+	if err != nil {
+		return tui.LabOptions{}, err
+	}
+	motion, err := physics.ValidateMotionPreset(motionFlag)
+	if err != nil {
+		return tui.LabOptions{}, err
 	}
 	showSplash := cfg.Splash
 	if seen["no-splash"] {
-		showSplash = !*noSplash
+		showSplash = !noSplash
 	}
-	return tui.RunLabWithOptions(ctx, tui.LabOptions{
+	return tui.LabOptions{
 		VolumeML:    v,
 		Condition:   c,
 		Motion:      motion,
 		View:        spec,
 		Lang:        config.ResolveLangFromEnv(effLang, cfg),
 		ConfigPath:  cfgPath,
-		ShowAgeGate: !*yes,
+		ShowAgeGate: showAgeGate,
 		ShowSplash:  showSplash,
 		AutoClientOpts: &ai.AutoClientOptions{
 			LLMURL:    effLLMURL,
 			ModelPath: effModel,
 			NoAutoLLM: effNoAutoLLM,
 		},
-	})
+	}, nil
 }
 
 func runFold(args []string, ioCfg cliIO) error {
@@ -495,6 +548,9 @@ func runFold(args []string, ioCfg cliIO) error {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
+		return err
+	}
+	if err := rejectExtraArgs(fs); err != nil {
 		return err
 	}
 	cfg, _, err := loadRuntimeConfig()
@@ -602,6 +658,19 @@ func resolveDiffAxes(axis, axesSpec string, axisSet bool) ([]string, error) {
 	return []string{"x", "y", "z"}, nil
 }
 
+func validateSweepAxesFlag(seenAxes bool, axesSpec, compareCond string) error {
+	if !seenAxes && strings.TrimSpace(axesSpec) == "" {
+		return nil
+	}
+	if _, err := parseAxesList(axesSpec); err != nil {
+		return err
+	}
+	if strings.TrimSpace(compareCond) == "" {
+		return errors.New("--axes requires --compare <condition>")
+	}
+	return nil
+}
+
 func runSweep(args []string, ioCfg cliIO) error {
 	defCfg := config.Default()
 	fs := flag.NewFlagSet("sweep", flag.ContinueOnError)
@@ -621,6 +690,9 @@ func runSweep(args []string, ioCfg cliIO) error {
 		}
 		return err
 	}
+	if err := rejectExtraArgs(fs); err != nil {
+		return err
+	}
 	cfg, _, err := loadRuntimeConfig()
 	if err != nil {
 		return err
@@ -635,7 +707,9 @@ func runSweep(args []string, ioCfg cliIO) error {
 	if _, err := resolveEffectiveLang(*langFlag, ioCfg.langFlag); err != nil {
 		return err
 	}
-	axisSet := seen["axis"]
+	if err := validateSweepAxesFlag(seen["axes"], *axesSpec, *compareCond); err != nil {
+		return err
+	}
 	freqs, err := parseRange(*freqSpec)
 	if err != nil {
 		return err
@@ -648,19 +722,23 @@ func runSweep(args []string, ioCfg cliIO) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(*compareCond) != "" {
-		axes, err := resolveDiffAxes(*axis, *axesSpec, axisSet)
+	return executeSweep(*vol, *cond, *compareCond, *axis, *axesSpec, confirmedAdult, seen["axis"], freqs, amps, ioCfg)
+}
+
+func executeSweep(vol float64, cond, compareCond, axis, axesSpec string, adult, axisSet bool, freqs, amps []float64, ioCfg cliIO) error {
+	if strings.TrimSpace(compareCond) != "" {
+		axes, err := resolveDiffAxes(axis, axesSpec, axisSet)
 		if err != nil {
 			return err
 		}
-		sd, err := physics.RunSweepDiff(*vol, *cond, *compareCond, confirmedAdult, axes, freqs, amps)
+		sd, err := physics.RunSweepDiff(vol, cond, compareCond, adult, axes, freqs, amps)
 		if err != nil {
 			return err
 		}
 		_, err = fmt.Fprint(ioCfg.out, render.SweepDiff(sd, ioCfg.useColor))
 		return err
 	}
-	sm, err := physics.RunSweepMap(*vol, *cond, confirmedAdult, *axis, freqs, amps)
+	sm, err := physics.RunSweepMap(vol, cond, adult, axis, freqs, amps)
 	if err != nil {
 		return err
 	}
@@ -705,15 +783,21 @@ func isAskValueFlag(arg string) bool {
 	}
 }
 
+func isNegativeNumberToken(arg string) bool {
+	return len(arg) >= 2 && arg[0] == '-' && arg[1] >= '0' && arg[1] <= '9'
+}
+
 func reorderAskArgs(args []string) []string {
 	var flags, positional []string
+	hadDoubleDash := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
+			hadDoubleDash = true
 			positional = append(positional, args[i+1:]...)
 			break
 		}
-		if strings.HasPrefix(arg, "-") && arg != "-" {
+		if strings.HasPrefix(arg, "-") && arg != "-" && !isNegativeNumberToken(arg) {
 			flags = append(flags, arg)
 			if isAskValueFlag(arg) && i+1 < len(args) {
 				i++
@@ -722,6 +806,9 @@ func reorderAskArgs(args []string) []string {
 			continue
 		}
 		positional = append(positional, arg)
+	}
+	if len(positional) > 0 && (hadDoubleDash || strings.HasPrefix(positional[0], "-")) {
+		flags = append(flags, "--")
 	}
 	return append(flags, positional...)
 }
@@ -753,9 +840,11 @@ func runAsk(ctx context.Context, args []string, ioCfg cliIO) error {
 	if seen["no-auto-llm"] {
 		effNoAutoLLM = *noAutoLLM
 	}
-	if _, err := resolveEffectiveLang(*langFlag, ioCfg.langFlag); err != nil {
+	effLang, err := resolveEffectiveLang(*langFlag, ioCfg.langFlag)
+	if err != nil {
 		return err
 	}
+	resolvedLang := config.ResolveLangFromEnv(effLang, cfg)
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
 		return errors.New("usage: yure ask --adult \"<question>\"")
@@ -781,7 +870,8 @@ func runAsk(ctx context.Context, args []string, ioCfg cliIO) error {
 	if note != "" {
 		_, _ = fmt.Fprintln(ioCfg.err, note)
 	}
-	out, err := client.AskWithLens(ctx, query, *lens, confirmedAdult, ioCfg.useColor)
+	client.Lang = string(resolvedLang)
+	out, err := client.AskWithLensLang(ctx, query, *lens, string(resolvedLang), confirmedAdult, ioCfg.useColor)
 	if err != nil {
 		return err
 	}
@@ -942,6 +1032,9 @@ func runDataset(args []string, ioCfg cliIO) error {
 		}
 		return err
 	}
+	if err := rejectExtraArgs(fs); err != nil {
+		return err
+	}
 	confirmedAdult, err := resolveAdult(*adult, ioCfg)
 	if err != nil {
 		return err
@@ -1094,6 +1187,9 @@ func runACP(ctx context.Context, args []string, ioCfg cliIO) error {
 		}
 		return err
 	}
+	if err := rejectExtraArgs(fs); err != nil {
+		return err
+	}
 	cfg, _, err := loadRuntimeConfig()
 	if err != nil {
 		return err
@@ -1105,15 +1201,18 @@ func runACP(ctx context.Context, args []string, ioCfg cliIO) error {
 	if seen["no-auto-llm"] {
 		effNoAutoLLM = *noAutoLLM
 	}
-	if _, err := resolveEffectiveLang(*langFlag, ioCfg.langFlag); err != nil {
+	effLang, err := resolveEffectiveLang(*langFlag, ioCfg.langFlag)
+	if err != nil {
 		return err
 	}
+	resolvedLang := config.ResolveLangFromEnv(effLang, cfg)
 	in := ioCfg.in
 	if in == nil {
 		in = os.Stdin
 	}
 	return acpserver.Run(ctx, in, ioCfg.out, acpserver.Options{
 		Adult:            *adult,
+		Lang:             resolvedLang,
 		DefaultVolume:    cfg.DefaultVolume,
 		DefaultCondition: cfg.DefaultCondition,
 		AutoClientOpts: ai.AutoClientOptions{
@@ -1123,6 +1222,6 @@ func runACP(ctx context.Context, args []string, ioCfg cliIO) error {
 			Stderr:    ioCfg.err,
 		},
 		Stderr:  ioCfg.err,
-		Version: acpserver.DefaultVersion,
+		Version: strings.TrimPrefix(version, "v"),
 	})
 }

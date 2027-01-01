@@ -56,56 +56,58 @@ func cmdInputHint(hint string) *acp.AvailableCommandInput {
 	}
 }
 
-func availableCommands() []acp.AvailableCommand {
-	return []acp.AvailableCommand{
-		{
-			Name:        cmdAsk,
-			Description: "自然言語で OpenOPPAI 生き字引に質問・自動実験",
-			Input:       cmdInputHint("<question>"),
-		},
-		{
-			Name:        cmdFig,
-			Description: "側面断面/正面メッシュ/軌道図（例: /fig 400 sports run_unseen）",
-			Input:       cmdInputHint("[volume] [condition] [motion] [profile|mesh|orbit|side|front|phase]"),
-		},
-		{
-			Name:        cmdFPS,
-			Description: "30fps vs 60fps 縮小率比較レンズ",
-			Input:       cmdInputHint("[volume] [condition] [motion]"),
-		},
-		{
-			Name:        cmdPhysBone,
-			Description: "NatuPy vs PhysBone（振幅一致 vs 位相一致硬化）比較レンズ",
-			Input:       cmdInputHint("[volume] [condition] [motion]"),
-		},
-		{
-			Name:        cmdGarment,
-			Description: "NONE | BRA | SPORTS 3 条件同時比較レンズ",
-			Input:       cmdInputHint("[volume] [motion]"),
-		},
-		{
-			Name:        cmdFold,
-			Description: "半周期反転・片方向ストラップ非対称性実験",
-			Input:       cmdInputHint("[volume] [condition] [axis] [freq] [amp]"),
-		},
-		{
-			Name:        cmdSweep,
-			Description: "非線形共振マップ（Hz / BPM 168、bra 軸別比較対応）",
-			Input:       cmdInputHint("[volume] [condition] [axis|bra|compare <cond>]"),
-		},
-		{
-			Name:        cmdDoctor,
-			Description: "駆動 CSV 診断（/doctor <path.csv>）",
-			Input:       cmdInputHint("<path.csv>"),
-		},
-		{
-			Name:        cmdModel,
-			Description: "ローカル edama-yure モデル＆llama-server 状態表示",
-		},
-	}
+type cmdDesc struct {
+	name   string
+	descJA string
+	descEN string
+	hint   string
 }
 
-func slashUsageSummary() string {
+var acpCommandDefs = []cmdDesc{
+	{cmdAsk, "自然言語で OpenOPPAI 生き字引に質問・自動実験", "Ask the OpenOPPAI guide or run an experiment in natural language", "<question>"},
+	{cmdFig, "側面断面/正面メッシュ/軌道図（例: /fig 400 sports run_unseen）", "Side profile / front mesh / orbit figure (e.g. /fig 400 sports run_unseen)", "[volume] [condition] [motion] [profile|mesh|orbit|side|front|phase]"},
+	{cmdFPS, "30fps vs 60fps 縮小率比較レンズ", "30fps vs 60fps attenuation comparison lens", "[volume] [condition] [motion]"},
+	{cmdPhysBone, "NatuPy vs PhysBone（振幅一致 vs 位相一致硬化）比較レンズ", "NatuPy vs PhysBone (amp vs phase match) comparison lens", "[volume] [condition] [motion]"},
+	{cmdGarment, "NONE | BRA | SPORTS 3 条件同時比較レンズ", "NONE | BRA | SPORTS 3-condition comparison lens", "[volume] [motion]"},
+	{cmdFold, "半周期反転・片方向ストラップ非対称性実験", "Half-cycle overlay & one-sided strap asymmetry experiment", "[volume] [condition] [axis] [freq] [amp]"},
+	{cmdSweep, "非線形共振マップ（Hz / BPM 168、bra 軸別比較対応）", "Nonlinear resonance map (Hz / BPM 168, bra axis diff)", "[volume] [condition] [axis|bra|compare <cond>]"},
+	{cmdDoctor, "駆動 CSV 診断（/doctor <path.csv>）", "Inspect drive CSV (/doctor <path.csv>)", "<path.csv>"},
+	{cmdModel, "ローカル edama-yure モデル＆llama-server 状態表示", "Show local edama-yure model & llama-server status", ""},
+}
+
+func availableCommands(en bool) []acp.AvailableCommand {
+	out := make([]acp.AvailableCommand, len(acpCommandDefs))
+	for i, d := range acpCommandDefs {
+		desc := d.descJA
+		if en {
+			desc = d.descEN
+		}
+		var input *acp.AvailableCommandInput
+		if d.hint != "" {
+			input = cmdInputHint(d.hint)
+		}
+		out[i] = acp.AvailableCommand{
+			Name:        d.name,
+			Description: desc,
+			Input:       input,
+		}
+	}
+	return out
+}
+
+func slashUsageSummary(en bool) string {
+	if en {
+		return `Available commands:
+- ` + "`/ask <question>`" + ` — Ask the OpenOPPAI guide or run an experiment
+- ` + "`/fig [volume] [condition] [motion] [view]`" + ` — Side profile / mesh / orbit (e.g. ` + "`/fig 400 sports run_unseen`" + `)
+- ` + "`/fps [volume] [condition] [motion]`" + ` — 30fps vs 60fps attenuation lens
+- ` + "`/physbone [volume] [condition] [motion]`" + ` — NatuPy vs PhysBone lens
+- ` + "`/garment [volume] [motion]`" + ` — NONE | BRA | SPORTS 3-condition lens
+- ` + "`/fold [volume] [condition] [axis] [freq] [amp]`" + ` — Half-cycle asymmetry experiment
+- ` + "`/sweep [volume] [condition] [axis|bra]`" + ` — Nonlinear resonance map (` + "`bra`" + ` compares axis suppression)
+- ` + "`/doctor <path.csv>`" + ` — Inspect drive CSV
+- ` + "`/model`" + ` — Show local ` + "`edama-yure`" + ` model & ` + "`llama-server`" + ` status`
+	}
 	return `利用可能なコマンド：
 - ` + "`/ask <question>`" + ` — 自然言語で OpenOPPAI 生き字引に質問・自動実験
 - ` + "`/fig [volume] [condition] [motion] [view]`" + ` — 側面断面/正面メッシュ/軌道図（例: ` + "`/fig 400 sports run_unseen`" + `）
@@ -171,7 +173,7 @@ func (s *Server) runToolCall(
 				acp.WithUpdateRawOutput(map[string]any{"error": err.Error()}),
 			),
 		)
-		return s.sendMessage(ctx, sess.id, "エラー: "+err.Error())
+		return s.sendMessage(ctx, sess.id, s.tr("エラー: ", "Error: ")+err.Error())
 	}
 
 	updateOpts := []acp.ToolCallUpdateOpt{
@@ -189,7 +191,7 @@ func (s *Server) runToolCall(
 func (s *Server) dispatchSlashCommand(ctx context.Context, sess *sessionState, raw string) error {
 	fields := strings.Fields(raw)
 	if len(fields) == 0 {
-		return s.sendMessage(ctx, sess.id, slashUsageSummary())
+		return s.sendMessage(ctx, sess.id, slashUsageSummary(s.isEN()))
 	}
 	cmd := strings.ToLower(strings.TrimPrefix(fields[0], "/"))
 	args := fields[1:]
@@ -197,7 +199,7 @@ func (s *Server) dispatchSlashCommand(ctx context.Context, sess *sessionState, r
 	case cmdAsk:
 		query := strings.TrimSpace(strings.TrimPrefix(raw, fields[0]))
 		if query == "" {
-			return s.sendMessage(ctx, sess.id, "使い方: `/ask <question>`")
+			return s.sendMessage(ctx, sess.id, s.tr("使い方: `/ask <question>`", "Usage: `/ask <question>`"))
 		}
 		return s.handleNaturalLanguage(ctx, sess, query)
 	case cmdFig:
@@ -217,7 +219,7 @@ func (s *Server) dispatchSlashCommand(ctx context.Context, sess *sessionState, r
 	case cmdModel:
 		return s.handleModelCommand(ctx, sess)
 	default:
-		return s.sendMessage(ctx, sess.id, fmt.Sprintf("未知のコマンド: `/%s`\n\n%s", cmd, slashUsageSummary()))
+		return s.sendMessage(ctx, sess.id, fmt.Sprintf(s.tr("未知のコマンド: `/%s`\n\n%s", "Unknown command: `/%s`\n\n%s"), cmd, slashUsageSummary(s.isEN())))
 	}
 }
 
@@ -423,11 +425,18 @@ func parseSimArgs(args []string, defaults simArgs) (simArgs, error) {
 	return cfg, nil
 }
 
+func pickText(en bool, ja, enStr string) string {
+	if en {
+		return enStr
+	}
+	return ja
+}
+
 func codeFence(lang, body string) string {
 	return "```" + lang + "\n" + strings.TrimRight(stripANSI(body), "\n") + "\n```"
 }
 
-func renderFigOutput(cfg simArgs) (toolOutput, error) {
+func renderFigOutput(cfg simArgs, en bool) (toolOutput, error) {
 	opts := render.FigureOptions{
 		View:     cfg.view,
 		Cursor:   -1,
@@ -437,11 +446,11 @@ func renderFigOutput(cfg simArgs) (toolOutput, error) {
 	}
 	switch cfg.lens {
 	case render.LensGarment:
-		return runGarmentSim(cfg, opts)
+		return runGarmentSim(cfg, opts, en)
 	case render.LensFPS:
-		return runFPSSim(cfg, opts)
+		return runFPSSim(cfg, opts, en)
 	case render.LensPhysBone:
-		return runPhysBoneSim(cfg, opts)
+		return runPhysBoneSim(cfg, opts, en)
 	case render.LensAblation:
 		act, err := physics.SimulatePreset(physics.Options{
 			VolumeML:  cfg.volumeML,
@@ -465,7 +474,10 @@ func renderFigOutput(cfg simArgs) (toolOutput, error) {
 		_, _, fPtP, hasFEM := act.FEMTipRangeMM()
 		rmse, hasRMSE := act.RMSE19MM()
 		summary := fmt.Sprintf(
-			"**条件**: %s mL / `%s` / `%s` / `%s`  `[%s]`%s\n- **NatuPy N3 y**: `%+.1f / %+.1f mm` (PtP `%.1f mm`, AI `%+.3f`)",
+			pickText(en,
+				"**条件**: %s mL / `%s` / `%s` / `%s`  `[%s]`%s\n- **NatuPy N3 y**: `%+.1f / %+.1f mm` (PtP `%.1f mm`, AI `%+.3f`)",
+				"**Case**: %s mL / `%s` / `%s` / `%s`  `[%s]`%s\n- **NatuPy N3 y**: `%+.1f / %+.1f mm` (PtP `%.1f mm`, AI `%+.3f`)",
+			),
 			physics.FormatVolume(act.VolumeML), act.Condition, act.Motion, cfg.view.ShortLabel(), traceEvidenceTag(act), interpRangeSuffix(act),
 			aMax, aMin, aPtP, physics.AsymmetryIndex(aMax, aMin),
 		)
@@ -542,14 +554,17 @@ func attachTraceRawOutput(raw map[string]any, tr *physics.Trace) {
 	}
 }
 
-func runFPSSim(cfg simArgs, opts render.FigureOptions) (toolOutput, error) {
+func runFPSSim(cfg simArgs, opts render.FigureOptions, en bool) (toolOutput, error) {
 	res, err := physics.SimulateFPSComparison(cfg.volumeML, cfg.condition, cfg.motion, true)
 	if err != nil {
 		return toolOutput{}, err
 	}
 	fig := render.FigureFPS(res, opts)
 	summary := fmt.Sprintf(
-		"**FPS 比較**: %s mL / `%s` / `%s`%s\n- **Native (%.0f fps)**: PtP `%.1f mm`\n- **60 fps**: PtP `%.1f mm` (`%+.1f%%`)\n- **30 fps**: PtP `%.1f mm` (`%+.1f%%`)",
+		pickText(en,
+			"**FPS 比較**: %s mL / `%s` / `%s`%s\n- **Native (%.0f fps)**: PtP `%.1f mm`\n- **60 fps**: PtP `%.1f mm` (`%+.1f%%`)\n- **30 fps**: PtP `%.1f mm` (`%+.1f%%`)",
+			"**FPS Comparison**: %s mL / `%s` / `%s`%s\n- **Native (%.0f fps)**: PtP `%.1f mm`\n- **60 fps**: PtP `%.1f mm` (`%+.1f%%`)\n- **30 fps**: PtP `%.1f mm` (`%+.1f%%`)",
+		),
 		physics.FormatVolume(res.VolumeML), res.Condition, res.Motion, interpBadgeMarkdown(res.Native),
 		res.NativeFPS, res.NativePtPMM, res.FPS60PtPMM, res.Delta60Pct, res.FPS30PtPMM, res.Delta30Pct,
 	)
@@ -564,14 +579,17 @@ func runFPSSim(cfg simArgs, opts render.FigureOptions) (toolOutput, error) {
 	}, nil
 }
 
-func runPhysBoneSim(cfg simArgs, opts render.FigureOptions) (toolOutput, error) {
+func runPhysBoneSim(cfg simArgs, opts render.FigureOptions, en bool) (toolOutput, error) {
 	res, err := physics.SimulatePhysBoneComparison(cfg.volumeML, cfg.condition, cfg.motion, true)
 	if err != nil {
 		return toolOutput{}, err
 	}
 	fig := render.FigurePhysBone(res, opts)
 	summary := fmt.Sprintf(
-		"**PhysBone 比較**: %s mL / `%s` / `%s`%s\n- **振幅一致 (PB AMP)**: `k=%.1fx`, PtP 比 `%.0f%%`, lag `%+.0f ms`\n- **位相一致 (PB PHASE)**: `k=%.1fx`, PtP 比 `%.0f%%`, lag `%+.0f ms`",
+		pickText(en,
+			"**PhysBone 比較**: %s mL / `%s` / `%s`%s\n- **振幅一致 (PB AMP)**: `k=%.1fx`, PtP 比 `%.0f%%`, lag `%+.0f ms`\n- **位相一致 (PB PHASE)**: `k=%.1fx`, PtP 比 `%.0f%%`, lag `%+.0f ms`",
+			"**PhysBone Comparison**: %s mL / `%s` / `%s`%s\n- **Amplitude match (PB AMP)**: `k=%.1fx`, PtP ratio `%.0f%%`, lag `%+.0f ms`\n- **Phase match (PB PHASE)**: `k=%.1fx`, PtP ratio `%.0f%%`, lag `%+.0f ms`",
+		),
 		physics.FormatVolume(res.VolumeML), res.Condition, res.Motion, interpBadgeMarkdown(res.NatuPy),
 		res.AmpKScale, res.AmpPtPRatio*100.0, res.AmpLagMS,
 		res.PhaseKScale, res.PhasePtPRatio*100.0, res.PhaseLagMS,
@@ -588,7 +606,7 @@ func runPhysBoneSim(cfg simArgs, opts render.FigureOptions) (toolOutput, error) 
 	}, nil
 }
 
-func runGarmentSim(cfg simArgs, opts render.FigureOptions) (toolOutput, error) {
+func runGarmentSim(cfg simArgs, opts render.FigureOptions, en bool) (toolOutput, error) {
 	res, err := physics.SimulateGarmentComparison(cfg.volumeML, cfg.motion, true)
 	if err != nil {
 		return toolOutput{}, err
@@ -596,10 +614,13 @@ func runGarmentSim(cfg simArgs, opts render.FigureOptions) (toolOutput, error) {
 	fig := render.FigureGarment(res, opts)
 	sportsNote := ""
 	if res.Sports.IsDoubtful() {
-		sportsNote = "（NatuPy v0.1.0 未検証/要確認条件）"
+		sportsNote = pickText(en, "（NatuPy v0.1.0 未検証/要確認条件）", " (unverified/doubtful in NatuPy v0.1.0)")
 	}
 	summary := fmt.Sprintf(
-		"**着衣比較 (NONE | BRA | SPORTS)**: %s mL / `%s`%s\n- **NONE**: PtP `%.1f mm`\n- **BRA**: PtP `%.1f mm` (`%+.1f%%`)\n- **SPORTS**: PtP `%.1f mm` (`%+.1f%%`) — `[%s]`%s",
+		pickText(en,
+			"**着衣比較 (NONE | BRA | SPORTS)**: %s mL / `%s`%s\n- **NONE**: PtP `%.1f mm`\n- **BRA**: PtP `%.1f mm` (`%+.1f%%`)\n- **SPORTS**: PtP `%.1f mm` (`%+.1f%%`) — `[%s]`%s",
+			"**Garment Comparison (NONE | BRA | SPORTS)**: %s mL / `%s`%s\n- **NONE**: PtP `%.1f mm`\n- **BRA**: PtP `%.1f mm` (`%+.1f%%`)\n- **SPORTS**: PtP `%.1f mm` (`%+.1f%%`) — `[%s]`%s",
+		),
 		physics.FormatVolume(res.VolumeML), res.Motion, interpBadgeMarkdown(res.None),
 		res.NonePtPMM, res.BraPtPMM, res.BraDeltaPct, res.SportsPtPMM, res.SportsDeltaPct,
 		traceEvidenceTag(res.Sports), sportsNote,
@@ -632,7 +653,7 @@ func (s *Server) handleFigCommand(ctx context.Context, sess *sessionState, args 
 		lens:      render.LensAblation,
 	})
 	if err != nil {
-		return s.sendMessage(ctx, sess.id, "`/fig` 引数エラー: "+err.Error())
+		return s.sendMessage(ctx, sess.id, s.tr("`/fig` 引数エラー: ", "`/fig` argument error: ")+err.Error())
 	}
 	s.saveSessionParams(sess, cfg.volumeML, cfg.condition, cfg.motion, cfg.view, cfg.lens)
 
@@ -643,7 +664,7 @@ func (s *Server) handleFigCommand(ctx context.Context, sess *sessionState, args 
 	title := fmt.Sprintf("yure fig (%s mL / %s / %s / %s)",
 		physics.FormatVolume(cfg.volumeML), cfg.condition, cfg.motion, cfg.lens)
 	return s.runToolCall(ctx, sess, "yure_fig", title, acp.ToolKindExecute, rawIn, nil, func(_ context.Context) (toolOutput, error) {
-		return renderFigOutput(cfg)
+		return renderFigOutput(cfg, s.isEN())
 	})
 }
 
@@ -657,7 +678,7 @@ func (s *Server) handleLensCommand(ctx context.Context, sess *sessionState, args
 		lens:      lens,
 	})
 	if err != nil {
-		return s.sendMessage(ctx, sess.id, fmt.Sprintf("`/%s` 引数エラー: %s", lens, err.Error()))
+		return s.sendMessage(ctx, sess.id, fmt.Sprintf(s.tr("`/%s` 引数エラー: %s", "`/%s` argument error: %s"), lens, err.Error()))
 	}
 	cfg.lens = lens
 	s.saveSessionParams(sess, cfg.volumeML, cfg.condition, cfg.motion, cfg.view, cfg.lens)
@@ -670,9 +691,9 @@ func (s *Server) handleLensCommand(ctx context.Context, sess *sessionState, args
 	return s.runToolCall(ctx, sess, "yure_"+string(lens), title, acp.ToolKindExecute, rawIn, nil, func(_ context.Context) (toolOutput, error) {
 		opts := render.FigureOptions{View: cfg.view, Cursor: -1, ColW: defaultColW, ColH: defaultColH, UseColor: false}
 		if lens == render.LensFPS {
-			return runFPSSim(cfg, opts)
+			return runFPSSim(cfg, opts, s.isEN())
 		}
-		return runPhysBoneSim(cfg, opts)
+		return runPhysBoneSim(cfg, opts, s.isEN())
 	})
 }
 
@@ -686,7 +707,7 @@ func (s *Server) handleGarmentCommand(ctx context.Context, sess *sessionState, a
 		lens:      render.LensGarment,
 	})
 	if err != nil {
-		return s.sendMessage(ctx, sess.id, "`/garment` 引数エラー: "+err.Error())
+		return s.sendMessage(ctx, sess.id, s.tr("`/garment` 引数エラー: ", "`/garment` argument error: ")+err.Error())
 	}
 	cfg.lens = render.LensGarment
 	s.saveSessionParams(sess, cfg.volumeML, cfg.condition, cfg.motion, cfg.view, cfg.lens)
@@ -695,7 +716,7 @@ func (s *Server) handleGarmentCommand(ctx context.Context, sess *sessionState, a
 	title := fmt.Sprintf("yure garment (%s mL / %s)", physics.FormatVolume(cfg.volumeML), cfg.motion)
 	return s.runToolCall(ctx, sess, "yure_garment", title, acp.ToolKindExecute, rawIn, nil, func(_ context.Context) (toolOutput, error) {
 		opts := render.FigureOptions{View: cfg.view, Cursor: -1, ColW: defaultColW, ColH: defaultColH, UseColor: false}
-		return runGarmentSim(cfg, opts)
+		return runGarmentSim(cfg, opts, s.isEN())
 	})
 }
 
@@ -834,7 +855,7 @@ func (s *Server) handleFoldCommand(ctx context.Context, sess *sessionState, args
 		ampMS2:    20.0,
 	})
 	if err != nil {
-		return s.sendMessage(ctx, sess.id, "`/fold` 引数エラー: "+err.Error())
+		return s.sendMessage(ctx, sess.id, s.tr("`/fold` 引数エラー: ", "`/fold` argument error: ")+err.Error())
 	}
 	rawIn := map[string]any{
 		keyVolumeML: cfg.volumeML, keyCondition: cfg.condition,
@@ -853,7 +874,10 @@ func (s *Server) handleFoldCommand(ctx context.Context, sess *sessionState, args
 			ev = physics.EvidenceModel
 		}
 		summary := fmt.Sprintf(
-			"**半周期反転解析**: %s mL / `%s` / axis=`%s` / `%.2f Hz` / `%.1f m/s²` `[%s]`\n- **NatuPy**: 上死点 `%+.2f mm` / 下死点 `%+.2f mm` / AI `%+.3f`（平均差 `%.2f mm`）\n- **Linear Twin**: 上死点 `%+.2f mm` / 下死点 `%+.2f mm` / AI `%+.3f`",
+			s.tr(
+				"**半周期反転解析**: %s mL / `%s` / axis=`%s` / `%.2f Hz` / `%.1f m/s²` `[%s]`\n- **NatuPy**: 上死点 `%+.2f mm` / 下死点 `%+.2f mm` / AI `%+.3f`（平均差 `%.2f mm`）\n- **Linear Twin**: 上死点 `%+.2f mm` / 下死点 `%+.2f mm` / AI `%+.3f`",
+				"**Half-Cycle Overlay Analysis**: %s mL / `%s` / axis=`%s` / `%.2f Hz` / `%.1f m/s²` `[%s]`\n- **NatuPy**: Max up `%+.2f mm` / Max down `%+.2f mm` / AI `%+.3f` (mean gap `%.2f mm`)\n- **Linear Twin**: Max up `%+.2f mm` / Max down `%+.2f mm` / AI `%+.3f`",
+			),
 			physics.FormatVolume(res.VolumeML), res.Condition, res.Axis, res.FreqHz, res.AmpMS2, ev,
 			res.MaxUpMM, -res.MaxDownMM, res.AI, res.MeanGapMM,
 			res.LinearUpMM, -res.LinearDown, res.LinearAI,
@@ -1044,7 +1068,7 @@ func (s *Server) handleSweepCommand(ctx context.Context, sess *sessionState, arg
 		amps:      ai.DefaultSweepAmps(),
 	})
 	if err != nil {
-		return s.sendMessage(ctx, sess.id, "`/sweep` 引数エラー: "+err.Error())
+		return s.sendMessage(ctx, sess.id, s.tr("`/sweep` 引数エラー: ", "`/sweep` argument error: ")+err.Error())
 	}
 	if cfg.compareCond != "" {
 		rawIn := map[string]any{
@@ -1064,7 +1088,7 @@ func (s *Server) handleSweepCommand(ctx context.Context, sess *sessionState, arg
 				ev = physics.EvidenceModel
 			}
 			var b strings.Builder
-			fmt.Fprintf(&b, "**軸別抑制率スイープ**: %s mL / `%s` vs `%s` `[%s]`",
+			fmt.Fprintf(&b, s.tr("**軸別抑制率スイープ**: %s mL / `%s` vs `%s` `[%s]`", "**Axis Suppression Sweep**: %s mL / `%s` vs `%s` `[%s]`"),
 				physics.FormatVolume(sd.VolumeML), sd.CompareCond, sd.BaseCond, ev)
 			for _, ax := range sd.Axes {
 				fmt.Fprintf(&b, "\n- **AXIS %s**: min `%+.1f%%`, mean `%+.1f%%`, max `%+.1f%%`",
@@ -1099,7 +1123,10 @@ func (s *Server) handleSweepCommand(ctx context.Context, sess *sessionState, arg
 			ev = physics.EvidenceModel
 		}
 		summary := fmt.Sprintf(
-			"**非線形共振マップ**: %s mL / `%s` / axis=`%s` `[%s]`\n- 最大加振（`%.1f m/s²`）のピーク: `%.2f Hz`（`%.0f BPM`）, gain `%.1f`, AI `%+.2f`",
+			s.tr(
+				"**非線形共振マップ**: %s mL / `%s` / axis=`%s` `[%s]`\n- 最大加振（`%.1f m/s²`）のピーク: `%.2f Hz`（`%.0f BPM`）, gain `%.1f`, AI `%+.2f`",
+				"**Nonlinear Resonance Map**: %s mL / `%s` / axis=`%s` `[%s]`\n- Peak at max drive (`%.1f m/s²`): `%.2f Hz` (`%.0f BPM`), gain `%.1f`, AI `%+.2f`",
+			),
 			physics.FormatVolume(sm.VolumeML), sm.Condition, sm.Axis, ev,
 			sm.Amps[topIdx], peak.FreqHz, physics.HzToBPM(peak.FreqHz), peak.Gain, peak.AI,
 		)
@@ -1126,7 +1153,7 @@ func resolveDoctorPath(cwd, rawPath string) string {
 func (s *Server) handleDoctorCommand(ctx context.Context, sess *sessionState, rawPath string) error {
 	target := resolveDoctorPath(sess.cwd, rawPath)
 	if target == "" {
-		return s.sendMessage(ctx, sess.id, "使い方: `/doctor <path.csv>`")
+		return s.sendMessage(ctx, sess.id, s.tr("使い方: `/doctor <path.csv>`", "Usage: `/doctor <path.csv>`"))
 	}
 	rawIn := map[string]any{"path": target}
 	locs := []acp.ToolCallLocation{{Path: target}}
@@ -1146,7 +1173,11 @@ func (s *Server) handleDoctorCommand(ctx context.Context, sess *sessionState, ra
 				errCount++
 			}
 		}
-		summary := fmt.Sprintf("**診断サマリー**: OK `%d` / WARN `%d` / ERROR `%d`（約 `%.1f fps`）",
+		summary := fmt.Sprintf(
+			s.tr(
+				"**診断サマリー**: OK `%d` / WARN `%d` / ERROR `%d`（約 `%.1f fps`）",
+				"**Diagnostic Summary**: OK `%d` / WARN `%d` / ERROR `%d` (~`%.1f fps`)",
+			),
 			okCount, warnCount, errCount, rep.EstFPS)
 		return toolOutput{
 			markdown: codeFence("text", rep.Format()) + "\n\n" + summary,
@@ -1159,7 +1190,7 @@ func (s *Server) handleDoctorCommand(ctx context.Context, sess *sessionState, ra
 }
 
 func (s *Server) handleModelCommand(ctx context.Context, sess *sessionState) error {
-	return s.runToolCall(ctx, sess, "yure_model_status", "Check local edama-yure & llama-server status", acp.ToolKindRead, map[string]any{}, nil, func(_ context.Context) (toolOutput, error) {
+	return s.runToolCall(ctx, sess, "yure_model_status", "Check local edama-yure & llama-server status", acp.ToolKindRead, map[string]any{}, nil, func(callCtx context.Context) (toolOutput, error) {
 		cacheDir, cacheErr := ai.DefaultModelDir()
 		if cacheErr != nil {
 			cacheDir = "(error: " + cacheErr.Error() + ")"
@@ -1176,16 +1207,24 @@ func (s *Server) handleModelCommand(ctx context.Context, sess *sessionState) err
 		if sp, err := ai.ResolveLlamaServer(s.opts.AutoClientOpts.ServerBin); err == nil {
 			serverLine = "`" + sp + "`"
 		}
-		baseURL, note, ready := s.currentLLMInfo()
+		baseURL, note, ready := s.currentLLMInfo(callCtx)
 		safeURL := config.SanitizeURL(baseURL)
 		connLine := cmp.Or(safeURL, "(not connected)")
 		if note != "" {
 			connLine += " — " + note
 		}
-		md := fmt.Sprintf(
-			"### yure ローカルモデル状態\n\n- **Model**: %s\n- **llama-server**: %s\n- **Cache dir**: `%s`\n- **LLM 接続**: %s\n- **Auto-start**: `%t`",
-			modelLine, serverLine, cacheDir, connLine, !s.opts.AutoClientOpts.NoAutoLLM,
-		)
+		var md string
+		if s.isEN() {
+			md = fmt.Sprintf(
+				"### yure Local Model Status\n\n- **Model**: %s\n- **llama-server**: %s\n- **Cache dir**: `%s`\n- **LLM connection**: %s\n- **LLM ready**: `%t`\n- **Auto-start**: `%t`",
+				modelLine, serverLine, cacheDir, connLine, ready, !s.opts.AutoClientOpts.NoAutoLLM,
+			)
+		} else {
+			md = fmt.Sprintf(
+				"### yure ローカルモデル状態\n\n- **Model**: %s\n- **llama-server**: %s\n- **Cache dir**: `%s`\n- **LLM 接続**: %s\n- **LLM 準備完了**: `%t`\n- **Auto-start**: `%t`",
+				modelLine, serverLine, cacheDir, connLine, ready, !s.opts.AutoClientOpts.NoAutoLLM,
+			)
+		}
 		return toolOutput{
 			markdown: md,
 			rawOutput: map[string]any{
@@ -1216,12 +1255,12 @@ func (s *Server) handleNaturalLanguage(ctx context.Context, sess *sessionState, 
 		if err != nil {
 			return toolOutput{}, err
 		}
-		raw, err := client.AskWithLens(callCtx, query, lens, true, false)
+		raw, err := client.AskWithLensLang(callCtx, query, lens, string(s.lang()), true, false)
 		if err != nil {
 			return toolOutput{}, err
 		}
 		return toolOutput{
-			markdown: formatAskMarkdown(raw),
+			markdown: formatAskMarkdown(raw, s.isEN()),
 			rawOutput: map[string]any{
 				"tool": toolName, keyLens: lens,
 			},
@@ -1235,7 +1274,7 @@ const (
 	aiAnswerBannerPrefix = "─── yure AI "
 )
 
-func formatAskMarkdown(raw string) string {
+func formatAskMarkdown(raw string, en bool) string {
 	cleaned := strings.TrimSpace(stripANSI(raw))
 	if cleaned == "" {
 		return ""
@@ -1265,12 +1304,12 @@ func formatAskMarkdown(raw string) string {
 			sections = append(sections, "#### Grounded Metrics\n\n"+codeFence("json", metricsBody))
 		}
 		if tail != "" {
-			sections = append(sections, formatExplainTail(tail))
+			sections = append(sections, formatExplainTail(tail, en))
 		}
 		return strings.Join(sections, "\n\n")
 	}
 	if rest != "" {
-		sections = append(sections, formatExplainTail(rest))
+		sections = append(sections, formatExplainTail(rest, en))
 	}
 	return strings.Join(sections, "\n\n")
 }
@@ -1298,11 +1337,18 @@ func splitAskSections(s string) (visual, metricsBody, tail string, hasMetrics bo
 	return visual, body, "", true
 }
 
-func formatExplainTail(tail string) string {
+func formatExplainTail(tail string, en bool) string {
 	switch {
 	case strings.HasPrefix(tail, aiAnswerBannerPrefix):
-		_, body, _ := strings.Cut(tail, "\n")
-		return "#### yure AI 解説\n\n" + strings.TrimSpace(body)
+		header, body, _ := strings.Cut(tail, "\n")
+		heading := "#### yure AI 解説"
+		if en {
+			heading = "#### yure AI Explanation"
+		}
+		if strings.Contains(header, "fallback") {
+			heading = "#### " + strings.Trim(strings.TrimSpace(header), "─ ")
+		}
+		return heading + "\n\n" + strings.TrimSpace(body)
 	case strings.HasPrefix(tail, ragBannerPrefix):
 		header, body, _ := strings.Cut(tail, "\n")
 		cleanHeader := strings.Trim(strings.TrimSpace(header), "─ ")

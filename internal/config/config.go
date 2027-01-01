@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -52,10 +53,16 @@ func Default() Config {
 	}
 }
 
-// DefaultPath returns $XDG_CONFIG_HOME/yure/config.toml or ~/.config/yure/config.toml.
+// DefaultPath returns $XDG_CONFIG_HOME/yure/config.toml, %AppData%\yure\config.toml on Windows,
+// or ~/.config/yure/config.toml on Unix platforms.
 func DefaultPath() (string, error) {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
 		return filepath.Join(xdg, configFileDir, configFileName), nil
+	}
+	if runtime.GOOS == "windows" {
+		if cfgDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
+			return filepath.Join(cfgDir, configFileDir, configFileName), nil
+		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {

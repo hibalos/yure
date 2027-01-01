@@ -68,3 +68,43 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+---
+
+## Go Module Dependencies
+
+The compiled `yure` binary statically links the following third-party Go modules.
+Full license texts are distributed with each module in the Go module cache.
+
+### Direct Dependencies
+
+| Module | License | Copyright |
+| --- | --- | --- |
+| `github.com/coder/acp-go-sdk` (`v0.20.0`) | Apache-2.0 | Agent Client Protocol / Coder contributors |
+| `charm.land/bubbletea/v2` (`v2.4.2`) | MIT | Copyright (c) 2020-2026 Charmbracelet, Inc. |
+| `charm.land/bubbles/v2` (`v2.2.2`) | MIT | Copyright (c) 2020-2026 Charmbracelet, Inc. |
+| `charm.land/lipgloss/v2` (`v2.1.2`) | MIT | Copyright (c) 2021-2026 Charmbracelet, Inc. |
+| `github.com/mattn/go-runewidth` (`v0.0.34`) | MIT | Copyright (c) 2016 Yasuhiro Matsumoto |
+| `golang.org/x/term` (`v0.49.0`) | BSD-3-Clause | Copyright 2009 The Go Authors |
+| `golang.org/x/text` (`v0.3.8`) | BSD-3-Clause | Copyright (c) 2009 The Go Authors. All rights reserved. |
+
+### Key Indirect Dependencies
+
+| Module | License | Copyright |
+| --- | --- | --- |
+| `golang.org/x/sync` (`v0.22.0`) | BSD-3-Clause | Copyright 2009 The Go Authors |
+| `golang.org/x/sys` (`v0.51.0`) | BSD-3-Clause | Copyright 2009 The Go Authors |
+| `github.com/charmbracelet/colorprofile` (`v0.4.3`) | MIT | Copyright (c) 2020-2024 Charmbracelet, Inc |
+| `github.com/charmbracelet/ultraviolet` | MIT | Copyright (c) 2025 Charmbracelet, Inc |
+| `github.com/charmbracelet/x/ansi` (`v0.12.0`) | MIT | Copyright (c) 2023 Charmbracelet, Inc. |
+| `github.com/charmbracelet/x/term` (`v0.2.2`) | MIT | Copyright (c) 2023 Charmbracelet, Inc. |
+| `github.com/charmbracelet/x/termios` (`v0.1.1`) | MIT | Copyright (c) 2023 Charmbracelet, Inc. |
+| `github.com/charmbracelet/x/windows` (`v0.2.2`) | MIT | Copyright (c) 2023 Charmbracelet, Inc. |
+| `github.com/clipperhouse/displaywidth` (`v0.11.0`) | MIT | Copyright (c) 2025 Matt Sherman |
+| `github.com/clipperhouse/uax29/v2` (`v2.7.0`) | MIT | Copyright (c) 2020 Matt Sherman |
+| `github.com/lucasb-eyer/go-colorful` (`v1.4.1`) | MIT | Copyright (c) 2013 Lucas Beyer |
+| `github.com/muesli/cancelreader` (`v0.2.2`) | MIT | Copyright (c) 2022 Erik Geiser and Christian Muehlhaeuser |
+| `github.com/rivo/uniseg` | MIT | Copyright (c) 2019 Oliver Kuederle |
+| `github.com/xo/terminfo` (`v1.0.0`) | MIT | Copyright (c) 2016 Anmol Sethi |
+| `github.com/atotto/clipboard` (`v0.1.4`) | BSD-3-Clause | Copyright (c) 2013 Ato Araki. All rights reserved. |
+| `github.com/bits-and-blooms/bitset` (`v1.24.6`) | BSD-3-Clause | Copyright (c) 2014 the bitset authors. All rights reserved. |

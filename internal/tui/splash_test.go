@@ -444,3 +444,39 @@ func TestLLMCleanupGuardLateRegistration(t *testing.T) {
 		t.Fatalf("expected late cleanup invoked immediately once, got %d", cleaned.Load())
 	}
 }
+
+func TestAgeGateAndSplashExactHeight(t *testing.T) {
+	t.Parallel()
+	sizes := []struct{ w, h int }{{80, 24}, {120, 34}, {80, 18}}
+	for _, sz := range sizes {
+		gate := newAgeGateModel(t, true, nil)
+		_, _ = gate.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+		gv := gate.View()
+		if got := len(strings.Split(gv.Content, "\n")); got != sz.h {
+			t.Fatalf("ageGate %dx%d: len(Split)=%d, want %d", sz.w, sz.h, got, sz.h)
+		}
+		if lines := assertFitsSize(t, gv, sz.w, sz.h); len(lines) != sz.h {
+			t.Fatalf("ageGate %dx%d: assertFitsSize lines=%d, want %d", sz.w, sz.h, len(lines), sz.h)
+		}
+
+		sp, err := NewLabModelWithOptions(LabOptions{
+			VolumeML:   physics.ReferenceVolumeML,
+			Condition:  physics.CondNone,
+			Motion:     physics.MotionRunFitted,
+			View:       render.DefaultView(),
+			ShowSplash: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp.useColor = false
+		_, _ = sp.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+		sv := sp.View()
+		if got := len(strings.Split(sv.Content, "\n")); got != sz.h {
+			t.Fatalf("splash %dx%d: len(Split)=%d, want %d", sz.w, sz.h, got, sz.h)
+		}
+		if lines := assertFitsSize(t, sv, sz.w, sz.h); len(lines) != sz.h {
+			t.Fatalf("splash %dx%d: assertFitsSize lines=%d, want %d", sz.w, sz.h, len(lines), sz.h)
+		}
+	}
+}

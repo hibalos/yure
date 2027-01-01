@@ -2,15 +2,20 @@ package tui
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/hibalos/yure/internal/ai"
+	"github.com/hibalos/yure/internal/config"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
 	"golang.org/x/text/unicode/norm"
@@ -57,9 +62,22 @@ func typeText(m *LabModel, s string) {
 	}
 }
 
+func isAILoadingSpinnerLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	for _, f := range aiSpinnerFrames {
+		if strings.HasPrefix(trimmed, f+" AI:") {
+			return true
+		}
+	}
+	return false
+}
+
 func countBrailleRows(content string) int {
 	count := 0
 	for line := range strings.SplitSeq(content, "\n") {
+		if isAILoadingSpinnerLine(line) {
+			continue
+		}
 		for _, r := range line {
 			if r >= 0x2800 && r <= 0x28ff {
 				count++
@@ -551,7 +569,7 @@ func newOnlineLabMockServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	call := 0
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health" {
+		if r.URL.Path == testHealthPath {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -617,7 +635,7 @@ func TestLabModelAsyncCommand_OnlineAndOffline(t *testing.T) {
 	_, rCmd := mOff.Update(keyMsg("enter"))
 	_, eCmd := mOff.Update(rCmd())
 	_, _ = mOff.Update(eCmd())
-	assertContainsAll(t, mOff.View().Content, "AI / 生き字引 (OFFLINE RAG)", "実測:")
+	assertContainsAll(t, mOff.View().Content, "AI / 生き字引 (OFFLINE RAG)", "モデル推定値:")
 }
 
 func TestLabModelRefVolumeVelForceProtected(t *testing.T) {
@@ -923,5 +941,396 @@ func TestRenderVisualSnapshots(t *testing.T) {
 			t.Fatalf("%dx%d after [f]: bad layout lines=%d tail=%q/%q", sz.w, sz.h, len(linesAfter), linesAfter[len(linesAfter)-2], linesAfter[len(linesAfter)-1])
 		}
 		t.Logf("=== stageLab 635.07mL/bikini/dance FEM (%dx%d) ===\n%s", sz.w, sz.h, vAfter.Content)
+	}
+}
+
+func TestGarmentLensPreservesActiveAndExportsAccurateBundle(t *testing.T) {
+	t.Parallel()
+	m, err := NewLabModelWithLLM(500, physics.CondSports, physics.MotionRunFitted, render.DefaultView(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.useColor = false
+	m.exportDir = t.TempDir()
+	_, _ = m.Update(keyMsg("tab"))
+	_, _ = m.Update(keyMsg("1")) // strap LINEAR
+	_, _ = m.Update(keyMsg("l")) // garment lens
+	if m.ActiveLens() != render.LensGarment {
+		t.Fatalf("expected garment lens, got %s", m.ActiveLens())
+	}
+	if m.active.Condition != physics.CondSports || m.active.Parts.Strap != physics.StrapLinear {
+		t.Fatalf("garment lens clobbered m.active: cond=%s strap=%s", m.active.Condition, m.active.Parts.Strap)
+	}
+	_, _ = m.Update(keyMsg("e"))
+	tomls, _ := filepath.Glob(filepath.Join(m.exportDir, "*.toml"))
+	mds, _ := filepath.Glob(filepath.Join(m.exportDir, "*.md"))
+	if len(tomls) != 1 || len(mds) != 1 {
+		t.Fatalf("expected 1 toml and 1 md export, got %d / %d", len(tomls), len(mds))
+	}
+	tb, err := os.ReadFile(filepath.Clean(tomls[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mb, err := os.ReadFile(filepath.Clean(mds[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContainsAll(t, string(tb), `lens = "garment"`, `condition = "sports"`, `strap = "ON"`, `doubtful = true`, `[lens.garment]`)
+	assertContainsAll(t, string(mb), `--lens garment`, "INTERP/DOUBT", "GARMENT", "Garment Comparison")
+
+	// Also verify 400mL none run_fitted + strap=LINEAR + garment lens exports consistent FEM & standard parts.
+	m2, err := NewLabModelWithLLM(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.useColor = false
+	m2.exportDir = t.TempDir()
+	_, _ = m2.Update(keyMsg("tab"))
+	_, _ = m2.Update(keyMsg("1"))
+	_, _ = m2.Update(keyMsg("l"))
+	_, _ = m2.Update(keyMsg("e"))
+	mds2, _ := filepath.Glob(filepath.Join(m2.exportDir, "*.md"))
+	if len(mds2) != 1 {
+		t.Fatalf("expected 1 md export for 400mL garment, got %d", len(mds2))
+	}
+	mb2, err := os.ReadFile(filepath.Clean(mds2[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContainsAll(t, string(mb2), "Evidence Level:** `FEM`", "[FEM]", "54.41")
+	if strings.Contains(string(mb2), "Evidence Level:** `MODEL`") {
+		t.Fatalf("garment export should not contradict [FEM] figure with MODEL header:\n%s", string(mb2))
+	}
+}
+
+func TestRightPaneScrollHeaderPreservesScrollHint(t *testing.T) {
+	t.Parallel()
+	m, err := NewLabModelWithLLM(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.useColor = false
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	m.aiPanelOpen = true
+	m.aiTitle = "AI / 生き字引 (OFFLINE RAG)"
+	m.aiText = strings.Repeat("片方向ストラップの解説行です。\n", 25)
+	_, rightW := m.widePaneWidths(120)
+	rows := m.renderRightOpenAI(rightW, 6)
+	if len(rows) == 0 {
+		t.Fatal("expected header row")
+	}
+	if lipgloss.Width(rows[0]) > rightW {
+		t.Fatalf("scroll header width %d > rightW %d: %q", lipgloss.Width(rows[0]), rightW, rows[0])
+	}
+	assertContainsAll(t, rows[0], "1/25 · PgUp/PgDn")
+}
+
+func TestNarrow80x24EscClosesAIPanelInOnePress(t *testing.T) {
+	t.Parallel()
+	m, err := NewLabModelWithLLM(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.useColor = false
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.aiPanelOpen = true
+	m.aiText = "短いテスト回答です。"
+
+	// In focusInput on 80x24, a single Esc closes the AI panel and moves to focusCanvas without quitting.
+	_, cmd := m.Update(keyMsg(keyEsc))
+	assertNotQuitCmd(t, cmd, "Esc closes narrow AI panel")
+	if m.aiPanelOpen || m.focus != focusCanvas {
+		t.Fatalf("expected AI panel closed and focusCanvas after 1 Esc, got open=%t focus=%d", m.aiPanelOpen, m.focus)
+	}
+
+	// While loading, Esc cancels loading first (preserving existing cancel behavior).
+	_ = m.setFocus(focusInput)
+	m.aiLoading = true
+	m.aiPanelOpen = true
+	_, cmd = m.Update(keyMsg(keyEsc))
+	assertNotQuitCmd(t, cmd, "Esc cancels loading")
+	if m.aiLoading || !m.aiPanelOpen || m.focus != focusInput {
+		t.Fatalf("expected Esc while loading to cancel only, got loading=%t open=%t focus=%d", m.aiLoading, m.aiPanelOpen, m.focus)
+	}
+}
+
+func TestLabModelSilentNoOpGuardAndPureControlPanel(t *testing.T) {
+	t.Parallel()
+	m, err := NewLabModelWithLLM(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.useColor = false
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	// Empty IntentControl must automatically schedule explain rather than silently returning.
+	m.aiReqID = 1
+	m.lastAIQuery = "揺れを大きくして"
+	explainCmd := m.handleCmdResolved(labCmdResolvedMsg{
+		reqID: 1,
+		query: "揺れを大きくして",
+		res: ai.LabCommandResult{
+			Command: ai.LabCommand{Intent: ai.IntentControl},
+			FromLLM: true,
+		},
+	})
+	if explainCmd == nil || !m.aiLoading {
+		t.Fatalf("expected silent no-op guard to schedule explanation (cmd=%v loading=%t)", explainCmd, m.aiLoading)
+	}
+	_, _ = m.Update(explainCmd())
+	if !m.aiPanelOpen || m.aiText == "" {
+		t.Fatalf("expected AI panel open with content after empty control guard, open=%t text=%q", m.aiPanelOpen, m.aiText)
+	}
+
+	// Pure control in JA opens AI panel with explicit confirmation.
+	_, _ = m.Update(tea.PasteMsg{Content: "500mLにして"})
+	_, rCmd := m.Update(keyMsg(keyEnter))
+	_, eCmd := m.Update(rCmd())
+	if eCmd != nil || m.aiLoading || !m.aiPanelOpen {
+		t.Fatalf("expected pure JA control to finish immediately and open AI panel (eCmd=%v loading=%t open=%t)", eCmd, m.aiLoading, m.aiPanelOpen)
+	}
+	assertContainsAll(t, m.View().Content, "Q: 500mLにして", "✓ 適用しました: vol=500")
+
+	// Pure control in EN opens AI panel with English confirmation.
+	m.lang = config.LangEN
+	_, _ = m.Update(tea.PasteMsg{Content: "set volume to 680mL"})
+	_, rCmd = m.Update(keyMsg(keyEnter))
+	_, eCmd = m.Update(rCmd())
+	if eCmd != nil || m.aiLoading || !m.aiPanelOpen {
+		t.Fatalf("expected pure EN control to finish immediately and open AI panel")
+	}
+	assertContainsAll(t, m.View().Content, "Q: set volume to 680mL", "✓ Applied: vol=680")
+}
+
+func TestLabModelLoadingSpinnerAndElapsed(t *testing.T) {
+	t.Parallel()
+	for _, sz := range []struct{ w, h int }{{120, 34}, {80, 24}} {
+		m, err := NewLabModelWithLLM(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.useColor = false
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+		m.aiLoading = true
+		m.aiStartedAt = time.Now().Add(-3200 * time.Millisecond)
+		m.aiStatus = "AI: 解説を生成中…"
+
+		out := m.View().Content
+		hasSpinner := false
+		for _, frame := range aiSpinnerFrames {
+			if strings.Contains(out, frame+" AI: 解説を生成中…") {
+				hasSpinner = true
+				break
+			}
+		}
+		if !hasSpinner {
+			t.Fatalf("%dx%d: expected Braille spinner next to loading status:\n%s", sz.w, sz.h, out)
+		}
+		if !strings.Contains(out, "(3s)") && !strings.Contains(out, "(4s)") {
+			t.Fatalf("%dx%d: expected elapsed seconds indicator:\n%s", sz.w, sz.h, out)
+		}
+	}
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+func TestLabModelRequestContextCancellation(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{}, 4)
+	canceled := make(chan struct{}, 4)
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == testHealthPath {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		started <- struct{}{}
+		select {
+		case <-r.Context().Done():
+			canceled <- struct{}{}
+		case <-done:
+		}
+	}))
+	defer srv.Close()
+	defer close(done)
+
+	m, err := NewLabModelWithLLM(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), ai.NewClient(srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	launch := func(cmd tea.Cmd) {
+		wg.Go(func() {
+			_ = cmd()
+		})
+	}
+
+	// Rapid-fire submit cancels previous in-flight request.
+	_, _ = m.Update(tea.PasteMsg{Content: "first query"})
+	_, cmd1 := m.Update(keyMsg(keyEnter))
+	launch(cmd1)
+	waitSignal(t, started, "req1 start")
+
+	_, _ = m.Update(tea.PasteMsg{Content: "second query"})
+	_, cmd2 := m.Update(keyMsg(keyEnter))
+	waitSignal(t, canceled, "req1 cancel on rapid submit")
+
+	// Esc cancel cancels active request.
+	launch(cmd2)
+	waitSignal(t, started, "req2 start")
+	m.cancelAILoading()
+	waitSignal(t, canceled, "req2 cancel on cancelAILoading")
+
+	// closeAI cancels active request.
+	cmd3 := m.submitQuery("third query")
+	launch(cmd3)
+	waitSignal(t, started, "req3 start")
+	m.closeAI()
+	waitSignal(t, canceled, "req3 cancel on closeAI")
+
+	// Cleanup cancels active request.
+	cmd4 := m.submitQuery("fourth query")
+	launch(cmd4)
+	waitSignal(t, started, "req4 start")
+	m.Cleanup()
+	waitSignal(t, canceled, "req4 cancel on Cleanup")
+
+	wg.Wait()
+}
+
+func TestLabModelMouseStartupStages(t *testing.T) {
+	t.Parallel()
+	sp, err := NewLabModelWithOptions(LabOptions{
+		VolumeML:   physics.ReferenceVolumeML,
+		Condition:  physics.CondNone,
+		Motion:     physics.MotionRunFitted,
+		View:       render.DefaultView(),
+		ShowSplash: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sp.View().MouseMode != tea.MouseModeCellMotion {
+		t.Fatalf("expected MouseModeCellMotion on splash, got %v", sp.View().MouseMode)
+	}
+	_, _ = sp.Update(tea.MouseClickMsg{X: 10, Y: 10, Button: tea.MouseLeft})
+	if sp.stage != stageLab {
+		t.Fatalf("expected splash left click to enter stageLab, got %d", sp.stage)
+	}
+
+	gateAccept := newAgeGateModel(t, false, nil)
+	gv := gateAccept.View()
+	if gv.MouseMode != tea.MouseModeCellMotion {
+		t.Fatalf("expected MouseModeCellMotion on age gate, got %v", gv.MouseMode)
+	}
+	gateLines := strings.Split(gv.Content, "\n")
+	boxX0, _, yesY, noY := ageGateOptionLayout(80, 24)
+	if !strings.Contains(gateLines[yesY], "[ Y ]") || !strings.Contains(gateLines[noY], "[ N ]") {
+		t.Fatalf("ageGateOptionLayout mismatch: yesY=%d (%q) noY=%d (%q)", yesY, gateLines[yesY], noY, gateLines[noY])
+	}
+	_, _ = gateAccept.Update(tea.MouseClickMsg{X: 0, Y: yesY, Button: tea.MouseLeft})
+	if gateAccept.stage != stageAgeGate {
+		t.Fatalf("expected click outside age gate box to be ignored")
+	}
+	_, _ = gateAccept.Update(tea.MouseClickMsg{X: boxX0 + 4, Y: yesY, Button: tea.MouseLeft})
+	if gateAccept.stage != stageLab {
+		t.Fatalf("expected click on Yes row to enter stageLab, got %d", gateAccept.stage)
+	}
+
+	gateDecline := newAgeGateModel(t, false, nil)
+	_, qCmd := gateDecline.Update(tea.MouseClickMsg{X: boxX0 + 4, Y: noY, Button: tea.MouseLeft})
+	assertQuitCmd(t, qCmd, "age gate No click")
+	if !gateDecline.DeclinedAgeGate() {
+		t.Fatal("expected DeclinedAgeGate() after clicking No")
+	}
+}
+
+func assertLabWheelScroll(t *testing.T, m *LabModel, lang config.Lang) {
+	t.Helper()
+	m.aiLoading = false
+	m.aiPanelOpen = true
+	m.aiText = strings.Repeat("scrollable line content for wheel test\n", 30)
+	_, _ = m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelDown})
+	if m.aiScroll <= 0 {
+		t.Fatalf("lang=%s: expected wheel down to scroll AI panel, got %d", lang, m.aiScroll)
+	}
+	_, _ = m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelUp})
+	if m.aiScroll != 0 {
+		t.Fatalf("lang=%s: expected wheel up to scroll AI panel back to 0, got %d", lang, m.aiScroll)
+	}
+
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 14})
+	_ = m.setFocus(focusHelp)
+	m.helpScroll = 0
+	_, _ = m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelDown})
+	if m.helpScroll <= 0 {
+		t.Fatalf("lang=%s: expected wheel down to scroll help modal, got %d", lang, m.helpScroll)
+	}
+	_, _ = m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelUp})
+	if m.helpScroll != 0 {
+		t.Fatalf("lang=%s: expected wheel up to scroll help modal back to 0, got %d", lang, m.helpScroll)
+	}
+}
+
+func TestLabModelMouseLabClicksAndWheel(t *testing.T) {
+	t.Parallel()
+	for _, lang := range []config.Lang{config.LangJA, config.LangEN} {
+		t.Run(string(lang), func(t *testing.T) {
+			t.Parallel()
+			m, err := NewLabModelWithOptions(LabOptions{
+				VolumeML:  physics.ReferenceVolumeML,
+				Condition: physics.CondNone,
+				Motion:    physics.MotionRunFitted,
+				View:      render.DefaultView(),
+				Lang:      lang,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Cleanup()
+			m.useColor = false
+			_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+			lv := m.View()
+			if lv.MouseMode != tea.MouseModeCellMotion {
+				t.Fatalf("expected MouseModeCellMotion on lab, got %v", lv.MouseMode)
+			}
+			leftW, _ := m.widePaneWidths(120)
+			header := m.tr("試せる質問", "Try asking")
+			exY := -1
+			for i, line := range strings.Split(lv.Content, "\n") {
+				if _, right, ok := strings.CutLast(line, " │ "); ok && strings.HasPrefix(strings.TrimSpace(right), header) {
+					exY = i + 1
+					break
+				}
+			}
+			if exY < 0 {
+				t.Fatalf("could not find %q in right pane", header)
+			}
+			wantQ := stripExampleBullet(m.exampleQuestions()[0])
+			_, cmd := m.Update(tea.MouseClickMsg{X: leftW + 5, Y: exY, Button: tea.MouseLeft})
+			if cmd == nil || !m.aiLoading || m.lastAIQuery != wantQ {
+				t.Fatalf("clicking example row failed: cmd=%v loading=%t last=%q want=%q", cmd, m.aiLoading, m.lastAIQuery, wantQ)
+			}
+
+			_, _ = m.Update(tea.MouseClickMsg{X: 5, Y: 5, Button: tea.MouseLeft})
+			if m.focus != focusCanvas {
+				t.Fatalf("clicking canvas did not set focusCanvas (got %d)", m.focus)
+			}
+			_, _ = m.Update(tea.MouseClickMsg{X: 5, Y: 32, Button: tea.MouseLeft})
+			if m.focus != focusInput {
+				t.Fatalf("clicking input bar did not set focusInput (got %d)", m.focus)
+			}
+
+			assertLabWheelScroll(t, m, lang)
+		})
 	}
 }
