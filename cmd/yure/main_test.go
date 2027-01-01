@@ -17,7 +17,10 @@ import (
 	"github.com/hibalos/yure/internal/tui"
 )
 
-const testFlagLang = "--lang"
+const (
+	testFlagLang = "--lang"
+	testFlagYes  = "--yes"
+)
 
 func TestMain(m *testing.M) {
 	tmpCfg, err := os.MkdirTemp("", "yure-cmd-test-cfg-*")
@@ -343,7 +346,7 @@ func TestConfirmAdultInteractive(t *testing.T) {
 func TestRunLabYesRequiresAdult(t *testing.T) {
 	t.Parallel()
 	var stdout, stderr bytes.Buffer
-	err := run(t.Context(), []string{testCmdLab, "--yes"}, &stdout, &stderr, false)
+	err := run(t.Context(), []string{testCmdLab, testFlagYes}, &stdout, &stderr, false)
 	if err == nil || !strings.Contains(err.Error(), testFlagAdult) {
 		t.Fatalf("expected error requiring --adult when passing --yes alone, got %v", err)
 	}
@@ -704,14 +707,30 @@ func TestBareYureLaunchesLab(t *testing.T) {
 		t.Fatalf("expected bare yure to invoke lab with age gate, called=%d opts=%+v", called, gotOpts)
 	}
 
-	if err := runWithIO(t.Context(), []string{testFlagLang, "en", testFlagAdult, "--yes", "--volume", "500"}, ioCfg); err != nil {
+	if err := runWithIO(t.Context(), []string{testFlagLang, "en", testFlagAdult, testFlagYes, "--volume", "500"}, ioCfg); err != nil {
 		t.Fatalf("yure with root lab flags failed: %v", err)
 	}
 	if called != 2 || gotOpts.ShowAgeGate || gotOpts.VolumeML != 500 || gotOpts.Lang != "en" {
 		t.Fatalf("unexpected opts for root lab flags: called=%d opts=%+v", called, gotOpts)
 	}
 
-	if err := runWithIO(t.Context(), []string{"--yes"}, ioCfg); err == nil {
+	if err := runWithIO(t.Context(), []string{testFlagYes}, ioCfg); err == nil {
 		t.Fatal("expected error for root --yes without --adult")
+	}
+
+	// Redirected / non-TTY stdin (e.g. `yure < /dev/null` even with a controlling /dev/tty)
+	// must fail fast instead of hanging in Bubble Tea.
+	for _, argv := range [][]string{nil, {testCmdLab}, {testFlagAdult, testFlagYes, "--no-splash", testFlagNoAutoLLM}} {
+		stdout.Reset()
+		stderr.Reset()
+		err := runWithIO(t.Context(), argv, cliIO{
+			in:    strings.NewReader(""),
+			out:   &stdout,
+			err:   &stderr,
+			isTTY: false,
+		})
+		if err == nil || !strings.Contains(err.Error(), "TTY") {
+			t.Fatalf("runWithIO(%v) with isTTY=false = %v, want TTY error", argv, err)
+		}
 	}
 }

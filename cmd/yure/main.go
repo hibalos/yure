@@ -483,6 +483,9 @@ func runLab(ctx context.Context, args []string, ioCfg cliIO) error {
 	if ioCfg.runLabFn != nil {
 		return ioCfg.runLabFn(ctx, opts)
 	}
+	if !ioCfg.isTTY {
+		return errors.New("interactive TUI requires a terminal (TTY) on stdin; run 'yure --help' for non-interactive commands")
+	}
 	return tui.RunLabWithOptions(ctx, opts)
 }
 
