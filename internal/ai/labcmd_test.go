@@ -543,3 +543,24 @@ func TestClient_ExplainLabState_OfflineFallbacks(t *testing.T) {
 		}
 	})
 }
+
+func TestDetectQueryLens(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		query string
+		want  string
+	}{
+		{query: "30fpsと60fpsを比較して", want: LabLensFPS},
+		{query: "PhysBoneの硬さを見せて", want: LabLensPhysBone},
+		{query: "ブラあり・なし・スポブラを並べて", want: LabLensGarment},
+		{query: "OpenOPPAIとは？", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			t.Parallel()
+			if got := DetectQueryLens(tt.query); got != tt.want {
+				t.Fatalf("DetectQueryLens(%q) = %q, want %q", tt.query, got, tt.want)
+			}
+		})
+	}
+}

@@ -476,8 +476,17 @@ func (c *Client) AskWithLens(ctx context.Context, query, lens string, adult bool
 			return "", err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	online, healthReason := c.healthStatus(ctx)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	res := c.resolvePlan(ctx, query, online, healthReason)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if parsedLens != "" {
 		res.plan.Action = actionFig
 		res.plan.Lens = string(parsedLens)
@@ -493,7 +502,11 @@ func (c *Client) AskWithLens(ctx context.Context, query, lens string, adult bool
 	}
 	chunks := RetrieveTopK(query, k)
 	header := formatPlanHeader(res)
-	return header + c.formatAnswer(ctx, query, visual, metricsJSON, chunks, online), nil
+	ans := c.formatAnswer(ctx, query, visual, metricsJSON, chunks, online)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return header + ans, nil
 }
 
 func (c *Client) resolvePlan(ctx context.Context, query string, online bool, healthReason string) planResolution {

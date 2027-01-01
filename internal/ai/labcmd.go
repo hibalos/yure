@@ -480,6 +480,19 @@ func parseLabLensAndPreset(q string, cmd *LabCommand) (forceBoth bool) {
 	return false
 }
 
+// DetectQueryLens detects an optional Compare3 lens (fps|physbone|garment) implied by a natural-language query.
+func DetectQueryLens(query string) string {
+	q := strings.ToLower(norm.NFC.String(strings.TrimSpace(query)))
+	var cmd LabCommand
+	parseLabLensAndPreset(q, &cmd)
+	switch cmd.Lens {
+	case LabLensFPS, LabLensPhysBone, LabLensGarment:
+		return cmd.Lens
+	default:
+		return ""
+	}
+}
+
 // ParseLabCommandFallback extracts a valid LabCommand using deterministic JP/EN rules
 // when llama-server is offline or returns invalid output.
 func ParseLabCommandFallback(query string) LabCommand {

@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hibalos/yure/internal/acpserver"
 	"github.com/hibalos/yure/internal/ai"
 	"github.com/hibalos/yure/internal/dataset"
 	"github.com/hibalos/yure/internal/doctor"
@@ -39,6 +40,7 @@ func usage(w io.Writer) {
   yure ask     --adult [--lens ablation|garment|fps|physbone] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm] "<question>"
   yure model   status|path|pull [--url <url>] [--out <path>] [--model <path>]
   yure dataset --adult [-o train/data] [--seed 42]
+  yure acp     [--adult] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm]
 
 Notes:
   • Volumes (mL, one side, discrete 9 values): 100, 200, 300, 400, 534.21, 635.07, 743.54, 859.93, 984.55
@@ -153,6 +155,8 @@ func runWithIO(ctx context.Context, argv []string, ioCfg cliIO) error {
 		return runModel(ctx, args, ioCfg.out, ioCfg.err)
 	case "dataset":
 		return runDataset(args, ioCfg)
+	case "acp":
+		return runACP(ctx, args, ioCfg)
 	case "-h", "--help", "help":
 		usage(ioCfg.out)
 		return nil
@@ -762,4 +766,34 @@ func runDataset(args []string, ioCfg cliIO) error {
 		m.Tasks[dataset.TaskEncyclopedia],
 	)
 	return err
+}
+
+func runACP(ctx context.Context, args []string, ioCfg cliIO) error {
+	fs := flag.NewFlagSet("acp", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.err)
+	adult := fs.Bool("adult", false, "confirm adult-body model scope")
+	llmURL := fs.String("llm-url", "", "local llama-server base URL (default http://127.0.0.1:8080)")
+	modelPath := fs.String("model", "", "explicit local edama-yure GGUF model path")
+	noAutoLLM := fs.Bool("no-auto-llm", false, "disable automatic llama-server sidecar startup")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	in := ioCfg.in
+	if in == nil {
+		in = os.Stdin
+	}
+	return acpserver.Run(ctx, in, ioCfg.out, acpserver.Options{
+		Adult: *adult,
+		AutoClientOpts: ai.AutoClientOptions{
+			LLMURL:    *llmURL,
+			ModelPath: *modelPath,
+			NoAutoLLM: *noAutoLLM,
+			Stderr:    ioCfg.err,
+		},
+		Stderr:  ioCfg.err,
+		Version: acpserver.DefaultVersion,
+	})
 }

@@ -74,6 +74,43 @@ llama-server -m /path/to/edama-yure-m20-v1.gguf --port 8080
 - **操作＋解説**：`:400mLのビキニにして、なぜ沈みにくいのか教えて`
 - **オフライン動作**：`llama-server` 未起動時は 2 秒以内にフォールバックし、日本語／英語ルールによるコマンド抽出＋埋め込み RAG 要約＋現在フレーム実測値を即座に表示します。
 
+## ACP（Agent Client Protocol）連携
+
+`yure acp` は **Agent Client Protocol（JSON-RPC 2.0 over stdio）** サーバーとして動作し、Zed・T3 Code・各種 ACP クライアントから生体力学シミュレーションと OpenOPPAI 生き字引 RAG を直接呼び出せます。
+
+- **stdio 衛生**：`stdout` には改行区切り JSON-RPC 2.0 のみを出力します。起動ログ・エラー・sidecar 通知はすべて `stderr` に出ます。
+- **非ブロッキング起動**：`initialize` は即座に応答し、ローカル `llama-server` は成人確認後の初回自然言語プロンプトで遅延起動してセッション中再利用されます（終了時に自動停止）。
+- **年齢・対象範囲ゲート**：`--adult` なしで起動した場合、初回プロンプトで 18 歳以上・成人モデル範囲（NatuPy `adult=True`・FEM 縮約モデルで人体実測ではない旨）の確認を返し、`はい` / `yes` / `y` / `18歳以上` / `同意` / `/confirm-adult` で解除されます。
+
+### クライアント設定例（Zed / T3 Code 等）
+
+```json
+{
+  "agent_servers": {
+    "yure": {
+      "command": "/path/to/yure",
+      "args": ["acp", "--adult"]
+    }
+  }
+}
+```
+
+任意のオプション：`--llm-url <url>`、`--model <path>`、`--no-auto-llm`（自動起動を無効化してオフライン RAG のみ利用）。
+
+### 利用可能なスラッシュコマンド（`available_commands_update`）
+
+| コマンド | 説明 | 例 |
+| --- | --- | --- |
+| `/ask <question>` | 自然言語で OpenOPPAI 生き字引に質問・自動実験 | `/ask OpenOPPAIとは？` |
+| `/fig` | 側面断面 / 正面メッシュ / 軌道図（アブレーション比較） | `/fig 400 sports run_unseen` |
+| `/fps` | Native / 60fps / 30fps 縮小率比較レンズ | `/fps 743.54 none run_fitted` |
+| `/physbone` | NatuPy vs PhysBone（振幅一致 vs 位相一致硬化）比較レンズ | `/physbone 743.54 none run_fitted` |
+| `/garment` | `NONE \| BRA \| SPORTS` 3 条件同時比較レンズ | `/garment 743.54 run_fitted` |
+| `/fold` | 半周期反転・片方向ストラップ非対称性実験 | `/fold 400 none y 2.7 20` |
+| `/sweep` | 非線形共振マップ（`Hz / BPM 168`、`bra` 軸別比較対応） | `/sweep 743.54 bra` |
+| `/doctor <path.csv>` | 駆動 CSV 診断（重力・軸・単位・fps・角速度ゼロ） | `/doctor motion.csv` |
+| `/model` | ローカル `edama-yure` モデル＆`llama-server` 状態表示 | `/model` |
+
 ## 注意事項（科学的誠実さ）
 - 本家 NatuPy と同様、成人モデル対象の確認を必須としています。
   - `yure lab` は起動時に **18 歳以上の年齢確認ゲート → NatuPy 実物理（`743.54 mL / none` インパルス応答）の起動アニメーション（並行して LLM ウォームアップ） → Lab 本体** の 3 ステージで起動します（確認前はアニメーションも sidecar 起動も行いません）。`--adult --yes` で確認ゲートをスキップ（`--yes` 単独はエラー）、`--no-splash` で起動アニメーションをスキップできます。

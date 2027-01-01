@@ -94,7 +94,8 @@ func TestRunSubcommands(t *testing.T) {
 		wantStderr string
 		wantErr    bool
 	}{
-		{name: "help", args: []string{"help"}, wantOut: "--llm-url http://127.0.0.1:8080"},
+		{name: "help", args: []string{"help"}, wantOut: "yure acp"},
+		{name: "acp_help", args: []string{"acp", "--help"}, wantStderr: "confirm adult-body model scope"},
 		{name: "unknown", args: []string{"bogus"}, wantErr: true},
 		{name: "fig_missing_adult", args: []string{cmdFig}, wantErr: true},
 		{name: "fig_default_profile", args: []string{cmdFig, flagAdult, flagVolume, "400"}, wantOut: "SIDE PROFILE (Z-Y projected, virtual chest wall)"},
@@ -307,5 +308,28 @@ func TestRunInteractiveAdultPromptForOneShot(t *testing.T) {
 	})
 	if !errors.Is(err, physics.ErrNotAdult) {
 		t.Fatalf("expected interactive 'n' to return ErrNotAdult, got %v", err)
+	}
+}
+
+func TestRunACPHelpStdoutClean(t *testing.T) {
+	t.Parallel()
+	var stdout, stderr bytes.Buffer
+	if err := run(t.Context(), []string{"acp", "--help"}, &stdout, &stderr, false); err != nil {
+		t.Fatalf("acp --help failed: %v", err)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected 0 bytes on stdout for acp --help, got %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "Usage of acp:") {
+		t.Fatalf("expected help text on stderr, got %q", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(t.Context(), []string{"acp", "--unknown-flag"}, &stdout, &stderr, false); err == nil {
+		t.Fatal("expected error for unknown acp flag")
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("expected 0 bytes on stdout for invalid acp flag, got %q", stdout.String())
 	}
 }

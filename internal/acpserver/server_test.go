@@ -1,0 +1,542 @@
+package acpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/acp-go-sdk"
+	"github.com/hibalos/yure/internal/ai"
+)
+
+type recordedToolStart struct {
+	id     acp.ToolCallId
+	name   string
+	title  string
+	kind   acp.ToolKind
+	status acp.ToolCallStatus
+}
+
+type recordedToolUpdate struct {
+	id     acp.ToolCallId
+	status acp.ToolCallStatus
+}
+
+type recordingClient struct {
+	mu          sync.Mutex
+	commands    map[string][]string
+	messages    map[string]*strings.Builder
+	toolStarts  map[string][]recordedToolStart
+	toolUpdates map[string][]recordedToolUpdate
+}
+
+var _ acp.Client = (*recordingClient)(nil)
+
+func newRecordingClient() *recordingClient {
+	return &recordingClient{
+		commands:    make(map[string][]string),
+		messages:    make(map[string]*strings.Builder),
+		toolStarts:  make(map[string][]recordedToolStart),
+		toolUpdates: make(map[string][]recordedToolUpdate),
+	}
+}
+
+func (c *recordingClient) resetSession(sid acp.SessionId) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := string(sid)
+	c.messages[id] = &strings.Builder{}
+	c.toolStarts[id] = nil
+	c.toolUpdates[id] = nil
+}
+
+func (c *recordingClient) snapshot(sid acp.SessionId) (msg string, starts []recordedToolStart, updates []recordedToolUpdate) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := string(sid)
+	if b := c.messages[id]; b != nil {
+		msg = b.String()
+	}
+	return msg, slices.Clone(c.toolStarts[id]), slices.Clone(c.toolUpdates[id])
+}
+
+func (c *recordingClient) commandNames(sid acp.SessionId) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.commands[string(sid)])
+}
+
+func (c *recordingClient) CompleteElicitation(context.Context, acp.CompleteElicitationNotification) error {
+	return nil
+}
+
+func (c *recordingClient) CreateElicitation(context.Context, acp.CreateElicitationRequest) (acp.CreateElicitationResponse, error) {
+	return acp.CreateElicitationResponse{}, acp.NewMethodNotFound(acp.ClientMethodElicitationCreate)
+}
+
+func (c *recordingClient) ReadTextFile(context.Context, acp.ReadTextFileRequest) (acp.ReadTextFileResponse, error) {
+	return acp.ReadTextFileResponse{}, acp.NewMethodNotFound(acp.ClientMethodFsReadTextFile)
+}
+
+func (c *recordingClient) WriteTextFile(context.Context, acp.WriteTextFileRequest) (acp.WriteTextFileResponse, error) {
+	return acp.WriteTextFileResponse{}, acp.NewMethodNotFound(acp.ClientMethodFsWriteTextFile)
+}
+
+func (c *recordingClient) RequestPermission(context.Context, acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
+	return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}, nil
+}
+
+func (c *recordingClient) SessionUpdate(_ context.Context, n acp.SessionNotification) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := string(n.SessionId)
+	u := n.Update
+	switch {
+	case u.AvailableCommandsUpdate != nil:
+		names := make([]string, len(u.AvailableCommandsUpdate.AvailableCommands))
+		for i, cmd := range u.AvailableCommandsUpdate.AvailableCommands {
+			names[i] = cmd.Name
+		}
+		c.commands[id] = names
+	case u.AgentMessageChunk != nil && u.AgentMessageChunk.Content.Text != nil:
+		b := c.messages[id]
+		if b == nil {
+			b = &strings.Builder{}
+			c.messages[id] = b
+		}
+		b.WriteString(u.AgentMessageChunk.Content.Text.Text)
+	case u.ToolCall != nil:
+		name := ""
+		if u.ToolCall.Name != nil {
+			name = *u.ToolCall.Name
+		}
+		c.toolStarts[id] = append(c.toolStarts[id], recordedToolStart{
+			id:     u.ToolCall.ToolCallId,
+			name:   name,
+			title:  u.ToolCall.Title,
+			kind:   u.ToolCall.Kind,
+			status: u.ToolCall.Status,
+		})
+	case u.ToolCallUpdate != nil:
+		status, _ := u.ToolCallUpdate.Status.Value()
+		c.toolUpdates[id] = append(c.toolUpdates[id], recordedToolUpdate{
+			id:     u.ToolCallUpdate.ToolCallId,
+			status: status,
+		})
+	}
+	return nil
+}
+
+func (c *recordingClient) CreateTerminal(context.Context, acp.CreateTerminalRequest) (acp.CreateTerminalResponse, error) {
+	return acp.CreateTerminalResponse{}, acp.NewMethodNotFound(acp.ClientMethodTerminalCreate)
+}
+
+func (c *recordingClient) KillTerminal(context.Context, acp.KillTerminalRequest) (acp.KillTerminalResponse, error) {
+	return acp.KillTerminalResponse{}, acp.NewMethodNotFound(acp.ClientMethodTerminalKill)
+}
+
+func (c *recordingClient) TerminalOutput(context.Context, acp.TerminalOutputRequest) (acp.TerminalOutputResponse, error) {
+	return acp.TerminalOutputResponse{}, acp.NewMethodNotFound(acp.ClientMethodTerminalOutput)
+}
+
+func (c *recordingClient) ReleaseTerminal(context.Context, acp.ReleaseTerminalRequest) (acp.ReleaseTerminalResponse, error) {
+	return acp.ReleaseTerminalResponse{}, acp.NewMethodNotFound(acp.ClientMethodTerminalRelease)
+}
+
+func (c *recordingClient) WaitForTerminalExit(context.Context, acp.WaitForTerminalExitRequest) (acp.WaitForTerminalExitResponse, error) {
+	return acp.WaitForTerminalExitResponse{}, acp.NewMethodNotFound(acp.ClientMethodTerminalWaitForExit)
+}
+
+type wireHarness struct {
+	client *recordingClient
+	conn   *acp.ClientSideConnection
+	stderr *bytes.Buffer
+}
+
+func startWireHarness(t *testing.T, opts Options) *wireHarness {
+	t.Helper()
+	var stderr bytes.Buffer
+	opts.Stderr = &stderr
+
+	agentInR, agentInW := io.Pipe()
+	agentOutR, agentOutW := io.Pipe()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, agentInR, agentOutW, opts)
+	}()
+
+	rc := newRecordingClient()
+	conn := acp.NewClientSideConnection(rc, agentInW, agentOutR)
+	t.Cleanup(func() {
+		cancel()
+		_ = agentInW.Close()
+		_ = agentOutR.Close()
+		_ = agentInR.Close()
+		_ = agentOutW.Close()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("ACP server exited with error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("ACP server did not exit cleanly")
+		}
+	})
+	return &wireHarness{client: rc, conn: conn, stderr: &stderr}
+}
+
+func mustNewSession(t *testing.T, h *wireHarness, cwd string) acp.SessionId {
+	t.Helper()
+	resp, err := h.conn.NewSession(t.Context(), acp.NewSessionRequest{
+		Cwd:        cwd,
+		McpServers: []acp.McpServer{},
+	})
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	return resp.SessionId
+}
+
+func waitForCommands(t *testing.T, c *recordingClient, sid acp.SessionId) []string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if names := c.commandNames(sid); len(names) > 0 {
+			return names
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for available_commands_update on session %s", sid)
+	return nil
+}
+
+func newMockLlamaServer(t *testing.T, hits *atomic.Int64, completionReply func(body string, r *http.Request) string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits != nil {
+			hits.Add(1)
+		}
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		content := completionReply(string(raw), r)
+		if r.Context().Err() != nil {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{
+					"finish_reason": "stop",
+					"message":       map[string]any{"content": content},
+				},
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestInitialize(t *testing.T) {
+	t.Parallel()
+	h := startWireHarness(t, Options{Version: "0.2.0-test"})
+	start := time.Now()
+	resp, err := h.conn.Initialize(t.Context(), acp.InitializeRequest{
+		ProtocolVersion: acp.ProtocolVersionNumber,
+	})
+	if err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Initialize took too long: %v", elapsed)
+	}
+	if resp.ProtocolVersion != acp.ProtocolVersionNumber {
+		t.Fatalf("ProtocolVersion = %d, want %d", resp.ProtocolVersion, acp.ProtocolVersionNumber)
+	}
+	if resp.AgentInfo == nil {
+		t.Fatal("AgentInfo is nil")
+	}
+	if resp.AgentInfo.Name != "yure" || resp.AgentInfo.Version != "0.2.0-test" {
+		t.Fatalf("unexpected AgentInfo: %+v", resp.AgentInfo)
+	}
+	if resp.AgentInfo.Title == nil || !strings.Contains(*resp.AgentInfo.Title, "OpenOPPAI") {
+		t.Fatalf("unexpected AgentInfo.Title: %v", resp.AgentInfo.Title)
+	}
+}
+
+func TestNewSessionAvailableCommands(t *testing.T) {
+	t.Parallel()
+	h := startWireHarness(t, Options{Adult: true})
+	_, err := h.conn.Initialize(t.Context(), acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s1 := mustNewSession(t, h, t.TempDir())
+	s2 := mustNewSession(t, h, t.TempDir())
+	if s1 == "" || s2 == "" || s1 == s2 {
+		t.Fatalf("expected distinct non-empty session IDs, got %q and %q", s1, s2)
+	}
+
+	got := waitForCommands(t, h.client, s1)
+	want := []string{"ask", "fig", "fps", "physbone", "garment", "fold", "sweep", "doctor", "model"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("available_commands = %v, want %v", got, want)
+	}
+}
+
+func mustPromptText(t *testing.T, h *wireHarness, sid acp.SessionId, text string) (acp.PromptResponse, string, []recordedToolStart, []recordedToolUpdate) {
+	t.Helper()
+	h.client.resetSession(sid)
+	resp, err := h.conn.Prompt(t.Context(), acp.PromptRequest{
+		SessionId: sid,
+		Prompt:    []acp.ContentBlock{acp.TextBlock(text)},
+	})
+	if err != nil {
+		t.Fatalf("Prompt(%q) failed: %v", text, err)
+	}
+	msg, starts, updates := h.client.snapshot(sid)
+	return resp, msg, starts, updates
+}
+
+func assertCompletedFigResult(t *testing.T, resp acp.PromptResponse, msg string, starts []recordedToolStart, updates []recordedToolUpdate) {
+	t.Helper()
+	if resp.StopReason != acp.StopReasonEndTurn {
+		t.Fatalf("StopReason = %q, want %q", resp.StopReason, acp.StopReasonEndTurn)
+	}
+	if len(starts) != 1 || starts[0].status != acp.ToolCallStatusInProgress {
+		t.Fatalf("unexpected tool starts: %+v", starts)
+	}
+	if len(updates) != 1 || updates[0].status != acp.ToolCallStatusCompleted {
+		t.Fatalf("unexpected tool updates: %+v", updates)
+	}
+	if !strings.Contains(msg, "-38.7%") || strings.Contains(msg, "\x1b") {
+		t.Fatalf("unexpected /fig output (want -38.7%%, no ANSI):\n%s", msg)
+	}
+}
+
+func TestAgeGateWithoutAdult(t *testing.T) {
+	t.Parallel()
+	var llmHits atomic.Int64
+	srv := newMockLlamaServer(t, &llmHits, func(_ string, _ *http.Request) string {
+		return "mock"
+	})
+	h := startWireHarness(t, Options{
+		Adult:     false,
+		LLMClient: ai.NewClient(srv.URL),
+	})
+	if _, err := h.conn.Initialize(t.Context(), acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber}); err != nil {
+		t.Fatal(err)
+	}
+	sid := mustNewSession(t, h, t.TempDir())
+
+	// First prompt triggers age confirmation without running physics or LLM.
+	resp, msg, starts, _ := mustPromptText(t, h, sid, "OpenOPPAIとは？")
+	if resp.StopReason != acp.StopReasonEndTurn || len(starts) != 0 || llmHits.Load() != 0 {
+		t.Fatalf("unexpected pre-confirm state: stop=%q starts=%d hits=%d", resp.StopReason, len(starts), llmHits.Load())
+	}
+	if !strings.Contains(msg, "18") || !strings.Contains(msg, "NatuPy") {
+		t.Fatalf("expected age gate disclosure message, got:\n%s", msg)
+	}
+
+	// Decline keeps the gate locked.
+	_, msg, starts, _ = mustPromptText(t, h, sid, "いいえ")
+	if len(starts) != 0 || llmHits.Load() != 0 || !strings.Contains(msg, "完了していません") {
+		t.Fatalf("expected gate to stay locked on decline: starts=%d hits=%d msg=%q", len(starts), llmHits.Load(), msg)
+	}
+
+	// Affirmative unlocks the session.
+	_, msg, _, _ = mustPromptText(t, h, sid, "はい")
+	if !strings.Contains(msg, "確認が完了しました") {
+		t.Fatalf("expected confirmation message, got:\n%s", msg)
+	}
+
+	// Subsequent /fig runs physics and reports -38.7% with tool_call lifecycle.
+	resp, msg, starts, updates := mustPromptText(t, h, sid, "/fig 400 sports run_unseen")
+	assertCompletedFigResult(t, resp, msg, starts, updates)
+}
+
+func TestAdultCommandsAndEncyclopedia(t *testing.T) {
+	t.Parallel()
+	srv := newMockLlamaServer(t, nil, func(body string, _ *http.Request) string {
+		if strings.Contains(body, `"grammar"`) {
+			return `{"action":"explain","volume_ml":743.54,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`
+		}
+		return "OpenOPPAI は関連する公開プロジェクトの総称です（モック解説）。"
+	})
+
+	dir := t.TempDir()
+	csvPath := filepath.Join(dir, "drive.csv")
+	csvData := "t,fx,fy,fz,wx,wy,wz,ax,ay,az\n" +
+		"0.000,0,-9.81,0,0.1,0,0,0,0,0\n" +
+		"0.016,0,-9.81,0,0.1,0,0,0,0,0\n" +
+		"0.032,0,-9.81,0,0.1,0,0,0,0,0\n"
+	if err := os.WriteFile(csvPath, []byte(csvData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h := startWireHarness(t, Options{
+		Adult:     true,
+		LLMClient: ai.NewClient(srv.URL),
+	})
+	if _, err := h.conn.Initialize(t.Context(), acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber}); err != nil {
+		t.Fatal(err)
+	}
+	sid := mustNewSession(t, h, dir)
+
+	cases := []struct {
+		name     string
+		blocks   []acp.ContentBlock
+		wantText string
+		wantTool string
+	}{
+		{name: "fps", blocks: []acp.ContentBlock{acp.TextBlock("/fps")}, wantText: "30 FPS", wantTool: "yure_fps"},
+		{name: "physbone", blocks: []acp.ContentBlock{acp.TextBlock("/physbone")}, wantText: "PB PHASE", wantTool: "yure_physbone"},
+		{name: "garment", blocks: []acp.ContentBlock{acp.TextBlock("/garment")}, wantText: "SPORTS", wantTool: "yure_garment"},
+		{name: "fold", blocks: []acp.ContentBlock{acp.TextBlock("/fold 400 none y 2.7 20")}, wantText: "FOLD (Half-Cycle Overlay)", wantTool: "yure_fold"},
+		{name: "sweep", blocks: []acp.ContentBlock{acp.TextBlock("/sweep 743.54 none --freqs 2,3 --amps 5")}, wantText: "BPM", wantTool: "yure_sweep"},
+		{name: "sweep_bra", blocks: []acp.ContentBlock{acp.TextBlock("/sweep 743.54 bra --axes x,y --freqs 2,3 --amps 5")}, wantText: "SWEEP DIFF", wantTool: "yure_sweep_diff"},
+		{name: "doctor_rel", blocks: []acp.ContentBlock{acp.TextBlock("/doctor drive.csv")}, wantText: "診断サマリー", wantTool: "yure_doctor"},
+		{name: "model", blocks: []acp.ContentBlock{acp.TextBlock("/model")}, wantText: "llama-server", wantTool: "yure_model_status"},
+		{
+			name:     "encyclopedia_nl",
+			blocks:   []acp.ContentBlock{acp.TextBlock("OpenOPPAIとは？")},
+			wantText: "モック解説",
+			wantTool: "yure_encyclopedia_rag",
+		},
+		{
+			name: "embedded_resource_text",
+			blocks: []acp.ContentBlock{
+				acp.ResourceBlock(acp.EmbeddedResourceResource{
+					TextResourceContents: &acp.TextResourceContents{
+						Uri:  "file:///tmp/q.txt",
+						Text: "/ask OpenOPPAIとは？",
+					},
+				}),
+			},
+			wantText: "モック解説",
+			wantTool: "yure_encyclopedia_rag",
+		},
+	}
+
+	for _, tc := range cases {
+		h.client.resetSession(sid)
+		resp, err := h.conn.Prompt(t.Context(), acp.PromptRequest{
+			SessionId: sid,
+			Prompt:    tc.blocks,
+		})
+		if err != nil {
+			t.Fatalf("%s: Prompt failed: %v", tc.name, err)
+		}
+		if resp.StopReason != acp.StopReasonEndTurn {
+			t.Fatalf("%s: StopReason = %q, want %q", tc.name, resp.StopReason, acp.StopReasonEndTurn)
+		}
+		msg, starts, updates := h.client.snapshot(sid)
+		if len(starts) != 1 || starts[0].name != tc.wantTool {
+			t.Fatalf("%s: expected tool %q, got %+v", tc.name, tc.wantTool, starts)
+		}
+		if len(updates) != 1 || updates[0].status != acp.ToolCallStatusCompleted {
+			t.Fatalf("%s: expected completed tool update, got %+v", tc.name, updates)
+		}
+		if !strings.Contains(msg, tc.wantText) || strings.Contains(msg, "\x1b") {
+			t.Fatalf("%s: output missing %q or contained ANSI:\n%s", tc.name, tc.wantText, msg)
+		}
+	}
+}
+
+func TestCancelInFlightPrompt(t *testing.T) {
+	t.Parallel()
+	inCompletion := make(chan struct{}, 1)
+	srv := newMockLlamaServer(t, nil, func(_ string, r *http.Request) string {
+		select {
+		case inCompletion <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+		return ""
+	})
+
+	h := startWireHarness(t, Options{
+		Adult:     true,
+		LLMClient: ai.NewClient(srv.URL),
+	})
+	if _, err := h.conn.Initialize(t.Context(), acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber}); err != nil {
+		t.Fatal(err)
+	}
+	sid := mustNewSession(t, h, t.TempDir())
+
+	promptDone := make(chan acp.PromptResponse, 1)
+	promptErr := make(chan error, 1)
+	go func() {
+		resp, err := h.conn.Prompt(t.Context(), acp.PromptRequest{
+			SessionId: sid,
+			Prompt:    []acp.ContentBlock{acp.TextBlock("OpenOPPAIとは？")},
+		})
+		promptDone <- resp
+		promptErr <- err
+	}()
+
+	select {
+	case <-inCompletion:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for mock LLM completion request")
+	}
+
+	if err := h.conn.Cancel(t.Context(), acp.CancelNotification{SessionId: sid}); err != nil {
+		t.Fatalf("Cancel failed: %v", err)
+	}
+
+	select {
+	case err := <-promptErr:
+		resp := <-promptDone
+		if err != nil {
+			t.Fatalf("expected nil error on cancelled prompt, got %v", err)
+		}
+		if resp.StopReason != acp.StopReasonCancelled {
+			t.Fatalf("StopReason = %q, want %q", resp.StopReason, acp.StopReasonCancelled)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for cancelled prompt to return")
+	}
+}
+
+func TestServerCloseCleansUpManagedLLM(t *testing.T) {
+	t.Parallel()
+	var cleanups atomic.Int64
+	srv := NewServer(Options{Adult: true})
+	srv.ensureClientFn = func(_ context.Context, _ ai.AutoClientOptions) (*ai.Client, func(), string, error) {
+		return ai.NewClient("http://127.0.0.1:1"), func() { cleanups.Add(1) }, "[yure] test sidecar", nil
+	}
+
+	if _, err := srv.ensureLLM(t.Context()); err != nil {
+		t.Fatalf("ensureLLM failed: %v", err)
+	}
+	if _, err := srv.ensureLLM(t.Context()); err != nil {
+		t.Fatalf("second ensureLLM failed: %v", err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+	if got := cleanups.Load(); got != 1 {
+		t.Fatalf("cleanup calls = %d, want 1", got)
+	}
+}
