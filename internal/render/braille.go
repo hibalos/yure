@@ -1,9 +1,11 @@
+// Package render draws 2D Braille scientific visualizations for yure.
 package render
 
 import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -11,7 +13,7 @@ import (
 // (0,0)=0x01 (1,0)=0x08
 // (0,1)=0x02 (1,1)=0x10
 // (0,2)=0x04 (1,2)=0x20
-// (0,3)=0x40 (1,3)=0x80
+// (0,3)=0x40 (1,3)=0x80.
 var brailleBit = [4][2]uint8{
 	{0x01, 0x08},
 	{0x02, 0x10},
@@ -23,17 +25,27 @@ var brailleBit = [4][2]uint8{
 type ColorCode int
 
 const (
-	ColorNone  ColorCode = 0
-	ColorGrid  ColorCode = 240 // subtle gray axes
-	ColorDim   ColorCode = 244 // older trail / reference
-	ColorCyan  ColorCode = 51  // NatuPy primary
-	ColorAmber ColorCode = 214 // comparison / linear twin
-	ColorWhite ColorCode = 255 // FEM reference / active cursor
-	ColorGreen ColorCode = 48  // FEM / ok badge
-	ColorRed   ColorCode = 196 // warning / doubtful / peak tension
-	ColorBlue  ColorCode = 39  // secondary trace
+	// ColorNone leaves terminal foreground uncolored.
+	ColorNone ColorCode = 0
+	// ColorGrid renders subtle gray axes and reference lines.
+	ColorGrid ColorCode = 240
+	// ColorDim renders older trails and resting ghost geometry.
+	ColorDim ColorCode = 244
+	// ColorCyan renders NatuPy primary traces and MAX strobe silhouettes.
+	ColorCyan ColorCode = 51
+	// ColorAmber renders linear twin traces and MIN strobe silhouettes.
+	ColorAmber ColorCode = 214
+	// ColorWhite renders active cursors and peak markers.
+	ColorWhite ColorCode = 255
+	// ColorGreen renders FEM reference traces and OK badges.
+	ColorGreen ColorCode = 48
+	// ColorRed renders warnings, doubtful badges, and peak tension.
+	ColorRed ColorCode = 196
+	// ColorBlue renders subtle secondary ribs and accents.
+	ColorBlue ColorCode = 39
 )
 
+// NoColor reports whether ANSI color output is disabled via NO_COLOR.
 func NoColor() bool {
 	return os.Getenv("NO_COLOR") != ""
 }
@@ -54,6 +66,7 @@ type BrailleCanvas struct {
 	prio   []uint8
 }
 
+// NewBrailleCanvas creates an empty canvas of cols x rows terminal cells.
 func NewBrailleCanvas(cols, rows int) *BrailleCanvas {
 	n := cols * rows
 	return &BrailleCanvas{
@@ -65,9 +78,13 @@ func NewBrailleCanvas(cols, rows int) *BrailleCanvas {
 	}
 }
 
-func (c *BrailleCanvas) WidthDots() int  { return c.Cols * 2 }
+// WidthDots returns the horizontal subpixel resolution.
+func (c *BrailleCanvas) WidthDots() int { return c.Cols * 2 }
+
+// HeightDots returns the vertical subpixel resolution.
 func (c *BrailleCanvas) HeightDots() int { return c.Rows * 4 }
 
+// SetDot turns on subpixel (x, y) and updates the cell color when prio >= current priority.
 func (c *BrailleCanvas) SetDot(x, y int, col ColorCode, prio uint8) {
 	if x < 0 || x >= c.Cols*2 || y < 0 || y >= c.Rows*4 {
 		return
@@ -82,7 +99,7 @@ func (c *BrailleCanvas) SetDot(x, y int, col ColorCode, prio uint8) {
 	}
 }
 
-func (c *BrailleCanvas) DrawLine(x0, y0, x1, y1 int, col ColorCode, prio uint8) {
+func walkLine(x0, y0, x1, y1 int, visit func(x, y int)) {
 	dx := x1 - x0
 	if dx < 0 {
 		dx = -dx
@@ -101,7 +118,7 @@ func (c *BrailleCanvas) DrawLine(x0, y0, x1, y1 int, col ColorCode, prio uint8) 
 	}
 	err := dx - dy
 	for {
-		c.SetDot(x0, y0, col, prio)
+		visit(x0, y0)
 		if x0 == x1 && y0 == y1 {
 			break
 		}
@@ -117,6 +134,52 @@ func (c *BrailleCanvas) DrawLine(x0, y0, x1, y1 int, col ColorCode, prio uint8) 
 	}
 }
 
+// DrawLine draws a Bresenham line between dot coordinates (x0, y0) and (x1, y1).
+func (c *BrailleCanvas) DrawLine(x0, y0, x1, y1 int, col ColorCode, prio uint8) {
+	walkLine(x0, y0, x1, y1, func(x, y int) {
+		c.SetDot(x, y, col, prio)
+	})
+}
+
+// DrawPolyline connects consecutive dot coordinates with solid line segments.
+func (c *BrailleCanvas) DrawPolyline(pts [][2]int, col ColorCode, prio uint8) {
+	for i := 1; i < len(pts); i++ {
+		c.DrawLine(pts[i-1][0], pts[i-1][1], pts[i][0], pts[i][1], col, prio)
+	}
+}
+
+// DrawDashedPolyline walks Bresenham dots sequentially across segments, setting one dot every stride steps.
+func (c *BrailleCanvas) DrawDashedPolyline(pts [][2]int, stride int, col ColorCode, prio uint8) {
+	if stride <= 1 {
+		c.DrawPolyline(pts, col, prio)
+		return
+	}
+	dotStep := 0
+	hasPrev := false
+	var prevX, prevY int
+	for i := 1; i < len(pts); i++ {
+		walkLine(pts[i-1][0], pts[i-1][1], pts[i][0], pts[i][1], func(x, y int) {
+			if hasPrev && x == prevX && y == prevY {
+				return
+			}
+			hasPrev = true
+			prevX, prevY = x, y
+			if dotStep%stride == 0 {
+				c.SetDot(x, y, col, prio)
+			}
+			dotStep++
+		})
+	}
+}
+
+// DrawMarker marks a compact 3x3 cross at (x, y) in dot coordinates.
+func (c *BrailleCanvas) DrawMarker(x, y int, col ColorCode, prio uint8) {
+	for d := -1; d <= 1; d++ {
+		c.SetDot(x+d, y, col, prio)
+		c.SetDot(x, y+d, col, prio)
+	}
+}
+
 // DrawCross marks an active cursor position in dot coordinates.
 func (c *BrailleCanvas) DrawCross(x, y int, col ColorCode, prio uint8) {
 	for d := -2; d <= 2; d++ {
@@ -128,12 +191,12 @@ func (c *BrailleCanvas) DrawCross(x, y int, col ColorCode, prio uint8) {
 // RenderLines returns the canvas rows as strings (with optional ANSI 256 colors).
 func (c *BrailleCanvas) RenderLines(useColor bool) []string {
 	lines := make([]string, c.Rows)
-	for r := 0; r < c.Rows; r++ {
+	for r := range c.Rows {
 		var sb strings.Builder
 		var curColor ColorCode
-		for col := 0; col < c.Cols; col++ {
+		for col := range c.Cols {
 			idx := r*c.Cols + col
-			ch := rune(0x2800 + int(c.bits[idx]))
+			ch := rune(0x2800) + rune(c.bits[idx])
 			cellColor := c.colors[idx]
 			if c.bits[idx] == 0 {
 				cellColor = ColorNone
@@ -166,50 +229,34 @@ type Viewport struct {
 	Rows     int
 }
 
-// FitUniformViewport computes a shared fixed-scale 1:1 viewport covering all provided (x, y) series.
-func FitUniformViewport(cols, rows int, series ...[][2]float64) Viewport {
+// FitBoundsViewport computes a shared fixed-scale 1:1 viewport covering all provided (x, y) series.
+// When includeOrigin is true, (0, 0) is guaranteed to lie within the fitted bounds.
+func FitBoundsViewport(cols, rows int, includeOrigin bool, series ...[][2]float64) Viewport {
 	minX, maxX := math.Inf(1), math.Inf(-1)
 	minY, maxY := math.Inf(1), math.Inf(-1)
 	for _, pts := range series {
 		for _, p := range pts {
-			if p[0] < minX {
-				minX = p[0]
-			}
-			if p[0] > maxX {
-				maxX = p[0]
-			}
-			if p[1] < minY {
-				minY = p[1]
-			}
-			if p[1] > maxY {
-				maxY = p[1]
-			}
+			minX = min(minX, p[0])
+			maxX = max(maxX, p[0])
+			minY = min(minY, p[1])
+			maxY = max(maxY, p[1])
 		}
 	}
 	if math.IsInf(minX, 1) {
 		minX, maxX, minY, maxY = -50, 50, -50, 50
 	}
-	// Include origin (0,0) so standing rest is always visible.
-	if minX > 0 {
-		minX = 0
+	if includeOrigin {
+		minX = min(minX, 0)
+		maxX = max(maxX, 0)
+		minY = min(minY, 0)
+		maxY = max(maxY, 0)
 	}
-	if maxX < 0 {
-		maxX = 0
-	}
-	if minY > 0 {
-		minY = 0
-	}
-	if maxY < 0 {
-		maxY = 0
-	}
-	spanX := math.Max(10.0, (maxX-minX)*1.15)
-	spanY := math.Max(10.0, (maxY-minY)*1.15)
+	spanX := max(10.0, (maxX-minX)*1.15)
+	spanY := max(10.0, (maxY-minY)*1.15)
 
-	wDots := float64(cols*2 - 2)
-	hDots := float64(rows*4 - 2)
-	mmPerDotX := spanX / wDots
-	mmPerDotY := spanY / hDots
-	mmPerDot := math.Max(mmPerDotX, mmPerDotY)
+	wDots := float64(max(1, cols*2-2))
+	hDots := float64(max(1, rows*4-2))
+	mmPerDot := max(spanX/wDots, spanY/hDots)
 
 	return Viewport{
 		CenterX:  0.5 * (minX + maxX),
@@ -220,6 +267,12 @@ func FitUniformViewport(cols, rows int, series ...[][2]float64) Viewport {
 	}
 }
 
+// FitUniformViewport computes a shared fixed-scale 1:1 viewport including the origin (0, 0).
+func FitUniformViewport(cols, rows int, series ...[][2]float64) Viewport {
+	return FitBoundsViewport(cols, rows, true, series...)
+}
+
+// ToDot projects physical coordinates (mm) into subpixel dot coordinates.
 func (vp Viewport) ToDot(xMM, yMM float64) (int, int) {
 	cx := float64(vp.Cols*2-1) / 2.0
 	cy := float64(vp.Rows*4-1) / 2.0
@@ -264,51 +317,42 @@ func (vp Viewport) DrawTrajectory(cv *BrailleCanvas, pts [][2]float64, col Color
 	}
 }
 
-// Sparkline renders a 1-row Unicode bar sparkline with optional cursor marker.
 var sparkChars = []rune("▁▂▃▄▅▆▇█")
 
+func cursorBin(cursor, total, width int) int {
+	if cursor < 0 || total <= 0 {
+		return -1
+	}
+	return min(width-1, cursor*width/total)
+}
+
+func quantizeLevel(norm float64, numLevels int) int {
+	clamped := min(max(norm, 0.0), 1.0)
+	return min(numLevels-1, max(0, int(math.Round(clamped*float64(numLevels-1)))))
+}
+
+// Sparkline renders a 1-row Unicode bar sparkline with an optional cursor marker.
 func Sparkline(vals []float64, width int, cursor int, useColor bool) string {
 	if len(vals) == 0 || width <= 0 {
 		return ""
 	}
-	minV, maxV := vals[0], vals[0]
-	for _, v := range vals[1:] {
-		if v < minV {
-			minV = v
-		}
-		if v > maxV {
-			maxV = v
-		}
-	}
+	minV := slices.Min(vals)
+	maxV := slices.Max(vals)
 	span := maxV - minV
 	if span < 1e-9 {
 		span = 1.0
 	}
 
 	var sb strings.Builder
-	curBin := -1
-	if cursor >= 0 && len(vals) > 0 {
-		curBin = cursor * width / len(vals)
-		if curBin >= width {
-			curBin = width - 1
-		}
-	}
-	for i := 0; i < width; i++ {
+	curBin := cursorBin(cursor, len(vals), width)
+	for i := range width {
 		idx := i * len(vals) / width
-		norm := (vals[idx] - minV) / span
-		level := int(math.Round(norm * float64(len(sparkChars)-1)))
-		if level < 0 {
-			level = 0
-		}
-		if level >= len(sparkChars) {
-			level = len(sparkChars) - 1
-		}
-		ch := string(sparkChars[level])
+		level := quantizeLevel((vals[idx]-minV)/span, len(sparkChars))
 		if i == curBin {
 			sb.WriteString(colorWrap(ColorWhite, "┃", useColor))
-		} else {
-			sb.WriteString(colorWrap(ColorCyan, ch, useColor))
+			continue
 		}
+		sb.WriteString(colorWrap(ColorCyan, string(sparkChars[level]), useColor))
 	}
 	return sb.String()
 }
@@ -323,32 +367,20 @@ func TensionStrip(vals []float64, globalMax float64, width int, cursor int, useC
 	if globalMax < 1e-9 {
 		globalMax = 1.0
 	}
-	curBin := -1
-	if cursor >= 0 {
-		curBin = cursor * width / len(vals)
-		if curBin >= width {
-			curBin = width - 1
-		}
-	}
+	curBin := cursorBin(cursor, len(vals), width)
 	var sb strings.Builder
-	for i := 0; i < width; i++ {
+	for i := range width {
 		idx := i * len(vals) / width
-		norm := vals[idx] / globalMax
-		if norm < 0 {
-			norm = 0
-		}
-		if norm > 1 {
-			norm = 1
-		}
-		level := int(math.Round(norm * float64(len(densityChars)-1)))
-		ch := string(densityChars[level])
-		if i == curBin {
+		norm := min(max(vals[idx]/globalMax, 0.0), 1.0)
+		ch := string(densityChars[quantizeLevel(norm, len(densityChars))])
+		switch {
+		case i == curBin:
 			sb.WriteString(colorWrap(ColorWhite, "│", useColor))
-		} else if norm > 0.7 {
+		case norm > 0.7:
 			sb.WriteString(colorWrap(ColorRed, ch, useColor))
-		} else if norm > 0.25 {
+		case norm > 0.25:
 			sb.WriteString(colorWrap(ColorAmber, ch, useColor))
-		} else {
+		default:
 			sb.WriteString(colorWrap(ColorDim, ch, useColor))
 		}
 	}

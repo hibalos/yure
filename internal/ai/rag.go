@@ -1,10 +1,14 @@
 package ai
 
 import (
+	"cmp"
 	"embed"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
 	"unicode"
+
+	"github.com/hibalos/yure/internal/physics"
 )
 
 //go:embed knowledge/*.md
@@ -16,12 +20,9 @@ type Chunk struct {
 	Body  string
 }
 
-var cachedChunks []Chunk
+var loadChunksOnce = sync.OnceValue(loadChunks)
 
-func LoadChunks() []Chunk {
-	if cachedChunks != nil {
-		return cachedChunks
-	}
+func loadChunks() []Chunk {
 	entries, err := knowledgeFS.ReadDir("knowledge")
 	if err != nil {
 		return nil
@@ -35,31 +36,35 @@ func LoadChunks() []Chunk {
 		if err != nil {
 			continue
 		}
-		sections := strings.Split(string(raw), "\n## ")
-		for i, sec := range sections {
+		i := 0
+		for sec := range strings.SplitSeq(string(raw), "\n## ") {
 			sec = strings.TrimSpace(sec)
 			if sec == "" {
 				continue
 			}
-			lines := strings.SplitN(sec, "\n", 2)
-			title := strings.TrimPrefix(lines[0], "# ")
+			title, rest, hasRest := strings.Cut(sec, "\n")
+			title = strings.TrimPrefix(title, "# ")
 			body := sec
-			if i == 0 && len(lines) == 2 {
-				body = strings.TrimSpace(lines[1])
+			if i == 0 && hasRest {
+				body = strings.TrimSpace(rest)
 			}
 			if body != "" {
 				chunks = append(chunks, Chunk{Title: title, Body: body})
 			}
+			i++
 		}
 	}
-	cachedChunks = chunks
 	return chunks
+}
+
+// LoadChunks returns the embedded OpenOPPAI knowledge base sections.
+func LoadChunks() []Chunk {
+	return loadChunksOnce()
 }
 
 func tokenize(s string) map[string]struct{} {
 	s = strings.ToLower(s)
 	out := map[string]struct{}{}
-	// Word tokens (ASCII/Latin/digits)
 	var cur strings.Builder
 	var runes []rune
 	for _, r := range s {
@@ -76,8 +81,7 @@ func tokenize(s string) map[string]struct{} {
 	if cur.Len() > 0 {
 		out[cur.String()] = struct{}{}
 	}
-	// Character bigrams (handles Japanese queries without external tokenizers)
-	for i := 0; i+1 < len(runes); i++ {
+	for i := range len(runes) - 1 {
 		out[string(runes[i:i+2])] = struct{}{}
 	}
 	return out
@@ -91,7 +95,6 @@ func RetrieveTopK(query string, k int) []Chunk {
 	}
 	qTok := tokenize(query)
 
-	// Lightweight Japanese->English domain bridge hints for compact local RAG
 	bridges := [][2]string{
 		{"ストラップ", "strap"},
 		{"バネ", "linear"},
@@ -100,11 +103,11 @@ func RetrieveTopK(query string, k int) []Chunk {
 		{"上", "upward"},
 		{"共振", "resonance"},
 		{"周波数", "frequency"},
-		{"スイープ", "sweep"},
-		{"ブラ", "bra"},
-		{"スポブラ", "sports"},
+		{"スイープ", actionSweep},
+		{"ブラ", physics.CondBra},
+		{"スポブラ", physics.CondSports},
 		{"履歴", "history"},
-		{"モード", "mode"},
+		{"モード", keyMode},
 		{"8の字", "figure-of-eight"},
 		{"論文", "scurr"},
 		{"evolved", "evolved bra"},
@@ -134,14 +137,12 @@ func RetrieveTopK(query string, k int) []Chunk {
 		}
 		list = append(list, scored{chunk: ch, score: sc})
 	}
-	sort.SliceStable(list, func(i, j int) bool {
-		return list[i].score > list[j].score
+	slices.SortStableFunc(list, func(a, b scored) int {
+		return cmp.Compare(b.score, a.score)
 	})
-	if k > len(list) {
-		k = len(list)
-	}
+	k = min(k, len(list))
 	out := make([]Chunk, k)
-	for i := 0; i < k; i++ {
+	for i := range k {
 		out[i] = list[i].chunk
 	}
 	return out

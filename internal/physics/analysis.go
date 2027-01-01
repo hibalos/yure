@@ -1,36 +1,45 @@
 package physics
 
-import (
-	"math"
-)
+import "math"
 
 // AsymmetryIndex computes AI = (U - D) / (U + D), where U = max(0, maxY), D = max(0, -minY).
 func AsymmetryIndex(maxY, minY float64) float64 {
-	u := math.Max(0.0, maxY)
-	d := math.Max(0.0, -minY)
+	u := max(0.0, maxY)
+	d := max(0.0, -minY)
 	if u+d < 1e-9 {
 		return 0.0
 	}
 	return (u - d) / (u + d)
 }
 
+func axisIndex(axis string) int {
+	switch axis {
+	case "x":
+		return 0
+	case "z":
+		return 2
+	default:
+		return 1
+	}
+}
+
 // FoldResult holds the half-cycle overlay (upward response vs mirrored downward response).
 type FoldResult struct {
-	VolumeML    float64
-	Condition   string
-	Axis        string
-	FreqHz      float64
-	AmpMS2      float64
-	PhaseDeg    []float64 // 0..180
-	UpMM        []float64 // upward half-cycle response
-	DownMirror  []float64 // -1 * downward half-cycle response shifted by 180 deg
-	MaxUpMM     float64
-	MaxDownMM   float64
-	AI          float64
-	LinearAI    float64
-	LinearUpMM  float64
-	LinearDown  float64
-	MeanGapMM   float64
+	VolumeML   float64
+	Condition  string
+	Axis       string
+	FreqHz     float64
+	AmpMS2     float64
+	PhaseDeg   []float64 // 0..180
+	UpMM       []float64 // upward half-cycle response
+	DownMirror []float64 // -1 * downward half-cycle response shifted by 180 deg
+	MaxUpMM    float64
+	MaxDownMM  float64
+	AI         float64
+	LinearAI   float64
+	LinearUpMM float64
+	LinearDown float64
+	MeanGapMM  float64
 }
 
 // RunFoldExperiment runs a sinusoidal steady-state experiment and folds the positive & negative half-cycles.
@@ -40,26 +49,20 @@ func RunFoldExperiment(vol float64, cond string, adult bool, axis string, ampMS2
 	if err != nil {
 		return nil, err
 	}
-	linParts := LinearTwinParts()
 	linOpts := baseOpts
-	linOpts.Parts = &linParts
+	linOpts.Parts = new(LinearTwinParts())
 	linTr, err := SimulateSine(linOpts, axis, ampMS2, freqHz, 180.0, 6, 2)
 	if err != nil {
 		return nil, err
 	}
 
-	axisIdx := 1
-	if axis == "x" {
-		axisIdx = 0
-	} else if axis == "z" {
-		axisIdx = 2
-	}
+	idx := axisIndex(axis)
 
 	// Extract one full cycle starting at the upward zero-crossing of N3.
 	nCycle := len(tr.Frames) / 2
 	start := 0
-	for i := 0; i < nCycle; i++ {
-		if tr.Frames[i].DispMM[TipIndex][axisIdx] <= 0 && tr.Frames[i+1].DispMM[TipIndex][axisIdx] > 0 {
+	for i := range nCycle {
+		if tr.Frames[i].DispMM[TipIndex][idx] <= 0 && tr.Frames[i+1].DispMM[TipIndex][idx] > 0 {
 			start = i
 			break
 		}
@@ -69,21 +72,17 @@ func RunFoldExperiment(vol float64, cond string, adult bool, axis string, ampMS2
 	up := make([]float64, half)
 	downM := make([]float64, half)
 	var gapSum float64
-	for i := 0; i < half; i++ {
+	for i := range half {
 		phase[i] = 180.0 * float64(i) / float64(half-1)
-		u := tr.Frames[start+i].DispMM[TipIndex][axisIdx]
-		d := -tr.Frames[start+half+i].DispMM[TipIndex][axisIdx]
+		u := tr.Frames[start+i].DispMM[TipIndex][idx]
+		d := -tr.Frames[start+half+i].DispMM[TipIndex][idx]
 		up[i] = u
 		downM[i] = d
 		gapSum += math.Abs(u - d)
 	}
 
-	maxY, minY, _ := tr.TipRangeMM()
-	lMaxY, lMinY, _ := linTr.TipRangeMM()
-	if axisIdx != 1 {
-		maxY, minY = axisRange(tr, axisIdx)
-		lMaxY, lMinY = axisRange(linTr, axisIdx)
-	}
+	maxV, minV := axisRange(tr, idx)
+	lMaxV, lMinV := axisRange(linTr, idx)
 
 	return &FoldResult{
 		VolumeML:   tr.VolumeML,
@@ -94,27 +93,23 @@ func RunFoldExperiment(vol float64, cond string, adult bool, axis string, ampMS2
 		PhaseDeg:   phase,
 		UpMM:       up,
 		DownMirror: downM,
-		MaxUpMM:    math.Max(0, maxY),
-		MaxDownMM:  math.Max(0, -minY),
-		AI:         AsymmetryIndex(maxY, minY),
-		LinearAI:   AsymmetryIndex(lMaxY, lMinY),
-		LinearUpMM: math.Max(0, lMaxY),
-		LinearDown: math.Max(0, -lMinY),
+		MaxUpMM:    max(0, maxV),
+		MaxDownMM:  max(0, -minV),
+		AI:         AsymmetryIndex(maxV, minV),
+		LinearAI:   AsymmetryIndex(lMaxV, lMinV),
+		LinearUpMM: max(0, lMaxV),
+		LinearDown: max(0, -lMinV),
 		MeanGapMM:  gapSum / float64(half),
 	}, nil
 }
 
-func axisRange(tr *Trace, axisIdx int) (maxV, minV float64) {
-	maxV = tr.Frames[0].DispMM[TipIndex][axisIdx]
+func axisRange(tr *Trace, idx int) (maxV, minV float64) {
+	maxV = tr.Frames[0].DispMM[TipIndex][idx]
 	minV = maxV
 	for _, fr := range tr.Frames[1:] {
-		v := fr.DispMM[TipIndex][axisIdx]
-		if v > maxV {
-			maxV = v
-		}
-		if v < minV {
-			minV = v
-		}
+		v := fr.DispMM[TipIndex][idx]
+		maxV = max(maxV, v)
+		minV = min(minV, v)
 	}
 	return maxV, minV
 }
@@ -135,18 +130,13 @@ type SweepMap struct {
 	Axis      string        `json:"axis"`
 	Freqs     []float64     `json:"freqs_hz"`
 	Amps      []float64     `json:"amps_ms2"`
-	Grid      [][]SweepCell `json:"grid"` // [ampIdx][freqIdx]
+	Grid      [][]SweepCell `json:"grid"`           // [ampIdx][freqIdx]
 	RidgeIdx  []int         `json:"ridge_freq_idx"` // peak gain frequency index per amp
 }
 
 // RunSweepMap computes a 2D (amplitude x frequency) nonlinear resonance map.
 func RunSweepMap(vol float64, cond string, adult bool, axis string, freqs, amps []float64) (*SweepMap, error) {
-	axisIdx := 1
-	if axis == "x" {
-		axisIdx = 0
-	} else if axis == "z" {
-		axisIdx = 2
-	}
+	idx := axisIndex(axis)
 
 	grid := make([][]SweepCell, len(amps))
 	ridge := make([]int, len(amps))
@@ -163,7 +153,7 @@ func RunSweepMap(vol float64, cond string, adult bool, axis string, freqs, amps 
 			if err != nil {
 				return nil, err
 			}
-			maxV, minV := axisRange(tr, axisIdx)
+			maxV, minV := axisRange(tr, idx)
 			ptp := maxV - minV
 			gain := ptp / (2.0 * amp)
 			if gain > bestGain {

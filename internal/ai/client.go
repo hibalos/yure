@@ -1,17 +1,29 @@
+// Package ai integrates local llama-server (GBNF planning) and embedded RAG for yure.
 package ai
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
+)
+
+const (
+	actionFig   = "fig"
+	actionFold  = "fold"
+	actionSweep = "sweep"
+	keyMode     = "mode"
 )
 
 // PlanGrammar is a GBNF grammar constraining tiny local models (e.g. edama micro)
@@ -44,25 +56,26 @@ type Client struct {
 	HTTP    *http.Client
 }
 
+// NewClient constructs a Client using baseURL, YURE_LLM_URL, or localhost:8080.
 func NewClient(baseURL string) *Client {
-	if baseURL == "" {
-		baseURL = os.Getenv("YURE_LLM_URL")
-	}
-	if baseURL == "" {
-		baseURL = "http://127.0.0.1:8080"
-	}
+	url := cmp.Or(baseURL, os.Getenv("YURE_LLM_URL"), "http://127.0.0.1:8080")
 	return &Client{
-		BaseURL: strings.TrimRight(baseURL, "/"),
+		BaseURL: strings.TrimRight(url, "/"),
 		HTTP:    &http.Client{Timeout: 60 * time.Second},
 	}
 }
 
-func (c *Client) Healthy() bool {
-	resp, err := c.HTTP.Get(c.BaseURL + "/health")
+// Healthy reports whether the configured llama-server responds with HTTP 200 on /health.
+func (c *Client) Healthy(ctx context.Context) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/health", nil)
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close()
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
 	return resp.StatusCode == http.StatusOK
 }
 
@@ -86,7 +99,7 @@ type chatResp struct {
 	} `json:"choices"`
 }
 
-func (c *Client) complete(messages []chatMsg, temp float64, maxTok int, grammar string) (string, error) {
+func (c *Client) complete(ctx context.Context, messages []chatMsg, temp float64, maxTok int, grammar string) (string, error) {
 	body, err := json.Marshal(chatReq{
 		Messages:    messages,
 		Temperature: temp,
@@ -96,11 +109,16 @@ func (c *Client) complete(messages []chatMsg, temp float64, maxTok int, grammar 
 	if err != nil {
 		return "", err
 	}
-	resp, err := c.HTTP.Post(c.BaseURL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", err
@@ -113,123 +131,146 @@ func (c *Client) complete(messages []chatMsg, temp float64, maxTok int, grammar 
 		return "", err
 	}
 	if len(parsed.Choices) == 0 {
-		return "", fmt.Errorf("llama-server returned no choices")
+		return "", errors.New("llama-server returned no choices")
 	}
 	return strings.TrimSpace(parsed.Choices[0].Message.Content), nil
+}
+
+type keywordRule struct {
+	terms []string
+	value string
+}
+
+func matchRule(q string, rules []keywordRule, fallback string) string {
+	for _, r := range rules {
+		for _, term := range r.terms {
+			if strings.Contains(q, term) {
+				return r.value
+			}
+		}
+	}
+	return fallback
 }
 
 // FallbackPlan heuristically maps a query to a valid experiment plan when llama-server is offline.
 func FallbackPlan(query string) ExperimentPlan {
 	q := strings.ToLower(query)
 	plan := ExperimentPlan{
-		Action:    "fig",
+		Action:    actionFig,
 		VolumeML:  743.54,
-		Condition: "none",
-		Motion:    "run_fitted",
+		Condition: physics.CondNone,
+		Motion:    string(physics.MotionRunFitted),
 		Axis:      "y",
 		AmpMS2:    20.0,
 		FreqHz:    2.7,
 	}
 	for _, v := range physics.VolumesML {
-		s := physics.FormatVolume(v)
-		if strings.Contains(q, s) || strings.Contains(q, fmt.Sprintf("%d", int(v))) {
+		if strings.Contains(q, physics.FormatVolume(v)) || strings.Contains(q, strconv.Itoa(int(v))) {
 			plan.VolumeML = v
 			break
 		}
 	}
-	if strings.Contains(q, "ブラ") || strings.Contains(q, "bra") {
-		plan.Condition = "bra"
-	}
-	if strings.Contains(q, "ビキニ") || strings.Contains(q, "bikini") {
-		plan.Condition = "bikini"
-	}
-	if strings.Contains(q, "スポ") || strings.Contains(q, "sport") {
-		plan.Condition = "sports"
-	}
-	if strings.Contains(q, "共振") || strings.Contains(q, "周波数") || strings.Contains(q, "sweep") {
-		plan.Action = "sweep"
-	} else if strings.Contains(q, "反転") || strings.Contains(q, "非対称") || strings.Contains(q, "fold") {
-		plan.Action = "fold"
-	}
-	if strings.Contains(q, "横") || strings.Contains(q, "左右") {
-		plan.Axis = "x"
-	}
+	plan.Condition = matchRule(q, []keywordRule{
+		{terms: []string{"スポ", "sport"}, value: physics.CondSports},
+		{terms: []string{"ビキニ", "bikini"}, value: physics.CondBikini},
+		{terms: []string{"ブラ", "bra"}, value: physics.CondBra},
+	}, plan.Condition)
+	plan.Action = matchRule(q, []keywordRule{
+		{terms: []string{"共振", "周波数", actionSweep}, value: actionSweep},
+		{terms: []string{"反転", "非対称", actionFold}, value: actionFold},
+	}, plan.Action)
+	plan.Axis = matchRule(q, []keywordRule{
+		{terms: []string{"横", "左右"}, value: "x"},
+	}, plan.Axis)
 	return plan
 }
 
 // Ask orchestrates: (1) GBNF-constrained plan -> (2) real Go physics execution -> (3) RAG + grounded explanation.
-func (c *Client) Ask(query string, adult bool, useColor bool) (string, error) {
+func (c *Client) Ask(ctx context.Context, query string, adult bool, useColor bool) (string, error) {
 	if !adult {
 		return "", physics.ErrNotAdult
 	}
-	online := c.Healthy()
+	online := c.Healthy(ctx)
+	plan := c.resolvePlan(ctx, query, online)
 
-	var plan ExperimentPlan
-	if online {
-		raw, err := c.complete([]chatMsg{
-			{Role: "system", Content: "You are yure's biomechanics experiment planner. Output ONLY valid JSON matching the grammar."},
-			{Role: "user", Content: query},
-		}, 0.1, 160, PlanGrammar)
-		if err == nil {
-			if jErr := json.Unmarshal([]byte(raw), &plan); jErr != nil {
-				plan = FallbackPlan(query)
-			}
-		} else {
-			plan = FallbackPlan(query)
-		}
-	} else {
-		plan = FallbackPlan(query)
+	visual, metricsJSON, err := executePlan(plan, useColor)
+	if err != nil {
+		return "", err
 	}
+	chunks := RetrieveTopK(query, 2)
+	return c.formatAnswer(ctx, query, visual, metricsJSON, chunks, online), nil
+}
 
-	// Execute real Go physics experiment based on plan
-	var visual string
-	var metricsJSON string
+func (c *Client) resolvePlan(ctx context.Context, query string, online bool) ExperimentPlan {
+	if !online {
+		return FallbackPlan(query)
+	}
+	raw, err := c.complete(ctx, []chatMsg{
+		{Role: "system", Content: "You are yure's biomechanics experiment planner. Output ONLY valid JSON matching the grammar."},
+		{Role: "user", Content: query},
+	}, 0.1, 160, PlanGrammar)
+	if err != nil {
+		return FallbackPlan(query)
+	}
+	var plan ExperimentPlan
+	if err := json.Unmarshal([]byte(raw), &plan); err != nil {
+		return FallbackPlan(query)
+	}
+	return plan
+}
+
+func executePlan(plan ExperimentPlan, useColor bool) (visual, metricsJSON string, err error) {
 	switch plan.Action {
-	case "fold":
+	case actionFold:
 		res, err := physics.RunFoldExperiment(plan.VolumeML, plan.Condition, true, plan.Axis, plan.AmpMS2, plan.FreqHz)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		visual = render.RenderFold(res, 56, 10, useColor)
-		b, _ := json.Marshal(map[string]any{
-			"mode": "fold", "evidence": "MODEL", "volume_ml": res.VolumeML, "condition": res.Condition,
+		visual = render.Fold(res, 56, 10, useColor)
+		b, err := json.Marshal(map[string]any{
+			keyMode: actionFold, "evidence": physics.EvidenceModel, "volume_ml": res.VolumeML, "condition": res.Condition,
 			"axis": res.Axis, "freq_hz": res.FreqHz, "amp_ms2": res.AmpMS2,
 			"natupy_upper_mm": res.MaxUpMM, "natupy_lower_mm": -res.MaxDownMM, "natupy_ai": res.AI,
 			"linear_upper_mm": res.LinearUpMM, "linear_lower_mm": -res.LinearDown, "linear_ai": res.LinearAI,
 		})
-		metricsJSON = string(b)
+		return visual, string(b), err
 
-	case "sweep":
+	case actionSweep:
 		freqs := []float64{1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 3.75, 4.0, 4.25, 4.5, 4.75, 5.0, 5.5}
 		amps := []float64{1, 5, 10, 20}
 		sm, err := physics.RunSweepMap(plan.VolumeML, plan.Condition, true, plan.Axis, freqs, amps)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		visual = render.RenderSweep(sm, useColor)
+		visual = render.Sweep(sm, useColor)
 		peaks := make([]map[string]any, len(sm.Amps))
 		for i, a := range sm.Amps {
 			cell := sm.Grid[i][sm.RidgeIdx[i]]
 			peaks[i] = map[string]any{"amp_ms2": a, "peak_freq_hz": cell.FreqHz, "gain": cell.Gain, "ai": cell.AI}
 		}
-		b, _ := json.Marshal(map[string]any{
-			"mode": "sweep", "evidence": "MODEL", "volume_ml": sm.VolumeML, "condition": sm.Condition,
+		b, err := json.Marshal(map[string]any{
+			keyMode: actionSweep, "evidence": physics.EvidenceModel, "volume_ml": sm.VolumeML, "condition": sm.Condition,
 			"axis": sm.Axis, "peaks": peaks,
 		})
-		metricsJSON = string(b)
+		return visual, string(b), err
 
 	default:
 		motion := physics.MotionPreset(plan.Motion)
 		act, err := physics.SimulatePreset(physics.Options{VolumeML: plan.VolumeML, Condition: plan.Condition, Adult: true}, motion)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		linParts := physics.LinearTwinParts()
-		tw, err := physics.SimulatePreset(physics.Options{VolumeML: plan.VolumeML, Condition: plan.Condition, Adult: true, Parts: &linParts}, motion)
+		tw, err := physics.SimulatePreset(physics.Options{VolumeML: plan.VolumeML, Condition: plan.Condition, Adult: true, Parts: new(physics.LinearTwinParts())}, motion)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		visual = render.RenderFig3Col(act, tw, render.PlaneFront, -1, 24, 10, useColor)
+		visual = render.Figure(act, tw, render.FigureOptions{
+			View:     render.DefaultView(),
+			Cursor:   -1,
+			ColW:     24,
+			ColH:     11,
+			UseColor: useColor,
+		})
 		aMax, aMin, _ := act.TipRangeMM()
 		tMax, tMin, _ := tw.TipRangeMM()
 		aRMSE, hasFEM := act.RMSE19MM()
@@ -240,7 +281,7 @@ func (c *Client) Ask(query string, adult bool, useColor bool) (string, error) {
 			strapNames[i] = fmt.Sprintf("S%02d", idx+1)
 		}
 		m := map[string]any{
-			"mode": "fig", "evidence": act.Evidence, "volume_ml": act.VolumeML, "condition": act.Condition, "motion": act.Motion,
+			keyMode: actionFig, "evidence": act.Evidence, "volume_ml": act.VolumeML, "condition": act.Condition, "motion": act.Motion,
 			"natupy_n3_y_mm": [2]float64{aMax, aMin}, "natupy_ai": physics.AsymmetryIndex(aMax, aMin),
 			"linear_n3_y_mm": [2]float64{tMax, tMin}, "linear_ai": physics.AsymmetryIndex(tMax, tMin),
 			"top_straps": strapNames,
@@ -249,12 +290,12 @@ func (c *Client) Ask(query string, adult bool, useColor bool) (string, error) {
 			m["natupy_rmse_mm"] = aRMSE
 			m["linear_rmse_mm"] = tRMSE
 		}
-		b, _ := json.Marshal(m)
-		metricsJSON = string(b)
+		b, err := json.Marshal(m)
+		return visual, string(b), err
 	}
+}
 
-	// Retrieve local OpenOPPAI knowledge chunks
-	chunks := RetrieveTopK(query, 2)
+func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON string, chunks []Chunk, online bool) string {
 	var kb strings.Builder
 	for _, ch := range chunks {
 		fmt.Fprintf(&kb, "[%s]\n%s\n\n", ch.Title, ch.Body)
@@ -265,29 +306,29 @@ func (c *Client) Ask(query string, adult bool, useColor bool) (string, error) {
 	out.WriteString("─── GROUNDED METRICS ───────────────────────────────────────────────────────\n")
 	out.WriteString(metricsJSON + "\n\n")
 
-	if online {
-		sysPrompt := "あなたは yure に組み込まれた OpenOPPAI・生体力学専門の科学助手です。" +
-			"必ず与えられた GROUNDED METRICS の実測値と EVIDENCE LEVEL (FEM / MODEL / DOUBTFUL) に忠実に日本語で簡潔に解説してください。" +
-			"FEM シミュレーション結果と人体実測を混同せず、最後に次に試すと面白い実験を1つ提案してください。"
-		userPrompt := fmt.Sprintf("質問: %s\n\nGROUNDED METRICS:\n%s\n\nREFERENCE KNOWLEDGE:\n%s", query, metricsJSON, kb.String())
-		ans, err := c.complete([]chatMsg{
-			{Role: "system", Content: sysPrompt},
-			{Role: "user", Content: userPrompt},
-		}, 0.3, 450, "")
-		if err != nil {
-			fmt.Fprintf(&out, "[LLM error: %v]\n", err)
-		} else {
-			out.WriteString("─── yure AI (local llama-server) ───────────────────────────────────────────\n")
-			out.WriteString(ans + "\n")
-		}
-	} else {
+	if !online {
 		out.WriteString("─── LOCAL RAG CONTEXT (llama-server offline at " + c.BaseURL + ") ──────────\n")
 		for _, ch := range chunks {
 			fmt.Fprintf(&out, "• %s\n", ch.Title)
 		}
 		out.WriteString("\nローカル国産モデル（edama等）を繋ぐには別ターミナルで次を起動してください:\n")
 		out.WriteString("  llama-server -m /path/to/edama-petit-mobile-m29-bal-v2.gguf --port 8080\n")
+		return out.String()
 	}
 
-	return out.String(), nil
+	sysPrompt := "あなたは yure に組み込まれた OpenOPPAI・生体力学専門の科学助手です。" +
+		"必ず与えられた GROUNDED METRICS の実測値と EVIDENCE LEVEL (FEM / MODEL / DOUBTFUL) に忠実に日本語で簡潔に解説してください。" +
+		"FEM シミュレーション結果と人体実測を混同せず、最後に次に試すと面白い実験を1つ提案してください。"
+	userPrompt := fmt.Sprintf("質問: %s\n\nGROUNDED METRICS:\n%s\n\nREFERENCE KNOWLEDGE:\n%s", query, metricsJSON, kb.String())
+	ans, err := c.complete(ctx, []chatMsg{
+		{Role: "system", Content: sysPrompt},
+		{Role: "user", Content: userPrompt},
+	}, 0.3, 450, "")
+	if err != nil {
+		fmt.Fprintf(&out, "[LLM error: %v]\n", err)
+		return out.String()
+	}
+	out.WriteString("─── yure AI (local llama-server) ───────────────────────────────────────────\n")
+	out.WriteString(ans + "\n")
+	return out.String()
 }

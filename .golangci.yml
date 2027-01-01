@@ -1,0 +1,134 @@
+version: "2"
+run:
+  concurrency: 4
+  timeout: 5m
+  tests: true
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 50
+
+linters:
+  enable:
+    # correctness
+    - govet
+    - staticcheck
+    - unused
+    - errcheck
+    - errorlint
+    - nilerr
+    - forcetypeassert
+    - copyloopvar
+    - durationcheck
+    - reassign
+    # style
+    - gocritic
+    - revive
+    - whitespace
+    - godot
+    - misspell
+    - dupword
+    - predeclared
+    - errname
+    - asciicheck
+    # complexity
+    - gocyclo
+    - nestif
+    - funlen
+    - dupl
+    # performance
+    - perfsprint
+    - unconvert
+    - ineffassign
+    - goconst
+    # security & resources
+    - gosec
+    - bidichk
+    - bodyclose
+    - noctx
+    - containedctx
+    - fatcontext
+    # testing
+    - thelper
+    - usetesting
+    - paralleltest
+    # modernization & meta
+    - modernize
+    - exptostd
+    - intrange
+    - usestdlibvars
+    - exhaustive
+    - nolintlint
+
+  disable:
+    - lll # handled by gofmt/gofumpt
+    - wsl_v5 # excessive blank-line churn in numerical physics loops
+    - prealloc # high false-positive rate without profiling evidence
+    - wrapcheck # noisy for internal single-binary CLI errors
+    - err113 # avoids unnecessary sentinel errors for formatted messages
+    - mnd # noisy for mathematical/physics constants and terminal dimensions
+    - iface # opinionated interface detector
+    - nakedret # overlaps with funlen
+    - noinlineerr # inline `if err := ...; err != nil` is idiomatic Go
+    - gocognit # redundant with gocyclo + nestif
+    - cyclop # redundant with gocyclo
+    - depguard # project-specific policy
+    - goheader # project-specific policy
+    - importas # project-specific policy
+    - funcorder # overly rigid ordering rule
+    - godoclint # overlaps with godot + revive
+    - varnamelen # short math/physics variable names (x, y, z, v, dt) are idiomatic
+    - exhaustruct # breaks Go zero-value initialization idiom
+    - gochecknoglobals # lookup tables and asset caches are valid
+    - gochecknoinits # overly strict
+    - unparam # false positives on uniform helper signatures
+    - makezero # noisy with pre-sized slices
+    - testpackage # white-box package tests are appropriate for internal packages
+    - embeddedstructfieldcheck # minor style preference
+    - iotamixing # rare
+    - unqueryvet # SQL-only
+    - recvcheck # overlaps with gocritic
+    - mirror # minor micro-optimization
+    - protogetter # protobuf-only
+    - spancheck # OpenTelemetry-only
+    - zerologlint # zerolog-only
+    - sloglint # slog not used
+    - loggercheck # structured logger not used
+    - sqlclosecheck # SQL not used
+    - rowserrcheck # SQL not used
+    - testifylint # testify not used
+
+  exclusions:
+    paths:
+      - vendor$
+      - third_party$
+      - testutils$
+      - examples$
+
+  settings:
+    dupl:
+      threshold: 100
+    errcheck:
+      check-type-assertions: true
+    funlen:
+      lines: 120
+      statements: 80
+    goconst:
+      min-len: 3
+      min-occurrences: 4
+    gocyclo:
+      min-complexity: 15
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$

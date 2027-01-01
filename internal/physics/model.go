@@ -1,25 +1,44 @@
+// Package physics implements the Pure Go port of NatuPy's 19-point soft-tissue model.
 package physics
 
 import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 )
 
 const (
-	Gravity     = 9.80665
+	// Gravity is standard gravitational acceleration (m/s^2).
+	Gravity = 9.80665
+	// MaxVolumeML is the largest supported single-side adult volume (mL).
 	MaxVolumeML = 984.55
 	dof         = 5
 	maxSubstep  = 0.002 // seconds
 	referenceML = 743.54
-	NumPoints   = 19
-	NumStraps   = 12
-	TipIndex    = 14 // N3
+	// NumPoints is the number of tracked surface landmarks per side.
+	NumPoints = 19
+	// NumStraps is the number of internal one-sided straps.
+	NumStraps = 12
+	// TipIndex is the index of landmark N3 (nipple tip).
+	TipIndex = 14 // N3
+
+	// CondNone represents no support garment.
+	CondNone = "none"
+	// CondBra represents a regular bra.
+	CondBra = "bra"
+	// CondSports represents a sports bra (unverified in NatuPy v0.1.0).
+	CondSports = "sports"
+	// CondBikini represents a bikini top.
+	CondBikini = "bikini"
 )
 
 var (
-	VolumesML  = []float64{100.0, 200.0, 300.0, 400.0, 534.21, 635.07, 743.54, 859.93, 984.55}
-	Conditions = []string{"none", "bra", "sports", "bikini"}
+	// VolumesML lists the 9 discrete supported adult volumes (mL, one side).
+	VolumesML = []float64{100.0, 200.0, 300.0, 400.0, 534.21, 635.07, 743.54, 859.93, 984.55}
+	// Conditions lists the supported garment conditions.
+	Conditions = []string{CondNone, CondBra, CondSports, CondBikini}
+	// PointNames lists the 19 surface landmark names in canonical index order.
 	PointNames = [NumPoints]string{
 		"T1", "T2",
 		"U1", "U2", "U3", "U4", "U5",
@@ -27,15 +46,17 @@ var (
 		"N1", "N2", "N3", "N4", "N5",
 		"B2", "B3",
 	}
+	// AtRest is the standing-still 9-element thorax drive vector.
 	AtRest = [9]float64{0, -Gravity, 0, 0, 0, 0, 0, 0, 0}
 
 	conditionAliases = map[string]string{
-		"なし":   "none",
-		"ブラ":   "bra",
-		"スポブラ": "sports",
-		"ビキニ":  "bikini",
+		"なし":   CondNone,
+		"ブラ":   CondBra,
+		"スポブラ": CondSports,
+		"ビキニ":  CondBikini,
 	}
 
+	// ErrNotAdult is returned when the caller has not confirmed adult-body scope.
 	ErrNotAdult = errors.New("this model is for adult bodies only: pass --adult to confirm")
 )
 
@@ -97,8 +118,11 @@ func LinearTwinParts() PartsConfig {
 type EvidenceLevel string
 
 const (
-	EvidenceFEM      EvidenceLevel = "FEM"
-	EvidenceModel    EvidenceLevel = "MODEL"
+	// EvidenceFEM indicates a configuration directly backed by bundled FEM data.
+	EvidenceFEM EvidenceLevel = "FEM"
+	// EvidenceModel indicates a model-only prediction outside bundled FEM pairs.
+	EvidenceModel EvidenceLevel = "MODEL"
+	// EvidenceDoubtful indicates a case flagged as doubtful in NatuPy validation.
 	EvidenceDoubtful EvidenceLevel = "DOUBTFUL"
 )
 
@@ -108,12 +132,13 @@ type Vec3 [3]float64
 // Displacement holds the 19 surface point displacements (in meters) from standing rest.
 type Displacement [NumPoints]Vec3
 
+// Tip returns the displacement vector of landmark N3.
 func (d Displacement) Tip() Vec3 { return d[TipIndex] }
 
 // FlatMM returns all 57 coordinates in millimeters in PointNames order.
 func (d Displacement) FlatMM() [NumPoints * 3]float64 {
 	var out [NumPoints * 3]float64
-	for i := 0; i < NumPoints; i++ {
+	for i := range NumPoints {
 		out[3*i] = d[i][0] * 1000.0
 		out[3*i+1] = d[i][1] * 1000.0
 		out[3*i+2] = d[i][2] * 1000.0
@@ -121,18 +146,18 @@ func (d Displacement) FlatMM() [NumPoints * 3]float64 {
 	return out
 }
 
+// NormalizeCondition maps Japanese aliases to canonical condition names and validates membership.
 func NormalizeCondition(cond string) (string, error) {
 	if mapped, ok := conditionAliases[cond]; ok {
 		cond = mapped
 	}
-	for _, c := range Conditions {
-		if c == cond {
-			return c, nil
-		}
+	if slices.Contains(Conditions, cond) {
+		return cond, nil
 	}
 	return "", fmt.Errorf("condition must be one of %v: %q", Conditions, cond)
 }
 
+// ValidateVolume snaps v within tolerance to one of the 9 discrete supported volumes.
 func ValidateVolume(v float64) (float64, error) {
 	for _, allowed := range VolumesML {
 		if math.Abs(v-allowed) < 1e-6 {
@@ -217,8 +242,8 @@ func newDynamics(c *dynamicsCoeff, softness, damping float64, mode StrapMode) *d
 
 func (d *dynamicsState) tune(softness, damping float64) {
 	k := 1.0 / math.Sqrt(softness)
-	for i := 0; i < dof; i++ {
-		for j := 0; j < dof; j++ {
+	for i := range dof {
+		for j := range dof {
 			d.stiffness[i][j] = d.c.Stiffness[i][j] / softness
 			d.damping[i][j] = d.c.Damping[i][j] * damping
 		}
@@ -226,7 +251,7 @@ func (d *dynamicsState) tune(softness, damping float64) {
 	baseStraps := make([]runtimeStrap, len(d.c.Straps))
 	for idx, s := range d.c.Straps {
 		var dir [5]float64
-		for i := 0; i < dof; i++ {
+		for i := range dof {
 			dir[i] = s.Direction[i] * k
 		}
 		baseStraps[idx] = runtimeStrap{
@@ -242,8 +267,8 @@ func (d *dynamicsState) tune(softness, damping float64) {
 	case StrapLinear:
 		for _, s := range baseStraps {
 			h := hingeSlope(-s.slack, d.c.Corner)
-			for i := 0; i < dof; i++ {
-				for j := 0; j < dof; j++ {
+			for i := range dof {
+				for j := range dof {
 					d.stiffness[i][j] += h * s.dir[i] * s.dir[j]
 					d.damping[i][j] += h * s.damping * s.dir[i] * s.dir[j]
 				}
@@ -256,31 +281,27 @@ func (d *dynamicsState) tune(softness, damping float64) {
 }
 
 func (d *dynamicsState) step(dt float64, drive0, drive1 [9]float64, arm0, arm1 float64) {
-	n := int(math.Ceil(dt/maxSubstep - 1e-9))
-	if n < 1 {
-		n = 1
-	}
+	n := max(1, int(math.Ceil(dt/maxSubstep-1e-9)))
 	h := dt / float64(n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		q := (float64(i) + 0.5) / float64(n)
 		var dr [9]float64
-		for j := 0; j < 9; j++ {
+		for j := range 9 {
 			dr[j] = drive0[j] + (drive1[j]-drive0[j])*q
 		}
 		d.substep(h, dr, arm0+(arm1-arm0)*q)
 	}
 }
 
-func (d *dynamicsState) substep(h float64, drive [9]float64, arm float64) {
-	z, v := d.z, d.v
+func (d *dynamicsState) specificForce(drive [9]float64, z, v [5]float64) [3]float64 {
 	f := [3]float64{drive[0], drive[1], drive[2]}
 	w := [3]float64{drive[3], drive[4], drive[5]}
 	a := [3]float64{drive[6], drive[7], drive[8]}
 
 	var r, rv [3]float64
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		r[i] = d.c.Center[i]
-		for k := 0; k < dof; k++ {
+		for k := range dof {
 			r[i] += d.c.Force[k][i] * z[k]
 			rv[i] += d.c.Force[k][i] * v[k]
 		}
@@ -288,70 +309,77 @@ func (d *dynamicsState) substep(h float64, drive [9]float64, arm float64) {
 	euler := cross3(a, r)
 	centrifugal := cross3(w, cross3(w, r))
 	coriolis := cross3(w, rv)
-	u := [3]float64{
+	return [3]float64{
 		f[0] - euler[0] - centrifugal[0] - 2.0*coriolis[0],
 		f[1] - euler[1] - centrifugal[1] - 2.0*coriolis[1] + Gravity,
 		f[2] - euler[2] - centrifugal[2] - 2.0*coriolis[2],
 	}
+}
+
+func (d *dynamicsState) substep(h float64, drive [9]float64, arm float64) {
+	z, v := d.z, d.v
+	w := [3]float64{drive[3], drive[4], drive[5]}
+	a := [3]float64{drive[6], drive[7], drive[8]}
+	u := d.specificForce(drive, z, v)
 	ww := [6]float64{w[0] * w[0], w[1] * w[1], w[2] * w[2], w[0] * w[1], w[1] * w[2], w[0] * w[2]}
 
 	var g [5]float64
 	var m [5][5]float64
-	for k := 0; k < dof; k++ {
+	for k := range dof {
 		var spinSq float64
-		for j := 0; j < 6; j++ {
+		for j := range 6 {
 			spinSq += d.c.SpinSquared[k][j] * ww[j]
 		}
 		var fu float64
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			fu += d.c.Force[k][i]*u[i] + d.c.Spin[k][i]*a[i]
 		}
 		g[k] = d.c.Arm[k]*arm + spinSq + fu - dot5(d.stiffness[k], z)
-		for j := 0; j < dof; j++ {
-			if k == j {
-				m[k][j] = 1.0 + h*d.damping[k][j]
-			} else {
-				m[k][j] = h * d.damping[k][j]
-			}
+		for j := range dof {
+			m[k][j] = h * d.damping[k][j]
 		}
+		m[k][k] += 1.0
 	}
 
-	for _, s := range d.straps {
-		stretch := dot5(s.dir, z) - s.slack
-		tension := hinge(stretch, d.c.Corner) - s.preload
-		hd := h * s.damping * hingeSlope(stretch, d.c.Corner)
-		for k := 0; k < dof; k++ {
-			g[k] -= s.dir[k] * tension
-			for j := 0; j < dof; j++ {
-				m[k][j] += hd * s.dir[k] * s.dir[j]
-			}
-		}
-	}
+	d.applyStraps(h, z, &g, &m)
 
 	size := math.Sqrt(dot5(z, z))
 	if size > d.c.Stop.Radius {
 		coeff := d.c.Stop.Stiffness * (size - d.c.Stop.Radius) / size
-		for k := 0; k < dof; k++ {
+		for k := range dof {
 			g[k] -= coeff * z[k]
 		}
 	}
 
 	var rhs [5]float64
-	for k := 0; k < dof; k++ {
+	for k := range dof {
 		rhs[k] = v[k] + h*g[k]
 	}
 	d.v = solve5(m, rhs)
-	for k := 0; k < dof; k++ {
+	for k := range dof {
 		d.z[k] = z[k] + h*d.v[k]
+	}
+}
+
+func (d *dynamicsState) applyStraps(h float64, z [5]float64, g *[5]float64, m *[5][5]float64) {
+	for _, s := range d.straps {
+		stretch := dot5(s.dir, z) - s.slack
+		tension := hinge(stretch, d.c.Corner) - s.preload
+		hd := h * s.damping * hingeSlope(stretch, d.c.Corner)
+		for k := range dof {
+			g[k] -= s.dir[k] * tension
+			for j := range dof {
+				m[k][j] += hd * s.dir[k] * s.dir[j]
+			}
+		}
 	}
 }
 
 func (d *dynamicsState) strapTensions() [NumStraps]float64 {
 	var out [NumStraps]float64
-	for i, s := range d.straps {
-		if i >= NumStraps {
-			break
-		}
+	limit := min(len(d.straps), NumStraps)
+	for i := range limit {
+		s := d.straps[i]
 		stretch := dot5(s.dir, d.z) - s.slack
 		out[i] = hinge(stretch, d.c.Corner) - s.preload
 	}
@@ -359,7 +387,7 @@ func (d *dynamicsState) strapTensions() [NumStraps]float64 {
 }
 
 func solve5(m [5][5]float64, y [5]float64) [5]float64 {
-	for k := 0; k < dof; k++ {
+	for k := range dof {
 		piv := m[k][k]
 		for j := k + 1; j < dof; j++ {
 			q := m[j][k] / piv
@@ -406,13 +434,13 @@ func historyFeatures(d [9]float64, p float64) [49]float64 {
 func (h *historyState) step(dt float64, d [9]float64, p float64) [196]float64 {
 	f := historyFeatures(d, p)
 	if !h.initialized {
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			h.single[i] = f
 			h.triple[i] = f
 		}
 		h.initialized = true
 	} else {
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			var next [49]float64
 			lagSlice(next[:], h.single[i][:], h.last[:], f[:], dt, historyLags[i])
 			h.single[i] = next
@@ -420,7 +448,7 @@ func (h *historyState) step(dt float64, d [9]float64, p float64) [196]float64 {
 		before := h.last
 		now := f
 		var newTriple [3][49]float64
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			stage := h.triple[i]
 			var next [49]float64
 			lagSlice(next[:], stage[:], before[:], now[:], dt, historyCascade)
@@ -458,18 +486,18 @@ func newReadout400(c *readout400Coeff) *readout400State {
 	return &readout400State{c: c}
 }
 
-func (r *readout400State) step(dt float64, d [9]float64, p float64, z, v [5]float64, xyz [57]float64) [57]float64 {
+func (r *readout400State) updateMemory(dt float64, d [9]float64, p float64) {
 	x := [7]float64{p, d[0], d[1] + Gravity, d[2], d[6] * 0.1, d[7] * 0.1, d[8] * 0.1}
 	energy := x[1]*x[1] + x[2]*x[2] + x[3]*x[3] + x[4]*x[4] + x[5]*x[5] + x[6]*x[6] + r.c.Memory.ArmWeight*p*p
 	if !r.initialized {
 		r.energy = energy
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			r.lags[i] = x
 		}
 		r.initialized = true
 	} else {
 		r.energy = lagScalar(r.energy, r.lastEnergy, energy, dt, energyLag400)
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			var next [7]float64
 			lagSlice(next[:], r.lags[i][:], r.lastX[:], x[:], dt, r.c.Memory.Tau[i])
 			r.lags[i] = next
@@ -477,34 +505,38 @@ func (r *readout400State) step(dt float64, d [9]float64, p float64, z, v [5]floa
 	}
 	r.lastX = x
 	r.lastEnergy = energy
+}
+
+func (r *readout400State) step(dt float64, d [9]float64, p float64, z, v [5]float64, xyz [57]float64) [57]float64 {
+	r.updateMemory(dt, d, p)
 
 	q := r.energy
 	a, b, c := r.lags[0], r.lags[1], r.lags[2]
 
 	// 1. Arm swing and slow inputs, faded out for vigorous motion.
-	gate := 1.0 / (1.0 + math.Max(0.0, q)/(r.c.Memory.Level*r.c.Memory.Level))
+	gate := 1.0 / (1.0 + max(0.0, q)/(r.c.Memory.Level*r.c.Memory.Level))
 	arm := [4]float64{a[0], b[0], c[0], p - a[0]}
 	var f1 [26]float64
 	copy(f1[0:4], arm[:])
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		f1[4+i] = r.lags[i][0] * math.Abs(r.lags[i][0])
 		f1[7+i] = r.lags[i][0] * r.lags[i][0]
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		f1[10+i] = gate * arm[i]
 	}
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		f1[14+i] = gate * a[1+i] * 0.1
 		f1[20+i] = gate * b[1+i] * 0.1
 	}
 
 	var out [57]float64
-	for i := 0; i < 57; i++ {
+	for i := range 57 {
 		out[i] = xyz[i] + 0.001*dotSlice(f1[:], r.c.MemoryWeights[i])
 	}
 
 	// 2. For gentle motion the vertical response becomes a scaled copy of the base model.
-	vRatio := math.Max(0.0, q) / (r.c.VerticalLevel * r.c.VerticalLevel)
+	vRatio := max(0.0, q) / (r.c.VerticalLevel * r.c.VerticalLevel)
 	weight := 1.0 / (1.0 + vRatio*vRatio)
 	for i, slope := range r.c.Vertical {
 		k := 3*i + 1
@@ -513,7 +545,7 @@ func (r *readout400State) step(dt float64, d [9]float64, p float64, z, v [5]floa
 
 	// 3. State-dependent terms.
 	var f2 [28]float64
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		f2[i] = saturate(z[i] / 0.009)
 		f2[5+i] = saturate(v[i] / 0.28)
 	}
@@ -523,15 +555,15 @@ func (r *readout400State) step(dt float64, d [9]float64, p float64, z, v [5]floa
 	f2[13] = c[0]
 	f2[14] = math.Abs(p) * p
 	f2[15] = p * p
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		f2[16+i] = 0.1 * a[1+i]
 		f2[22+i] = 0.1 * b[1+i]
 	}
-	for i := 0; i < 57; i++ {
+	for i := range 57 {
 		out[i] += 0.001 * dotSlice(r.c.StateWeights[i], f2[:])
 	}
 	softRatio := 1.0 - r.c.VerticalSoft/(1.0+(q/16.0)*(q/16.0))
-	for i := 0; i < 57; i++ {
+	for i := range 57 {
 		if i%3 == 1 {
 			out[i] *= softRatio
 		}
@@ -572,38 +604,47 @@ type SwayModel struct {
 	lastArm float64
 }
 
-func NewSwayModel(opts Options) (*SwayModel, error) {
+func validateModelOptions(opts Options) (vol float64, cond, side string, softness, damping float64, err error) {
 	if !opts.Adult {
-		return nil, ErrNotAdult
+		return 0, "", "", 0, 0, ErrNotAdult
 	}
-	cond, err := NormalizeCondition(opts.Condition)
+	cond, err = NormalizeCondition(opts.Condition)
 	if err != nil {
-		return nil, err
+		return 0, "", "", 0, 0, err
 	}
-	vol, err := ValidateVolume(opts.VolumeML)
+	vol, err = ValidateVolume(opts.VolumeML)
 	if err != nil {
-		return nil, err
+		return 0, "", "", 0, 0, err
 	}
-	side := opts.Side
+	side = opts.Side
 	if side == "" {
 		side = "L"
 	}
 	if side != "L" && side != "R" {
-		return nil, fmt.Errorf("side must be 'L' or 'R': %q", side)
+		return 0, "", "", 0, 0, fmt.Errorf("side must be 'L' or 'R': %q", side)
 	}
-	softness := opts.Softness
+	softness = opts.Softness
 	if softness == 0 {
 		softness = 1.0
 	}
-	damping := opts.Damping
+	damping = opts.Damping
 	if damping == 0 {
 		damping = 1.0
 	}
 	if softness < 1.0 || softness > 2.0 {
-		return nil, fmt.Errorf("softness must be within 1 to 2: %g", softness)
+		return 0, "", "", 0, 0, fmt.Errorf("softness must be within 1 to 2: %g", softness)
 	}
 	if damping < 0.25 || damping > 1.0 {
-		return nil, fmt.Errorf("damping must be within 0.25 to 1: %g", damping)
+		return 0, "", "", 0, 0, fmt.Errorf("damping must be within 0.25 to 1: %g", damping)
+	}
+	return vol, cond, side, softness, damping, nil
+}
+
+// NewSwayModel constructs a validated SwayModel initialized at standing rest.
+func NewSwayModel(opts Options) (*SwayModel, error) {
+	vol, cond, side, softness, damping, err := validateModelOptions(opts)
+	if err != nil {
+		return nil, err
 	}
 
 	c, err := loadCoeff(vol, cond)
@@ -663,18 +704,25 @@ func (m *SwayModel) StateV() [5]float64 { return m.dyn.v }
 // StrapTensions returns the current tension of all 12 one-sided straps (0 when linear/off).
 func (m *SwayModel) StrapTensions() [NumStraps]float64 { return m.dyn.strapTensions() }
 
-// Step advances by dt seconds and returns the 19-point displacement in meters.
-func (m *SwayModel) Step(dt float64, drive [9]float64, arm float64) (Displacement, error) {
+func validateStepInput(dt float64, drive [9]float64, arm float64) error {
 	if !(dt > 0) || math.IsNaN(dt) || math.IsInf(dt, 0) || math.IsNaN(arm) || math.IsInf(arm, 0) {
-		return Displacement{}, errors.New("step() needs finite dt > 0 and finite arm")
+		return errors.New("step() needs finite dt > 0 and finite arm")
 	}
 	for _, x := range drive {
 		if math.IsNaN(x) || math.IsInf(x, 0) {
-			return Displacement{}, errors.New("step() needs finite drive values")
+			return errors.New("step() needs finite drive values")
 		}
 	}
 	if math.Abs(arm) > 1.00001 {
-		return Displacement{}, fmt.Errorf("arm must be within -1 to 1: %g", arm)
+		return fmt.Errorf("arm must be within -1 to 1: %g", arm)
+	}
+	return nil
+}
+
+// Step advances by dt seconds and returns the 19-point displacement in meters.
+func (m *SwayModel) Step(dt float64, drive [9]float64, arm float64) (Displacement, error) {
+	if err := validateStepInput(dt, drive, arm); err != nil {
+		return Displacement{}, err
 	}
 
 	d := drive
@@ -705,19 +753,14 @@ func (m *SwayModel) Step(dt float64, drive [9]float64, arm float64) (Displacemen
 	histVec := m.hist.step(dt, d, p)
 	if m.Parts.History {
 		capMM := m.c.History.CapMM
-		for i := 0; i < 57; i++ {
-			v := dotSlice(m.c.History.Weights[i], histVec[:])
-			if v > capMM {
-				v = capMM
-			} else if v < -capMM {
-				v = -capMM
-			}
+		for i := range 57 {
+			v := min(max(dotSlice(m.c.History.Weights[i], histVec[:]), -capMM), capMM)
 			out[i] += 0.001 * v
 		}
 	}
 
 	var disp Displacement
-	for i := 0; i < NumPoints; i++ {
+	for i := range NumPoints {
 		disp[i] = Vec3{m.sign * out[3*i], out[3*i+1], out[3*i+2]}
 	}
 	return disp, nil
@@ -740,7 +783,7 @@ func (m *SwayModel) read(p float64) [57]float64 {
 	z := m.dyn.z
 	limit := m.c.Readout.BendLimit
 	var bent [5]float64
-	for i := 0; i < dof; i++ {
+	for i := range dof {
 		r := z[i] / limit
 		bent[i] = z[i] / math.Sqrt(1.0+r*r)
 	}
@@ -749,7 +792,7 @@ func (m *SwayModel) read(p float64) [57]float64 {
 	copy(fBuf[0:5], z[:])
 	fBuf[5] = p
 	idx := 6
-	for i := 0; i < dof; i++ {
+	for i := range dof {
 		for j := i; j < dof; j++ {
 			if m.Parts.Quad {
 				fBuf[idx] = bent[i] * bent[j]
@@ -762,13 +805,13 @@ func (m *SwayModel) read(p float64) [57]float64 {
 		fBuf[21] = p * math.Abs(p)
 		fBuf[22] = p * p
 		if m.Parts.Velocity {
-			for i := 0; i < dof; i++ {
+			for i := range dof {
 				r := m.dyn.v[i] / 0.9
 				fBuf[23+i] = m.dyn.v[i] / math.Sqrt(1.0+r*r)
 			}
 		}
 		if m.Parts.Force {
-			for i := 0; i < 3; i++ {
+			for i := range 3 {
 				r := m.force[i] / 23.0
 				fBuf[28+i] = m.force[i] / math.Sqrt(1.0+r*r)
 			}
@@ -778,10 +821,10 @@ func (m *SwayModel) read(p float64) [57]float64 {
 	f := fBuf[:nFeat]
 
 	var out [57]float64
-	for i := 0; i < NumPoints; i++ {
+	for i := range NumPoints {
 		pt := m.points[i]
 		var d [3]float64
-		for axis := 0; axis < 3; axis++ {
+		for axis := range 3 {
 			d[axis] = dotSlice(f, pt.Weights[axis])
 		}
 		size := math.Sqrt(d[0]*d[0] + d[1]*d[1] + d[2]*d[2])

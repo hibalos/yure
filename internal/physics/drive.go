@@ -5,18 +5,12 @@ import (
 	"math"
 )
 
+// ArmSwingDeg is the full-scale left-right arm angle difference (degrees).
 const ArmSwingDeg = 62.0
 
 // ArmSwing maps left and right upper-arm angles (degrees, forward = +) to [-1, 1].
 func ArmSwing(leftDeg, rightDeg float64) float64 {
-	v := (leftDeg - rightDeg) / ArmSwingDeg
-	if v > 1.0 {
-		return 1.0
-	}
-	if v < -1.0 {
-		return -1.0
-	}
-	return v
+	return min(max((leftDeg-rightDeg)/ArmSwingDeg, -1.0), 1.0)
 }
 
 // DriveFromPoses converts world thorax positions (m, y up) and 3x3 rotation matrices
@@ -44,48 +38,21 @@ func DriveFromPoses(positions [][3]float64, rotations [][3][3]float64, fps float
 
 	h := 1.0 / fps
 	var acc [3][]float64
-	for axis := 0; axis < 3; axis++ {
+	for axis := range 3 {
 		col := make([]float64, n)
-		for i := 0; i < n; i++ {
-			col[i] = positions[i][axis]
+		for i, p := range positions {
+			col[i] = p[axis]
 		}
 		acc[axis] = splineSecondDerivative(col, h)
 	}
 
-	turn := make([][3]float64, n-1)
-	for i := 0; i < n-1; i++ {
-		rv := rotationVector(relativeRot(rotations[i], rotations[i+1]))
-		turn[i] = [3]float64{rv[0] / h, rv[1] / h, rv[2] / h}
-	}
-
-	omega := make([][3]float64, n)
-	omega[0] = turn[0]
-	for i := 1; i < n-1; i++ {
-		omega[i] = [3]float64{
-			0.5 * (turn[i-1][0] + turn[i][0]),
-			0.5 * (turn[i-1][1] + turn[i][1]),
-			0.5 * (turn[i-1][2] + turn[i][2]),
-		}
-	}
-	omega[n-1] = turn[n-2]
-
-	alpha := make([][3]float64, n)
-	for i := 1; i < n-1; i++ {
-		alpha[i] = [3]float64{
-			(turn[i][0] - turn[i-1][0]) / h,
-			(turn[i][1] - turn[i-1][1]) / h,
-			(turn[i][2] - turn[i-1][2]) / h,
-		}
-	}
-	alpha[0] = alpha[1]
-	alpha[n-1] = alpha[n-2]
+	omega, alpha := angularMotion(rotations, h)
 
 	out := make([][9]float64, n)
-	for i := 0; i < n; i++ {
+	for i, r := range rotations {
 		world := [3]float64{-acc[0][i], -acc[1][i] - Gravity, -acc[2][i]}
-		r := rotations[i]
 		var f [3]float64
-		for col := 0; col < 3; col++ {
+		for col := range 3 {
 			f[col] = r[0][col]*world[0] + r[1][col]*world[1] + r[2][col]*world[2]
 		}
 		out[i] = [9]float64{
@@ -97,10 +64,42 @@ func DriveFromPoses(positions [][3]float64, rotations [][3][3]float64, fps float
 	return out, nil
 }
 
+func angularMotion(rotations [][3][3]float64, h float64) (omega, alpha [][3]float64) {
+	n := len(rotations)
+	turn := make([][3]float64, n-1)
+	for i := range n - 1 {
+		rv := rotationVector(relativeRot(rotations[i], rotations[i+1]))
+		turn[i] = [3]float64{rv[0] / h, rv[1] / h, rv[2] / h}
+	}
+
+	omega = make([][3]float64, n)
+	omega[0] = turn[0]
+	for i := 1; i < n-1; i++ {
+		omega[i] = [3]float64{
+			0.5 * (turn[i-1][0] + turn[i][0]),
+			0.5 * (turn[i-1][1] + turn[i][1]),
+			0.5 * (turn[i-1][2] + turn[i][2]),
+		}
+	}
+	omega[n-1] = turn[n-2]
+
+	alpha = make([][3]float64, n)
+	for i := 1; i < n-1; i++ {
+		alpha[i] = [3]float64{
+			(turn[i][0] - turn[i-1][0]) / h,
+			(turn[i][1] - turn[i-1][1]) / h,
+			(turn[i][2] - turn[i-1][2]) / h,
+		}
+	}
+	alpha[0] = alpha[1]
+	alpha[n-1] = alpha[n-2]
+	return omega, alpha
+}
+
 func relativeRot(a, b [3][3]float64) [3][3]float64 {
 	var r [3][3]float64
-	for i := 0; i < 3; i++ {
-		for j := 0; j < 3; j++ {
+	for i := range 3 {
+		for j := range 3 {
 			r[i][j] = a[0][i]*b[0][j] + a[1][i]*b[1][j] + a[2][i]*b[2][j]
 		}
 	}

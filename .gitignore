@@ -1,3 +1,9 @@
 /yure
 /exports/
 .DS_Store
+
+# Agent skills (local-only, do not commit)
+.agents/
+.claude/
+skills-lock.json
+

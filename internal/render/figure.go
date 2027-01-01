@@ -3,21 +3,22 @@ package render
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/hibalos/yure/internal/physics"
 )
 
-// ViewPlane selects which 2D projection is plotted in 3-column comparison views.
-type ViewPlane string
+// FigureOptions configures a 3-column scientific comparison figure.
+type FigureOptions struct {
+	View     ViewSpec
+	Cursor   int  // < 0 for static strobe/full-cycle; >= 0 for live frame
+	ColW     int  // character columns per panel (defaults to 24)
+	ColH     int  // character rows per panel (defaults to 12)
+	UseColor bool // emit ANSI 256-color escapes
+}
 
-const (
-	PlaneFront ViewPlane = "front" // X-Y
-	PlaneSide  ViewPlane = "side"  // Z-Y
-	PlanePhase ViewPlane = "phase" // Y vs Vy
-)
-
-func extractSeries(tr *physics.Trace, plane ViewPlane, useFEM bool) [][2]float64 {
+func extractOrbitSeries(tr *physics.Trace, plane ViewPlane, useFEM bool) [][2]float64 {
 	if useFEM {
 		if len(tr.FEMMM) == 0 {
 			return nil
@@ -29,17 +30,11 @@ func extractSeries(tr *physics.Trace, plane ViewPlane, useFEM bool) [][2]float64
 			case PlaneSide:
 				out[i] = [2]float64{tip[2], tip[1]}
 			case PlanePhase:
-				prev := i - 1
-				if prev < 0 {
-					prev = 0
-				}
-				next := i + 1
-				if next >= len(tr.FEMMM) {
-					next = len(tr.FEMMM) - 1
-				}
+				prev := max(0, i-1)
+				next := min(len(tr.FEMMM)-1, i+1)
 				vy := (tr.FEMMM[next][physics.TipIndex][1] - tr.FEMMM[prev][physics.TipIndex][1]) / (float64(next-prev) * tr.DT)
-				out[i] = [2]float64{tip[1], vy / 10.0} // scale Vy so aspect fits nicely
-			default:
+				out[i] = [2]float64{tip[1], vy / 10.0}
+			case PlaneFront:
 				out[i] = [2]float64{tip[0], tip[1]}
 			}
 		}
@@ -54,22 +49,31 @@ func extractSeries(tr *physics.Trace, plane ViewPlane, useFEM bool) [][2]float64
 			out[i] = [2]float64{tip[2], tip[1]}
 		case PlanePhase:
 			out[i] = [2]float64{tip[1], fr.VelYMM / 10.0}
-		default:
+		case PlaneFront:
 			out[i] = [2]float64{tip[0], tip[1]}
 		}
 	}
 	return out
 }
 
-func planeLabel(plane ViewPlane) string {
-	switch plane {
-	case PlaneSide:
-		return "SIDE z-y (anterior-up)"
-	case PlanePhase:
-		return "PHASE y-vy (mm vs cm/s)"
-	default:
-		return "FRONT x-y (left-up)"
+func orbitCanvases(active, twin *physics.Trace, opts FigureOptions) (cvFEM, cvAct, cvTwin *BrailleCanvas, vp Viewport) {
+	femPts := extractOrbitSeries(active, opts.View.Plane, true)
+	actPts := extractOrbitSeries(active, opts.View.Plane, false)
+	twinPts := extractOrbitSeries(twin, opts.View.Plane, false)
+
+	vp = FitUniformViewport(opts.ColW, opts.ColH, femPts, actPts, twinPts)
+	cvFEM = NewBrailleCanvas(opts.ColW, opts.ColH)
+	cvAct = NewBrailleCanvas(opts.ColW, opts.ColH)
+	cvTwin = NewBrailleCanvas(opts.ColW, opts.ColH)
+	vp.DrawAxes(cvFEM)
+	vp.DrawAxes(cvAct)
+	vp.DrawAxes(cvTwin)
+	if len(femPts) > 0 {
+		vp.DrawTrajectory(cvFEM, femPts, ColorGreen, opts.Cursor)
 	}
+	vp.DrawTrajectory(cvAct, actPts, ColorCyan, opts.Cursor)
+	vp.DrawTrajectory(cvTwin, twinPts, ColorAmber, opts.Cursor)
+	return cvFEM, cvAct, cvTwin, vp
 }
 
 func evidenceBadge(ev physics.EvidenceLevel, useColor bool) string {
@@ -78,79 +82,92 @@ func evidenceBadge(ev physics.EvidenceLevel, useColor bool) string {
 		return colorWrap(ColorGreen, "[FEM]", useColor)
 	case physics.EvidenceDoubtful:
 		return colorWrap(ColorRed, "[DOUBTFUL]", useColor)
+	case physics.EvidenceModel:
+		return colorWrap(ColorAmber, "[MODEL]", useColor)
 	default:
 		return colorWrap(ColorAmber, "[MODEL]", useColor)
 	}
 }
 
-// RenderFig3Col renders the flagship 3-column comparison: FEM reference | Active Model | Linear Twin
+func normalizeFigureOptions(opts FigureOptions) FigureOptions {
+	if opts.ColW <= 0 {
+		opts.ColW = 24
+	}
+	if opts.ColH <= 0 {
+		opts.ColH = 12
+	}
+	if opts.View.Mode == "" {
+		opts.View = DefaultView()
+	}
+	if opts.View.Mode == ViewOrbit && opts.View.Plane == "" {
+		opts.View.Plane = PlaneFront
+	}
+	return opts
+}
+
+// Figure renders the 3-column comparison: FEM reference | Active Model | Linear Twin
 // with fixed mm/dot 1:1 scale, N3 y waveform, and top active strap tension strips.
-func RenderFig3Col(active, twin *physics.Trace, plane ViewPlane, cursor int, colW, colH int, useColor bool) string {
-	if colW <= 0 {
-		colW = 24
+func Figure(active, twin *physics.Trace, opts FigureOptions) string {
+	opts = normalizeFigureOptions(opts)
+
+	var cvFEM, cvAct, cvTwin *BrailleCanvas
+	var vp Viewport
+	switch opts.View.Mode {
+	case ViewMesh:
+		cvFEM, cvAct, cvTwin, vp = meshCanvases(active, twin, opts)
+	case ViewOrbit:
+		cvFEM, cvAct, cvTwin, vp = orbitCanvases(active, twin, opts)
+	case ViewProfile:
+		cvFEM, cvAct, cvTwin, vp = profileCanvases(active, twin, opts)
+	default:
+		cvFEM, cvAct, cvTwin, vp = profileCanvases(active, twin, opts)
 	}
-	if colH <= 0 {
-		colH = 11
-	}
 
-	femPts := extractSeries(active, plane, true)
-	actPts := extractSeries(active, plane, false)
-	twinPts := extractSeries(twin, plane, false)
-
-	vp := FitUniformViewport(colW, colH, femPts, actPts, twinPts)
-
-	cvFEM := NewBrailleCanvas(colW, colH)
-	cvAct := NewBrailleCanvas(colW, colH)
-	cvTwin := NewBrailleCanvas(colW, colH)
-	vp.DrawAxes(cvFEM)
-	vp.DrawAxes(cvAct)
-	vp.DrawAxes(cvTwin)
-	if len(femPts) > 0 {
-		vp.DrawTrajectory(cvFEM, femPts, ColorGreen, cursor)
-	}
-	vp.DrawTrajectory(cvAct, actPts, ColorCyan, cursor)
-	vp.DrawTrajectory(cvTwin, twinPts, ColorAmber, cursor)
-
-	lFEM := cvFEM.RenderLines(useColor)
-	lAct := cvAct.RenderLines(useColor)
-	lTwin := cvTwin.RenderLines(useColor)
+	lFEM := cvFEM.RenderLines(opts.UseColor)
+	lAct := cvAct.RenderLines(opts.UseColor)
+	lTwin := cvTwin.RenderLines(opts.UseColor)
 
 	var sb strings.Builder
-	sep := strings.Repeat("─", colW*3+6)
+	sep := strings.Repeat("─", opts.ColW*3+6)
+	writeFigureHeader(&sb, active, opts, vp.MMPerDot, sep)
 
-	// Header
-	tStr := "full-cycle"
-	if cursor >= 0 && cursor < len(active.Frames) {
-		tStr = fmt.Sprintf("t=%.3fs (%d/%d)", active.Frames[cursor].TimeSec, cursor+1, len(active.Frames))
-	}
-	fmt.Fprintf(&sb, "yure  LAB  %s mL / %s / %s  %s  %s\n",
-		physics.FormatVolume(active.VolumeML), active.Condition, active.Motion,
-		evidenceBadge(active.Evidence, useColor), tStr)
-	fmt.Fprintf(&sb, "%s  |  scale: %.2f mm/dot (1:1 fixed)\n", planeLabel(plane), vp.MMPerDot)
-	sb.WriteString(sep + "\n")
-
-	// Column headers
 	h1 := "FEM REFERENCE"
-	if len(femPts) == 0 {
+	if len(active.FEMMM) == 0 {
 		h1 = "FEM (n/a for combo)"
 	}
-	h2 := "NATUPY (ACTIVE)"
-	h3 := "LINEAR TWIN (NO STRAP)"
-	fmt.Fprintf(&sb, "%-*s   %-*s   %-*s\n", colW, h1, colW, h2, colW, h3)
+	fmt.Fprintf(&sb, "%-*s   %-*s   %-*s\n", opts.ColW, h1, opts.ColW, "NATUPY (ACTIVE)", opts.ColW, "LINEAR TWIN (NO STRAP)")
 
-	for r := 0; r < colH; r++ {
+	for r := range opts.ColH {
 		fmt.Fprintf(&sb, "%s   %s   %s\n", lFEM[r], lAct[r], lTwin[r])
 	}
 
-	// Metrics row
+	writeFigureMetrics(&sb, active, twin, opts.ColW, sep)
+	writeStrapStrips(&sb, active, opts.ColW*3-2, opts.Cursor, opts.UseColor)
+	return sb.String()
+}
+
+func writeFigureHeader(sb *strings.Builder, active *physics.Trace, opts FigureOptions, mmPerDot float64, sep string) {
+	tStr := "full-cycle"
+	if opts.Cursor < 0 && (opts.View.Mode == ViewProfile || opts.View.Mode == ViewMesh) {
+		tStr = "strobe MAX/MIN"
+	} else if opts.Cursor >= 0 && opts.Cursor < len(active.Frames) {
+		tStr = fmt.Sprintf("t=%.3fs (%d/%d)", active.Frames[opts.Cursor].TimeSec, opts.Cursor+1, len(active.Frames))
+	}
+	fmt.Fprintf(sb, "yure  LAB  %s mL / %s / %s  %s  %s\n",
+		physics.FormatVolume(active.VolumeML), active.Condition, active.Motion,
+		evidenceBadge(active.Evidence, opts.UseColor), tStr)
+	fmt.Fprintf(sb, "%s  |  scale: %.2f mm/dot (1:1 fixed)\n", opts.View.Subtitle(opts.Cursor < 0), mmPerDot)
+	sb.WriteString(sep + "\n")
+}
+
+func writeFigureMetrics(sb *strings.Builder, active, twin *physics.Trace, colW int, sep string) {
 	fMax, fMin, _, hasFEM := active.FEMTipRangeMM()
 	aMax, aMin, _ := active.TipRangeMM()
 	tMax, tMin, _ := twin.TipRangeMM()
 	aRMSE, hasARMSE := active.RMSE19MM()
 	tRMSE, hasTRMSE := twin.RMSE19MM()
 
-	m1 := "n/a"
-	r1 := "n/a"
+	m1, r1 := "n/a", "n/a"
 	if hasFEM {
 		m1 = fmt.Sprintf("%+.0f / %+.0f mm", fMax, fMin)
 		r1 = "reference"
@@ -165,41 +182,35 @@ func RenderFig3Col(active, twin *physics.Trace, plane ViewPlane, cursor int, col
 	if hasTRMSE {
 		r3 = fmt.Sprintf("%.2f mm (AI %+.2f)", tRMSE, physics.AsymmetryIndex(tMax, tMin))
 	}
-	fmt.Fprintf(&sb, "N3 y   %-*s   %-*s   %-*s\n", colW-7, m1, colW, m2, colW, m3)
-	fmt.Fprintf(&sb, "RMSE   %-*s   %-*s   %-*s\n", colW-7, r1, colW, r2, colW, r3)
+	fmt.Fprintf(sb, "N3 y   %-*s   %-*s   %-*s\n", colW-7, m1, colW, m2, colW, m3)
+	fmt.Fprintf(sb, "RMSE   %-*s   %-*s   %-*s\n", colW-7, r1, colW, r2, colW, r3)
 	sb.WriteString(sep + "\n")
+}
 
-	// Time-aligned N3.y sparkline and top active straps
-	stripW := colW*3 - 2
+func writeStrapStrips(sb *strings.Builder, active *physics.Trace, stripW, cursor int, useColor bool) {
 	yVals := make([]float64, len(active.Frames))
 	for i, fr := range active.Frames {
 		yVals[i] = fr.DispMM[physics.TipIndex][1]
 	}
-	fmt.Fprintf(&sb, "N3 y   %s\n", Sparkline(yVals, stripW, cursor, useColor))
+	fmt.Fprintf(sb, "N3 y   %s\n", Sparkline(yVals, stripW, cursor, useColor))
 
 	topStraps, peaks := active.TopActiveStraps(4)
-	globalMax := 0.0
-	for _, p := range peaks {
-		if p > globalMax {
-			globalMax = p
-		}
-	}
+	globalMax := slices.Max(peaks[:])
 	if len(topStraps) == 0 {
 		sb.WriteString("STRAPS (inactive: strap mode = " + active.Parts.Strap.String() + ")\n")
-	} else {
-		for _, sIdx := range topStraps {
-			sVals := make([]float64, len(active.Frames))
-			for i, fr := range active.Frames {
-				sVals[i] = fr.Straps[sIdx]
-			}
-			fmt.Fprintf(&sb, "S%02d    %s\n", sIdx+1, TensionStrip(sVals, globalMax, stripW, cursor, useColor))
-		}
+		return
 	}
-	return sb.String()
+	for _, sIdx := range topStraps {
+		sVals := make([]float64, len(active.Frames))
+		for i, fr := range active.Frames {
+			sVals[i] = fr.Straps[sIdx]
+		}
+		fmt.Fprintf(sb, "S%02d    %s\n", sIdx+1, TensionStrip(sVals, globalMax, stripW, cursor, useColor))
+	}
 }
 
-// RenderFold renders the half-cycle overlay (upward vs mirrored downward) to expose asymmetry directly.
-func RenderFold(res *physics.FoldResult, cols, rows int, useColor bool) string {
+// Fold renders the half-cycle overlay (upward vs mirrored downward) to expose asymmetry directly.
+func Fold(res *physics.FoldResult, cols, rows int, useColor bool) string {
 	if cols <= 0 {
 		cols = 58
 	}
@@ -208,12 +219,7 @@ func RenderFold(res *physics.FoldResult, cols, rows int, useColor bool) string {
 	}
 	maxVal := 1.0
 	for i := range res.UpMM {
-		if math.Abs(res.UpMM[i]) > maxVal {
-			maxVal = math.Abs(res.UpMM[i])
-		}
-		if math.Abs(res.DownMirror[i]) > maxVal {
-			maxVal = math.Abs(res.DownMirror[i])
-		}
+		maxVal = max(maxVal, math.Abs(res.UpMM[i]), math.Abs(res.DownMirror[i]))
 	}
 	maxVal *= 1.1
 
@@ -225,7 +231,6 @@ func RenderFold(res *physics.FoldResult, cols, rows int, useColor bool) string {
 		y := int(math.Round(1 + (1.0-mm/maxVal)*hDots))
 		return x, y
 	}
-	// Baseline y=0
 	_, y0 := toXY(0, 0)
 	for x := 0; x < cv.WidthDots(); x += 3 {
 		cv.SetDot(x, y0, ColorGrid, 1)
@@ -259,7 +264,7 @@ func RenderFold(res *physics.FoldResult, cols, rows int, useColor bool) string {
 	}
 	sb.WriteString("      └" + strings.Repeat("─", cols) + "\n")
 	fmt.Fprintf(&sb, "        0 deg%*s90 deg%*s180 deg\n\n", cols/2-10, "", cols/2-11, "")
-	fmt.Fprintf(&sb, "  Model        Upper [mm]   Lower [mm]   AI = (U-D)/(U+D)   Mean Gap\n")
+	sb.WriteString("  Model        Upper [mm]   Lower [mm]   AI = (U-D)/(U+D)   Mean Gap\n")
 	fmt.Fprintf(&sb, "  NatuPy       %+8.2f     %+8.2f     %+8.3f           %.2f mm\n",
 		res.MaxUpMM, -res.MaxDownMM, res.AI, res.MeanGapMM)
 	fmt.Fprintf(&sb, "  Linear Twin  %+8.2f     %+8.2f     %+8.3f\n",
@@ -267,14 +272,30 @@ func RenderFold(res *physics.FoldResult, cols, rows int, useColor bool) string {
 	return sb.String()
 }
 
-// RenderSweep renders the 2D (amplitude x frequency) nonlinear resonance heatmap with peak ridge markers.
-func RenderSweep(sm *physics.SweepMap, useColor bool) string {
+func sweepCellText(norm float64, isRidge, useColor bool) string {
+	if isRidge {
+		return colorWrap(ColorWhite, "★ ", useColor)
+	}
+	ch := string(densityChars[quantizeLevel(norm, len(densityChars))])
+	pair := ch + ch
+	switch {
+	case norm > 0.75:
+		return colorWrap(ColorRed, pair, useColor)
+	case norm > 0.45:
+		return colorWrap(ColorAmber, pair, useColor)
+	case norm > 0.2:
+		return colorWrap(ColorCyan, pair, useColor)
+	default:
+		return colorWrap(ColorDim, pair, useColor)
+	}
+}
+
+// Sweep renders the 2D (amplitude x frequency) nonlinear resonance heatmap with peak ridge markers.
+func Sweep(sm *physics.SweepMap, useColor bool) string {
 	maxGain := 0.0
 	for _, row := range sm.Grid {
 		for _, cell := range row {
-			if cell.Gain > maxGain {
-				maxGain = cell.Gain
-			}
+			maxGain = max(maxGain, cell.Gain)
 		}
 	}
 	if maxGain < 1e-9 {
@@ -288,35 +309,11 @@ func RenderSweep(sm *physics.SweepMap, useColor bool) string {
 		colorWrap(ColorWhite, "★", useColor))
 	sb.WriteString(strings.Repeat("─", len(sm.Freqs)*2+28) + "\n")
 
-	// Render highest amplitude at top
-	for ai := len(sm.Amps) - 1; ai >= 0; ai-- {
-		amp := sm.Amps[ai]
+	for ai, amp := range slices.Backward(sm.Amps) {
 		ridgeFi := sm.RidgeIdx[ai]
 		fmt.Fprintf(&sb, "%5.1f m/s² │ ", amp)
 		for fi, cell := range sm.Grid[ai] {
-			norm := cell.Gain / maxGain
-			level := int(math.Round(norm * float64(len(densityChars)-1)))
-			if level < 0 {
-				level = 0
-			}
-			if level >= len(densityChars) {
-				level = len(densityChars) - 1
-			}
-			if fi == ridgeFi {
-				sb.WriteString(colorWrap(ColorWhite, "★ ", useColor))
-			} else {
-				ch := string(densityChars[level]) + string(densityChars[level])
-				switch {
-				case norm > 0.75:
-					sb.WriteString(colorWrap(ColorRed, ch, useColor))
-				case norm > 0.45:
-					sb.WriteString(colorWrap(ColorAmber, ch, useColor))
-				case norm > 0.2:
-					sb.WriteString(colorWrap(ColorCyan, ch, useColor))
-				default:
-					sb.WriteString(colorWrap(ColorDim, ch, useColor))
-				}
-			}
+			sb.WriteString(sweepCellText(cell.Gain/maxGain, fi == ridgeFi, useColor))
 		}
 		peak := sm.Grid[ai][ridgeFi]
 		fmt.Fprintf(&sb, " │ peak %4.2fHz  gain %5.1f  AI %+.2f\n", peak.FreqHz, peak.Gain, peak.AI)
@@ -332,8 +329,8 @@ func RenderSweep(sm *physics.SweepMap, useColor bool) string {
 	return sb.String()
 }
 
-// RenderPointMap19 displays the 2-5-5-5-2 surface layout with per-point vertical displacement (mm).
-func RenderPointMap19(fr physics.FrameData, useColor bool) string {
+// PointMap19 displays the 2-5-5-5-2 surface layout with per-point vertical displacement (mm).
+func PointMap19(fr physics.FrameData, useColor bool) string {
 	rows := [][]int{
 		{0, 1},
 		{2, 3, 4, 5, 6},
@@ -350,12 +347,13 @@ func RenderPointMap19(fr physics.FrameData, useColor bool) string {
 		for _, idx := range r {
 			dy := fr.DispMM[idx][1]
 			cell := fmt.Sprintf("%+6.1f", dy)
-			var col ColorCode = ColorDim
-			if dy > 15 {
+			col := ColorDim
+			switch {
+			case dy > 15:
 				col = ColorCyan
-			} else if dy < -10 {
+			case dy < -10:
 				col = ColorAmber
-			} else if math.Abs(dy) > 3 {
+			case math.Abs(dy) > 3:
 				col = ColorWhite
 			}
 			sb.WriteString(colorWrap(col, cell, useColor))

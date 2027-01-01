@@ -1,6 +1,8 @@
+// Package recipe exports reproducible experiment TOML configs and Markdown reports.
 package recipe
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,11 +21,21 @@ type Experiment struct {
 	Softness  float64
 	Damping   float64
 	Parts     physics.PartsConfig
+	View      render.ViewMode
 	Plane     render.ViewPlane
+}
+
+func (e Experiment) viewSpec() render.ViewSpec {
+	def := render.DefaultView()
+	return render.ViewSpec{
+		Mode:  cmp.Or(e.View, def.Mode),
+		Plane: cmp.Or(e.Plane, def.Plane),
+	}
 }
 
 // WriteTOML saves a human-readable, reproducible experiment.toml file.
 func (e Experiment) WriteTOML(path string) error {
+	spec := e.viewSpec()
 	content := fmt.Sprintf(`[experiment]
 name = %q
 created_at = %q
@@ -38,6 +50,7 @@ damping = %.3f
 
 [motion]
 preset = %q
+view = %q
 plane = %q
 
 [parts]
@@ -55,7 +68,8 @@ readout400 = %t
 		e.Softness,
 		e.Damping,
 		string(e.Motion),
-		string(e.Plane),
+		string(spec.Mode),
+		string(spec.Plane),
 		e.Parts.Strap.String(),
 		e.Parts.Quad,
 		e.Parts.Velocity,
@@ -63,12 +77,12 @@ readout400 = %t
 		e.Parts.History,
 		e.Parts.Readout400,
 	)
-	return os.WriteFile(path, []byte(content), 0o644)
+	return os.WriteFile(path, []byte(content), 0o600)
 }
 
 // ExportBundle writes both experiment.toml and a Markdown report with the monochrome ASCII figure.
 func ExportBundle(dir string, exp Experiment, active, twin *physics.Trace, cursor int) (tomlPath, mdPath string, err error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", "", err
 	}
 	stamp := time.Now().Format("20060102-150405")
@@ -80,7 +94,14 @@ func ExportBundle(dir string, exp Experiment, active, twin *physics.Trace, curso
 		return "", "", err
 	}
 
-	fig := render.RenderFig3Col(active, twin, exp.Plane, cursor, 24, 11, false)
+	spec := exp.viewSpec()
+	fig := render.Figure(active, twin, render.FigureOptions{
+		View:     spec,
+		Cursor:   cursor,
+		ColW:     24,
+		ColH:     12,
+		UseColor: false,
+	})
 	aMax, aMin, aPtP := active.TipRangeMM()
 	tMax, tMin, tPtP := twin.TipRangeMM()
 	aRMSE, hasARMSE := active.RMSE19MM()
@@ -100,7 +121,7 @@ func ExportBundle(dir string, exp Experiment, active, twin *physics.Trace, curso
 - **Evidence Level:** `+"`%s`"+` (Note: NatuPy is calibrated against FEM simulations, not direct human measurements.)
 - **Model:** %s mL / %s / motion=%s / softness=%.2f / damping=%.2f
 - **Parts:** strap=%s, quad=%t, velocity=%t, force=%t, history=%t
-- **Reproduce:** `+"`yure fig --adult --volume %s --condition %s --motion %s --plane %s`"+`
+- **Reproduce:** `+"`yure fig --adult --volume %s --condition %s --motion %s --view %s --plane %s`"+`
 
 ## Metrics (Tip N3 vertical y & 19-point RMSE)
 
@@ -116,13 +137,13 @@ func ExportBundle(dir string, exp Experiment, active, twin *physics.Trace, curso
 		active.Evidence,
 		physics.FormatVolume(exp.VolumeML), exp.Condition, exp.Motion, exp.Softness, exp.Damping,
 		exp.Parts.Strap.String(), exp.Parts.Quad, exp.Parts.Velocity, exp.Parts.Force, exp.Parts.History,
-		physics.FormatVolume(exp.VolumeML), exp.Condition, exp.Motion, exp.Plane,
+		physics.FormatVolume(exp.VolumeML), exp.Condition, exp.Motion, spec.Mode, spec.Plane,
 		exp.Parts.Strap.String(), aMax, aMin, aPtP, physics.AsymmetryIndex(aMax, aMin), rmseActiveStr,
 		tMax, tMin, tPtP, physics.AsymmetryIndex(tMax, tMin), rmseTwinStr,
 		fig,
 	)
 
-	if err := os.WriteFile(mdPath, []byte(md), 0o644); err != nil {
+	if err := os.WriteFile(mdPath, []byte(md), 0o600); err != nil {
 		return "", "", err
 	}
 	return tomlPath, mdPath, nil
