@@ -8,9 +8,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
 	"os"
+	"os/signal"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/hibalos/yure/internal/ai"
@@ -26,11 +31,12 @@ func usage(w io.Writer) {
 
 	Usage:
   yure fig    --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--lens ablation|garment|fps|physbone]
-  yure lab    --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--llm-url http://127.0.0.1:8080]
-  yure fold   --adult [--volume 400] [--condition none] [--axis y] [--freq 2.7] [--amp 20]
-  yure sweep  --adult [--volume 743.54] [--condition none] [--axis y] [--compare bra|sports|bikini] [--axes x,y,z] [--freqs 1:5.5:0.25] [--amps 1,5,10,20]
+  yure lab     --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm]
+  yure fold    --adult [--volume 400] [--condition none] [--axis y] [--freq 2.7] [--amp 20]
+  yure sweep   --adult [--volume 743.54] [--condition none] [--axis y] [--compare bra|sports|bikini] [--axes x,y,z] [--freqs 1:5.5:0.25] [--amps 1,5,10,20]
   yure doctor  <motion.csv>
-  yure ask     --adult [--lens ablation|garment|fps|physbone] [--llm-url http://127.0.0.1:8080] "<question>"
+  yure ask     --adult [--lens ablation|garment|fps|physbone] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm] "<question>"
+  yure model   status|path|pull [--url <url>] [--out <path>] [--model <path>]
   yure dataset --adult [-o train/data] [--seed 42]
 
 Notes:
@@ -43,10 +49,17 @@ Notes:
 }
 
 func main() {
-	if err := run(context.Background(), os.Args[1:], os.Stdout, os.Stderr, !render.NoColor()); err != nil {
+	os.Exit(mainCode())
+}
+
+func mainCode() int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr, !render.NoColor()); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func run(ctx context.Context, argv []string, stdout, stderr io.Writer, useColor bool) error {
@@ -61,7 +74,7 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer, useColor 
 	case "fig":
 		return runFig(args, stdout, stderr, useColor)
 	case "lab":
-		return runLab(args, stderr)
+		return runLab(ctx, args, stderr)
 	case "fold":
 		return runFold(args, stdout, stderr, useColor)
 	case "sweep":
@@ -70,6 +83,8 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer, useColor 
 		return runDoctor(args, stdout, stderr)
 	case "ask":
 		return runAsk(ctx, args, stdout, stderr, useColor)
+	case "model":
+		return runModel(ctx, args, stdout, stderr)
 	case "dataset":
 		return runDataset(args, stdout, stderr)
 	case "-h", "--help", "help":
@@ -183,7 +198,7 @@ func renderFigLens(vol float64, cond string, motion physics.MotionPreset, adult 
 	}
 }
 
-func runLab(args []string, stderr io.Writer) error {
+func runLab(ctx context.Context, args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("lab", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
@@ -193,6 +208,8 @@ func runLab(args []string, stderr io.Writer) error {
 	viewFlag := fs.String("view", string(render.ViewProfile), "view mode (profile|mesh|orbit)")
 	planeFlag := fs.String("plane", "", "projection plane (side|front|phase)")
 	llmURL := fs.String("llm-url", "", "local llama-server base URL (default http://127.0.0.1:8080)")
+	modelPath := fs.String("model", "", "explicit local edama-yure GGUF model path")
+	noAutoLLM := fs.Bool("no-auto-llm", false, "disable automatic llama-server sidecar startup")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -219,7 +236,27 @@ func runLab(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return tui.RunLabWithLLM(v, c, motion, spec, ai.NewClient(*llmURL))
+	client, cleanup, note, err := ai.EnsureClient(ctx, ai.AutoClientOptions{
+		LLMURL:    *llmURL,
+		ModelPath: *modelPath,
+		NoAutoLLM: *noAutoLLM,
+	})
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	initStatus := strings.TrimPrefix(note, "[yure] ")
+	if initStatus == "" && !*noAutoLLM && client.Healthy(ctx) {
+		initStatus = "LLM connected (" + client.BaseURL + ")"
+	}
+	return tui.RunLabWithOptions(ctx, tui.LabOptions{
+		VolumeML:      v,
+		Condition:     c,
+		Motion:        motion,
+		View:          spec,
+		LLM:           client,
+		InitialStatus: initStatus,
+	})
 }
 
 func runFold(args []string, stdout, stderr io.Writer, useColor bool) error {
@@ -403,6 +440,15 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+func isAskValueFlag(arg string) bool {
+	switch arg {
+	case "-llm-url", "--llm-url", "-lens", "--lens", "-model", "--model":
+		return true
+	default:
+		return false
+	}
+}
+
 func reorderAskArgs(args []string) []string {
 	var flags, positional []string
 	for i := 0; i < len(args); i++ {
@@ -413,7 +459,7 @@ func reorderAskArgs(args []string) []string {
 		}
 		if strings.HasPrefix(arg, "-") && arg != "-" {
 			flags = append(flags, arg)
-			if (arg == "-llm-url" || arg == "--llm-url" || arg == "-lens" || arg == "--lens") && i+1 < len(args) {
+			if isAskValueFlag(arg) && i+1 < len(args) {
 				i++
 				flags = append(flags, args[i])
 			}
@@ -430,6 +476,8 @@ func runAsk(ctx context.Context, args []string, stdout, stderr io.Writer, useCol
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
 	lens := fs.String("lens", "", "optional Compare3 lens override (ablation|garment|fps|physbone)")
 	llmURL := fs.String("llm-url", "", "local llama-server base URL (default http://127.0.0.1:8080)")
+	modelPath := fs.String("model", "", "explicit local edama-yure GGUF model path")
+	noAutoLLM := fs.Bool("no-auto-llm", false, "disable automatic llama-server sidecar startup")
 	if err := fs.Parse(reorderAskArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -440,12 +488,160 @@ func runAsk(ctx context.Context, args []string, stdout, stderr io.Writer, useCol
 	if query == "" {
 		return errors.New("usage: yure ask --adult \"<question>\"")
 	}
-	client := ai.NewClient(*llmURL)
+	if !*adult {
+		return physics.ErrNotAdult
+	}
+	if *lens != "" {
+		if _, err := render.ParseLens(*lens); err != nil {
+			return err
+		}
+	}
+	client, cleanup, note, err := ai.EnsureClient(ctx, ai.AutoClientOptions{
+		LLMURL:    *llmURL,
+		ModelPath: *modelPath,
+		NoAutoLLM: *noAutoLLM,
+	})
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if note != "" {
+		_, _ = fmt.Fprintln(stderr, note)
+	}
 	out, err := client.AskWithLens(ctx, query, *lens, *adult, useColor)
 	if err != nil {
 		return err
 	}
 	_, err = fmt.Fprint(stdout, out)
+	return err
+}
+
+func inferGGUFName(srcURL string) string {
+	const fallbackName = "edama-yure-m20-v2.gguf"
+	parsed, err := url.Parse(srcURL)
+	if err != nil {
+		return fallbackName
+	}
+	base := path.Base(parsed.Path)
+	if base == "" || base == "/" || base == "." || !strings.HasSuffix(strings.ToLower(base), ".gguf") {
+		return fallbackName
+	}
+	return base
+}
+
+func modelUsage(w io.Writer) {
+	_, _ = fmt.Fprint(w, `Usage:
+  yure model status [--model <path>]
+  yure model path   [--model <path>]
+  yure model pull   [--url <url>] [--out <path>]
+`)
+}
+
+func runModel(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) < 1 {
+		modelUsage(stderr)
+		return errors.New("usage: yure model status|path|pull")
+	}
+	switch args[0] {
+	case "status":
+		return runModelStatus(args[1:], stdout, stderr)
+	case "path":
+		return runModelPath(args[1:], stdout, stderr)
+	case "pull":
+		return runModelPull(ctx, args[1:], stdout, stderr)
+	case "-h", "--help", "help":
+		modelUsage(stdout)
+		return nil
+	default:
+		modelUsage(stderr)
+		return fmt.Errorf("unknown model subcommand: %s", args[0])
+	}
+}
+
+func runModelStatus(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("model status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	modelFlag := fs.String("model", "", "explicit GGUF model path")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	cacheDir, cacheErr := ai.DefaultModelDir()
+	if cacheErr != nil {
+		cacheDir = "(error: " + cacheErr.Error() + ")"
+	}
+	modelLine := "(not found) — run `yure model pull --url <gguf-url>`"
+	if mp, err := ai.ResolveModelPath(*modelFlag); err == nil {
+		if info, statErr := os.Stat(mp); statErr == nil {
+			modelLine = fmt.Sprintf("%s (%.1f MiB)", mp, float64(info.Size())/(1024*1024))
+		} else {
+			modelLine = mp
+		}
+	}
+	serverLine := "(not found) — install llama.cpp"
+	if sp, err := ai.ResolveLlamaServer(""); err == nil {
+		serverLine = sp
+	}
+	_, err := fmt.Fprintf(stdout, "Model       : %s\nllama-server: %s\nCache dir   : %s\n", modelLine, serverLine, cacheDir)
+	return err
+}
+
+func runModelPath(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("model path", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	modelFlag := fs.String("model", "", "explicit GGUF model path")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	mp, err := ai.ResolveModelPath(*modelFlag)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, mp)
+	return err
+}
+
+func runModelPull(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("model pull", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	urlFlag := fs.String("url", "", "HTTP(S) URL to edama-yure GGUF (or set YURE_MODEL_URL)")
+	outFlag := fs.String("out", "", "destination path for downloaded GGUF")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	srcURL := strings.TrimSpace(*urlFlag)
+	if srcURL == "" {
+		srcURL = strings.TrimSpace(os.Getenv("YURE_MODEL_URL"))
+	}
+	if srcURL == "" {
+		_, _ = fmt.Fprintln(stderr, "Usage: yure model pull --url <https://.../edama-yure-m20-v2.gguf> [--out <path>]")
+		_, _ = fmt.Fprintln(stderr, "Or set YURE_MODEL_URL environment variable.")
+		return errors.New("missing model URL (--url or YURE_MODEL_URL)")
+	}
+	dstPath := strings.TrimSpace(*outFlag)
+	if dstPath == "" {
+		cacheDir, err := ai.DefaultModelDir()
+		if err != nil {
+			return err
+		}
+		dstPath = filepath.Join(cacheDir, inferGGUFName(srcURL))
+	}
+	if err := ai.PullModel(ctx, srcURL, dstPath, stderr); err != nil {
+		return err
+	}
+	info, err := os.Stat(dstPath) //nolint:gosec // user-specified output path for downloaded GGUF
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "Downloaded %s (%.1f MiB)\n", dstPath, float64(info.Size())/(1024*1024))
 	return err
 }
 

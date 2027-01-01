@@ -110,7 +110,7 @@ func validateEncyclopediaRecord(t *testing.T, r Record, seenTopics map[string]in
 	t.Helper()
 	usr := r.Messages[1].Content
 	asst := r.Messages[2].Content
-	if r.Messages[0].Content != ai.AskExplainSystemPrompt {
+	if r.Messages[0].Content != ai.EncyclopediaSystemPrompt {
 		t.Fatalf("encyclopedia %s unexpected system prompt", r.ID)
 	}
 	if !strings.Contains(usr, "知識:\n[") {
@@ -121,8 +121,29 @@ func validateEncyclopediaRecord(t *testing.T, r Record, seenTopics map[string]in
 		t.Fatalf("encyclopedia %s missing expected_keywords", r.ID)
 	}
 	for _, kw := range kws {
-		if !strings.Contains(asst, kw) {
+		if !strings.Contains(strings.ToLower(asst), strings.ToLower(kw)) {
 			t.Fatalf("encyclopedia %s missing expected keyword %q in %s", r.ID, kw, asst)
+		}
+	}
+	nouns, _ := r.Meta[metaExactNouns].([]string)
+	if len(nouns) == 0 {
+		t.Fatalf("encyclopedia %s missing exact_nouns", r.ID)
+	}
+	for _, n := range nouns {
+		if !strings.Contains(usr, n) {
+			t.Fatalf("encyclopedia %s exact_noun %q not present in user RAG prompt:\n%s", r.ID, n, usr)
+		}
+		if !strings.Contains(asst, n) {
+			t.Fatalf("encyclopedia %s exact_noun %q not present in answer:\n%s", r.ID, n, asst)
+		}
+	}
+	cavs, _ := r.Meta[metaExpectedCaveats].([]string)
+	if len(cavs) == 0 {
+		t.Fatalf("encyclopedia %s missing expected_caveats", r.ID)
+	}
+	for _, c := range cavs {
+		if !strings.Contains(asst, c) {
+			t.Fatalf("encyclopedia %s expected caveat %q not present in answer:\n%s", r.ID, c, asst)
 		}
 	}
 	topics, _ := r.Meta[metaTopics].([]string)
@@ -161,39 +182,58 @@ func validateTaskRecord(t *testing.T, r Record, seenEv, seenSub, seenTopics map[
 	}
 }
 
-func TestGenerateIntegrityAndCoverage(t *testing.T) {
-	t.Parallel()
-	res, err := Generate(Options{Seed: 42, Adult: true})
-	if err != nil {
+func assertLabExplainNoControl(t *testing.T, r Record) {
+	t.Helper()
+	var cmd ai.LabCommand
+	if err := json.Unmarshal([]byte(r.Messages[2].Content), &cmd); err != nil {
 		t.Fatal(err)
 	}
-
-	total := res.Manifest.Total
-	if total < 2500 || total > 4000 {
-		t.Fatalf("total=%d out of target [2500, 4000] (splits=%v tasks=%v)", total, res.Manifest.Splits, res.Manifest.Tasks)
+	if cmd.HasControl() {
+		t.Fatalf("lab_control explain record %s mutated controls: %+v", r.ID, cmd)
 	}
+}
 
-	all := make([]Record, 0, total)
-	all = append(all, res.Train...)
-	all = append(all, res.Eval...)
-	all = append(all, res.BlindTest...)
-	assertAllRecordsNFC(t, all)
-
-	// Zero duplicate (task, user) across all splits.
-	seen := make(map[dedupKey]string, len(all))
-	seenEv := map[string]int{}
-	seenSub := map[string]int{}
-	seenTopics := map[string]int{}
+func assertV2Distributions(t *testing.T, res *Result, all []Record) {
+	t.Helper()
+	askPlanTotal, askPlanExplain := 0, 0
+	labExplainCount, synthBlindCount := 0, 0
 	for _, r := range all {
-		k := dedupKey{task: r.Task, user: userContent(r)}
-		if prev, dup := seen[k]; dup {
-			t.Fatalf("duplicate (task, user) between %s and %s: task=%s user=%q", prev, r.ID, k.task, k.user)
+		switch r.Task {
+		case TaskAskPlan:
+			askPlanTotal++
+			if r.Meta["action"] == "explain" {
+				askPlanExplain++
+			}
+		case TaskLabControl:
+			if r.Meta["intent"] == ai.IntentExplain {
+				labExplainCount++
+				assertLabExplainNoControl(t, r)
+			}
+		case TaskEncyclopedia:
+			cat, _ := r.Meta[metaCategory].(string)
+			if r.Split == SplitBlindTest && strings.HasPrefix(cat, encCatSynthBase) {
+				synthBlindCount++
+			}
 		}
-		seen[k] = r.ID
-		validateTaskRecord(t, r, seenEv, seenSub, seenTopics)
 	}
+	encCount := res.Manifest.Tasks[TaskEncyclopedia]
+	if encCount < 900 || encCount > 1200 {
+		t.Fatalf("openoppai_encyclopedia count=%d out of [900, 1200]", encCount)
+	}
+	if synthBlindCount < 8 {
+		t.Fatalf("expected >=8 synthetic copy records in blind_test, got %d", synthBlindCount)
+	}
+	explainRatio := float64(askPlanExplain) / float64(max(1, askPlanTotal))
+	if explainRatio < 0.17 || explainRatio > 0.22 {
+		t.Fatalf("ask_plan explain ratio=%.3f (%d/%d) out of [0.17, 0.22]", explainRatio, askPlanExplain, askPlanTotal)
+	}
+	if labExplainCount < 150 {
+		t.Fatalf("lab_control explain count=%d < 150", labExplainCount)
+	}
+}
 
-	// Ensure every split contains every task.
+func assertAllSplitsAndTopics(t *testing.T, res *Result, seenEv, seenSub, seenTopics map[string]int) {
+	t.Helper()
 	for _, split := range []string{SplitTrain, SplitEval, SplitBlindTest} {
 		for _, task := range []string{TaskLabControl, TaskAskPlan, TaskGroundedExplain, TaskEncyclopedia} {
 			if res.Manifest.SplitTaskCounts[split][task] == 0 {
@@ -201,8 +241,6 @@ func TestGenerateIntegrityAndCoverage(t *testing.T) {
 			}
 		}
 	}
-
-	// Ensure all 4 EvidenceLevels and 4 grounded submodes appear.
 	for _, ev := range []physics.EvidenceLevel{
 		physics.EvidenceFEM,
 		physics.EvidenceModel,
@@ -218,17 +256,51 @@ func TestGenerateIntegrityAndCoverage(t *testing.T) {
 			t.Fatalf("missing grounded_explain submode %q (seen=%v)", sub, seenSub)
 		}
 	}
-
-	// Ensure all 11 required encyclopedia topics are covered.
 	wantTopics := []string{
-		"NatuPy", "NatuRust", "FORM-SoftBody", "openoppai", "symplect3d",
-		"ComfyUI-NatuPy", "yure", "Evolved Bra", "Tawawa Engine", "Scurr 2009", "Zhou 2012",
+		topicNatuPy, topicStrap, topicResonance, topicSpatial, topicBPM168,
+		topicNeDO, topicOpenOppaiNyx, topicGMstudent, topicEvolvedBra,
+		topicNatuRust, topicSymplect3d, topicOpenOppaiHon, topicFORM, topicComfyUI,
+		topicYure, topicRTX5080, topicEnginePorts, topicTawawa, topicOtherParts,
+		topicPhysBone, topicBraDirection, topicSilkMotion, topicSportsWeak, topicFPSOpen,
+		topicScurr, topicZhou,
 	}
 	for _, topic := range wantTopics {
 		if seenTopics[topic] == 0 {
 			t.Fatalf("missing encyclopedia topic %q (seen=%v)", topic, seenTopics)
 		}
 	}
+}
+
+func TestGenerateIntegrityAndCoverage(t *testing.T) {
+	t.Parallel()
+	res, err := Generate(Options{Seed: 42, Adult: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := res.Manifest.Total
+	if total < 3000 || total > 4800 {
+		t.Fatalf("total=%d out of target [3000, 4800] (splits=%v tasks=%v)", total, res.Manifest.Splits, res.Manifest.Tasks)
+	}
+	all := make([]Record, 0, total)
+	all = append(all, res.Train...)
+	all = append(all, res.Eval...)
+	all = append(all, res.BlindTest...)
+	assertAllRecordsNFC(t, all)
+
+	seen := make(map[dedupKey]string, len(all))
+	seenEv := map[string]int{}
+	seenSub := map[string]int{}
+	seenTopics := map[string]int{}
+	for _, r := range all {
+		k := dedupKey{task: r.Task, user: userContent(r)}
+		if prev, dup := seen[k]; dup {
+			t.Fatalf("duplicate (task, user) between %s and %s: task=%s user=%q", prev, r.ID, k.task, k.user)
+		}
+		seen[k] = r.ID
+		validateTaskRecord(t, r, seenEv, seenSub, seenTopics)
+	}
+	assertV2Distributions(t, res, all)
+	assertAllSplitsAndTopics(t, res, seenEv, seenSub, seenTopics)
 }
 
 func TestGenerateDeterminismAndWrite(t *testing.T) {

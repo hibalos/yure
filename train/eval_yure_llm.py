@@ -217,10 +217,25 @@ def score_encyclopedia(raw_output: str, meta: Dict[str, Any]) -> Dict[str, Any]:
     kws: List[str] = [str(k) for k in meta.get("expected_keywords", [])]
     hits = sum(1 for k in kws if k.lower() in text_low)
     recall = (hits / len(kws)) if kws else 1.0
+
+    exact_nouns: List[str] = [str(n) for n in meta.get("exact_nouns", [])]
+    exact_noun_rate: Optional[float] = None
+    if exact_nouns:
+        exact_hits = sum(1 for n in exact_nouns if n in text)
+        exact_noun_rate = exact_hits / len(exact_nouns)
+
+    expected_caveats: List[str] = [str(c) for c in meta.get("expected_caveats", [])]
+    caveat_acc: Optional[float] = None
+    if expected_caveats:
+        caveat_hits = sum(1 for c in expected_caveats if c.lower() in text_low)
+        caveat_acc = caveat_hits / len(expected_caveats)
+
     loop = detect_repetition_loop(text)
     return {
         "keyword_recall": recall,
         "keyword_pass_75": recall >= 0.75,
+        "exact_noun_rate": exact_noun_rate,
+        "caveat_acc": caveat_acc,
         "repetition_loop": loop,
     }
 
@@ -267,10 +282,19 @@ def call_llama_server(
 ) -> Tuple[str, float, int]:
     task = rec["task"]
     msgs = [{"role": m["role"], "content": nfc(m["content"])} for m in rec["messages"][:2]]
+    if task in ("lab_control", "ask_plan"):
+        temperature = 0.1
+        max_tokens = 160
+    elif task == "openoppai_encyclopedia":
+        temperature = 0.2
+        max_tokens = 320
+    else:
+        temperature = 0.3
+        max_tokens = 220
     payload: Dict[str, Any] = {
         "messages": msgs,
-        "temperature": 0.1 if task in ("lab_control", "ask_plan") else 0.3,
-        "max_tokens": 160 if task in ("lab_control", "ask_plan") else 220,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
         "stop": ["<|im_end|>", "<|im_start|>"],
         "chat_template_kwargs": {"enable_thinking": False},
     }
@@ -360,10 +384,14 @@ def evaluate_records(
                 "repetition_loop_rate": round(_mean([1.0 if x["repetition_loop"] else 0.0 for x in items]), 4),
             }
         else:
+            exact_vals = [x["exact_noun_rate"] for x in items if x["exact_noun_rate"] is not None]
+            caveat_vals = [x["caveat_acc"] for x in items if x["caveat_acc"] is not None]
             summary_tasks[task] = {
                 "count": len(items),
                 "keyword_recall": round(_mean([x["keyword_recall"] for x in items]), 4),
                 "keyword_pass_75_rate": round(_mean([1.0 if x["keyword_pass_75"] else 0.0 for x in items]), 4),
+                "exact_noun_rate": round(_mean(exact_vals), 4) if exact_vals else None,
+                "caveat_acc": round(_mean(caveat_vals), 4) if caveat_vals else None,
                 "repetition_loop_rate": round(_mean([1.0 if x["repetition_loop"] else 0.0 for x in items]), 4),
             }
 
@@ -406,16 +434,31 @@ def format_markdown(report: Dict[str, Any]) -> str:
             )
             loop = f"{stats['repetition_loop_rate']*100:.1f}%"
         else:
+            exact_s = (
+                f"{stats['exact_noun_rate']*100:.1f}%"
+                if stats.get("exact_noun_rate") is not None
+                else "n/a"
+            )
+            caveat_s = (
+                f"{stats['caveat_acc']*100:.1f}%"
+                if stats.get("caveat_acc") is not None
+                else "n/a"
+            )
             primary = (
                 f"KWRecall={stats['keyword_recall']*100:.1f}%, "
-                f"Pass75={stats['keyword_pass_75_rate']*100:.1f}%"
+                f"Pass75={stats['keyword_pass_75_rate']*100:.1f}%, "
+                f"ExactNoun={exact_s}, "
+                f"CaveatAcc={caveat_s}"
             )
             loop = f"{stats['repetition_loop_rate']*100:.1f}%"
         lines.append(f"| `{task}` | {stats['count']} | {primary} | {loop} |")
     return "\n".join(lines) + "\n"
 
 
-def _make_mock_handler(response_map: Dict[str, str]):
+def _make_mock_handler(
+    response_map: Dict[str, str],
+    captured_payloads: Optional[Dict[str, Dict[str, Any]]] = None,
+):
     class MockHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -433,6 +476,8 @@ def _make_mock_handler(response_map: Dict[str, str]):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             user_text = body["messages"][-1]["content"]
+            if captured_payloads is not None:
+                captured_payloads[user_text] = body
             reply = response_map.get(user_text, "")
             payload = {
                 "choices": [{"finish_reason": "stop", "message": {"content": reply}}],
@@ -448,7 +493,7 @@ def _make_mock_handler(response_map: Dict[str, str]):
     return MockHandler
 
 
-def run_self_test() -> None:
+def run_self_test(data_dir: Optional[Path] = None) -> None:
     """Verify every scorer and HTTP client path via an in-process mock llama-server."""
     good_lab = {
         "intent": "both",
@@ -509,13 +554,21 @@ def run_self_test() -> None:
             "id": "t_enc_ok",
             "task": "openoppai_encyclopedia",
             "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "enc_ok"}],
-            "meta": {"expected_keywords": ["NatuRust", "Rust", "200倍"]},
+            "meta": {
+                "expected_keywords": ["NatuRust", "Rust", "200倍"],
+                "exact_nouns": ["takurot/NatuRust", "@hspeeddigital"],
+                "expected_caveats": ["統一ベンチマークではない"],
+            },
         },
         {
             "id": "t_enc_bad",
             "task": "openoppai_encyclopedia",
             "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "enc_bad"}],
-            "meta": {"expected_keywords": ["NatuRust", "Rust", "200倍"]},
+            "meta": {
+                "expected_keywords": ["NatuRust", "Rust", "200倍"],
+                "exact_nouns": ["takurot/NatuRust", "@hspeeddigital"],
+                "expected_caveats": ["統一ベンチマークではない"],
+            },
         },
     ]
     response_map = {
@@ -525,11 +578,12 @@ def run_self_test() -> None:
         "plan_bad_json": "{broken",
         "exp_ok": "N3縦変位は -12.1〜+34.2mm（AI=+0.477）。根拠レベルは FEM で、人体実測ではありません。",
         "exp_bad": "同じです。同じです。同じです。同じです。同じです。",
-        "enc_ok": "NatuRustはRust移植で約200倍速です。",
-        "enc_bad": "詳細不明です。",
+        "enc_ok": "takurot/NatuRust（@hspeeddigital）はRust移植で約200倍速だが統一ベンチマークではない。",
+        "enc_bad": "takurot/naturust は詳細不明です。",
     }
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_mock_handler(response_map))
+    captured: Dict[str, Dict[str, Any]] = {}
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_mock_handler(response_map, captured))
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -539,6 +593,8 @@ def run_self_test() -> None:
         server.shutdown()
         server.server_close()
 
+    assert captured["enc_ok"]["max_tokens"] == 320, captured["enc_ok"]
+    assert captured["enc_ok"]["temperature"] == 0.2, captured["enc_ok"]
     assert report["error_count"] == 0, report["errors"]
     assert report["tasks"]["lab_control"]["json_ok_rate"] == 1.0
     assert report["tasks"]["lab_control"]["schema_ok_rate"] == 0.5
@@ -549,13 +605,19 @@ def run_self_test() -> None:
     assert report["tasks"]["grounded_explain"]["evidence_hit_rate"] == 0.5
     assert report["tasks"]["grounded_explain"]["caveat_hit_rate"] == 0.5
     assert report["tasks"]["grounded_explain"]["repetition_loop_rate"] == 0.5
-    assert report["tasks"]["openoppai_encyclopedia"]["keyword_recall"] == 0.5
+    assert report["tasks"]["openoppai_encyclopedia"]["keyword_recall"] == round((1.0 + 2.0 / 3.0) / 2.0, 4)
     assert report["tasks"]["openoppai_encyclopedia"]["keyword_pass_75_rate"] == 0.5
+    assert report["tasks"]["openoppai_encyclopedia"]["exact_noun_rate"] == 0.5
+    assert report["tasks"]["openoppai_encyclopedia"]["caveat_acc"] == 0.5
 
-    # Oracle check against generated blind_test.jsonl if available.
-    blind_path = Path("train/data/blind_test.jsonl")
+    # Oracle check against generated blind_test.jsonl.
+    if data_dir is not None:
+        blind_path = data_dir / "blind_test.jsonl"
+        assert blind_path.exists(), f"Missing blind_test.jsonl in {data_dir}"
+    else:
+        blind_path = Path("train/data/blind_test.jsonl")
     if blind_path.exists():
-        sample = load_blind_test(blind_path, limit=20)
+        sample = load_blind_test(blind_path, limit=60)
         oracle_map = {r["messages"][1]["content"]: r["messages"][2]["content"] for r in sample}
         osrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_mock_handler(oracle_map))
         oport = osrv.server_address[1]
@@ -572,7 +634,11 @@ def run_self_test() -> None:
         assert orep["tasks"]["grounded_explain"]["evidence_hit_rate"] == 1.0
         assert orep["tasks"]["grounded_explain"]["caveat_hit_rate"] == 1.0
         assert orep["tasks"]["openoppai_encyclopedia"]["keyword_recall"] == 1.0
-        print(f"Oracle smoke check PASS on {len(sample)} stratified blind_test records.")
+        if orep["tasks"]["openoppai_encyclopedia"].get("exact_noun_rate") is not None:
+            assert orep["tasks"]["openoppai_encyclopedia"]["exact_noun_rate"] == 1.0
+        if orep["tasks"]["openoppai_encyclopedia"].get("caveat_acc") is not None:
+            assert orep["tasks"]["openoppai_encyclopedia"]["caveat_acc"] == 1.0
+        print(f"Oracle smoke check PASS on {len(sample)} stratified blind_test records from {blind_path}.")
 
     print(format_markdown(report))
     print("EVAL SELF-TEST PASS")
@@ -581,7 +647,8 @@ def run_self_test() -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description="Evaluate local llama-server against yure blind_test.jsonl.")
     p.add_argument("--llm-url", default="http://127.0.0.1:8080")
-    p.add_argument("--data", default="train/data/blind_test.jsonl")
+    p.add_argument("--data", default="")
+    p.add_argument("--data-dir", default="")
     p.add_argument("--limit", type=int, default=0, help="0 = all records, >0 = stratified cap")
     p.add_argument("--timeout", type=float, default=60.0)
     p.add_argument("--out-json", default="")
@@ -589,11 +656,15 @@ def main() -> None:
     p.add_argument("--self-test", action="store_true")
     args = p.parse_args()
 
+    data_dir = Path(args.data_dir) if args.data_dir else None
     if args.self_test:
-        run_self_test()
+        run_self_test(data_dir)
         return
 
-    records = load_blind_test(Path(args.data), args.limit)
+    data_path = Path(args.data) if args.data else (
+        data_dir / "blind_test.jsonl" if data_dir is not None else Path("train/data/blind_test.jsonl")
+    )
+    records = load_blind_test(data_path, args.limit)
     report = evaluate_records(args.llm_url, records, args.timeout)
     md = format_markdown(report)
     print(md)

@@ -325,14 +325,9 @@ func newLabCmdMockServer(t *testing.T, content, finishReason string, captured *c
 		}
 		finish := finishReason
 		if finish == "" {
-			finish = "stop"
+			finish = testFinishStop
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{
-				{"finish_reason": finish, "message": map[string]string{"content": content}},
-			},
-		})
+		encodeFakeChoice(w, finish, content)
 	}))
 }
 

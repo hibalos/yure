@@ -41,6 +41,8 @@ const (
 	metaCategory        = "category"
 	metaTopics          = "topics"
 	metaExpectedKW      = "expected_keywords"
+	metaExactNouns      = "exact_nouns"
+	metaExpectedCaveats = "expected_caveats"
 	metaEvidenceLevel   = "evidence_level"
 	metaSubmode         = "submode"
 	metaRequiredNumbers = "required_numbers"

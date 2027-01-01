@@ -153,7 +153,7 @@ func TestRetrieveTopK_OpenOPPAIDisambiguationAndMultiCompare(t *testing.T) {
 	}
 
 	threeWayQ := "NatuRust と symplect3d と yure の違いを比較して"
-	k := encyclopediaTopK(threeWayQ)
+	k := EncyclopediaTopK(threeWayQ)
 	if k != 5 {
 		t.Fatalf("expected encyclopediaTopK=5 for 3-way compare, got %d", k)
 	}
@@ -168,13 +168,47 @@ func TestRetrieveTopK_OpenOPPAIDisambiguationAndMultiCompare(t *testing.T) {
 		}
 	}
 
-	packed := FormatRAGContextBudget(three, maxEncyclopediaRAGRunes)
-	if len([]rune(packed)) > maxEncyclopediaRAGRunes {
-		t.Fatalf("packed context exceeded %d runes: %d", maxEncyclopediaRAGRunes, len([]rune(packed)))
+	packed := FormatRAGContextBudget(three, EncyclopediaRAGRunes)
+	if len([]rune(packed)) > EncyclopediaRAGRunes {
+		t.Fatalf("packed context exceeded %d runes: %d", EncyclopediaRAGRunes, len([]rune(packed)))
 	}
 	for _, want := range []string{topicNatuRust, "symplect3d", "yure"} {
 		if !strings.Contains(packed, want) {
 			t.Fatalf("expected card-unit packing to retain %q in:\n%s", want, packed)
 		}
+	}
+}
+
+func TestRetrieveTopK_StopWordsAndNatuPyAnchor(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		query string
+		wants []string
+	}{
+		{
+			query: "NatuPy と NatuRust を比較して",
+			wants: []string{"NatuPy v0.1.0", topicNatuRust},
+		},
+		{
+			query: "NatuRust vs symplect3d v0.4.0 vs honsunrise/openoppai",
+			wants: []string{topicNatuRust, "symplect3d v0.4.0", "honsunrise/openoppai"},
+		},
+		{
+			query: "ComfyUI-NatuPy vs yure",
+			wants: []string{"ComfyUI-NatuPy", "yure（Pure Go"},
+		},
+	}
+	for _, tc := range cases {
+		chunks := RetrieveTopK(tc.query, EncyclopediaTopK(tc.query))
+		packed := FormatRAGContextBudget(chunks, EncyclopediaRAGRunes)
+		for _, want := range tc.wants {
+			if !strings.Contains(packed, want) {
+				t.Fatalf("query %q missing %q in packed context:\n%s", tc.query, want, packed)
+			}
+		}
+	}
+	single := RetrieveTopK("ComfyUI-NatuPy", EncyclopediaTopK("ComfyUI-NatuPy"))
+	if len(single) == 0 || !strings.Contains(single[0].Title, "ComfyUI-NatuPy") {
+		t.Fatalf("expected ComfyUI-NatuPy ranked first, got %+v", single)
 	}
 }

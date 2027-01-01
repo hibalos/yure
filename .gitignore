@@ -9,5 +9,6 @@ skills-lock.json
 
 # Generated training datasets and model outputs
 /train/data/
+/train/data_*/
 /train/outputs/
 

@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	maxCardRunes   = 280
+	maxCardRunes   = 305
 	nyxCardMarker  = "@NyxYujin版"
 	honCardMarker  = "honsunrise/openoppai"
 	aliasPrefix    = "<!-- aliases:"
@@ -43,10 +43,16 @@ type indexedChunk struct {
 }
 
 type ragIndex struct {
-	chunks []indexedChunk
-	idf    map[string]float64
-	nyxIdx int
-	honIdx int
+	chunks    []indexedChunk
+	idf       map[string]float64
+	nyxIdx    int
+	honIdx    int
+	natupyIdx int
+}
+
+var asciiStopWords = map[string]struct{}{
+	"vs":     {},
+	"versus": {},
 }
 
 var jpStop2Grams = map[string]struct{}{
@@ -56,6 +62,7 @@ var jpStop2Grams = map[string]struct{}{
 	"する": {}, "して": {}, "ある": {}, "いる": {}, "こと": {}, "もの": {},
 	"どの": {}, "どう": {}, "なに": {}, "何で": {}, "何の": {}, "なぜ": {},
 	"てく": {}, "て下": {}, "下さ": {}, "整理": {}, "解説": {}, "要約": {},
+	"の違": {}, "いを": {}, "いが": {}, "いは": {}, "いの": {},
 }
 
 var loadChunksOnce = sync.OnceValue(loadChunks)
@@ -159,10 +166,11 @@ func loadChunks() []Chunk {
 func buildRAGIndex() ragIndex {
 	chunks := LoadChunks()
 	idx := ragIndex{
-		chunks: make([]indexedChunk, 0, len(chunks)),
-		idf:    map[string]float64{},
-		nyxIdx: -1,
-		honIdx: -1,
+		chunks:    make([]indexedChunk, 0, len(chunks)),
+		idf:       map[string]float64{},
+		nyxIdx:    -1,
+		honIdx:    -1,
+		natupyIdx: -1,
 	}
 	df := map[string]int{}
 	for i, ch := range chunks {
@@ -187,6 +195,9 @@ func buildRAGIndex() ragIndex {
 		}
 		if strings.Contains(ch.Title, honCardMarker) {
 			idx.honIdx = i
+		}
+		if strings.Contains(ch.Title, "NatuPy v0.1.0") {
+			idx.natupyIdx = i
 		}
 		idx.chunks = append(idx.chunks, indexedChunk{
 			chunk:         ch,
@@ -232,30 +243,37 @@ func flushJP(out map[string]struct{}, jp []rune) {
 	}
 }
 
+func addTokenIfAllowed(out map[string]struct{}, tok string) {
+	if tok == "" || tok == "@" {
+		return
+	}
+	if _, isStop := asciiStopWords[tok]; isStop {
+		return
+	}
+	out[tok] = struct{}{}
+}
+
 func addASCIIToken(out map[string]struct{}, raw string) {
 	tok := strings.TrimRight(raw, ".")
 	tok = strings.Trim(tok, "-")
 	if tok == "" || tok == "@" {
 		return
 	}
+	if _, isStop := asciiStopWords[tok]; isStop {
+		return
+	}
 	out[tok] = struct{}{}
 	if stripped, ok := strings.CutPrefix(tok, "@"); ok {
-		stripped = strings.TrimRight(stripped, ".")
-		stripped = strings.Trim(stripped, "-")
-		if stripped != "" {
-			out[stripped] = struct{}{}
-			if trimmed := strings.Trim(stripped, "_"); trimmed != "" && trimmed != stripped {
-				out[trimmed] = struct{}{}
-			}
+		stripped = strings.Trim(strings.TrimRight(stripped, "."), "-")
+		addTokenIfAllowed(out, stripped)
+		if trimmed := strings.Trim(stripped, "_"); trimmed != stripped {
+			addTokenIfAllowed(out, trimmed)
 		}
 		tok = stripped
 	}
 	if strings.Contains(tok, "-") {
 		for part := range strings.SplitSeq(tok, "-") {
-			p := strings.TrimRight(part, ".")
-			if p != "" {
-				out[p] = struct{}{}
-			}
+			addTokenIfAllowed(out, strings.TrimRight(part, "."))
 		}
 	}
 }
@@ -407,7 +425,8 @@ func applyOpenOPPAIDisambiguation(qLow string, idx ragIndex, list []scoredChunk,
 	}
 }
 
-func encyclopediaTopK(query string) int {
+// EncyclopediaTopK chooses how many atomic knowledge cards to retrieve for an encyclopedia query.
+func EncyclopediaTopK(query string) int {
 	normQuery := norm.NFC.String(query)
 	qLow := strings.ToLower(normQuery)
 	if containsAny(qLow, "比較", "違い", "差", "一覧", "使い分け", "まとめ", "versus", "compare", "や", "と") ||
@@ -431,6 +450,12 @@ func encyclopediaTopK(query string) int {
 	return 4
 }
 
+func hasStandaloneNatuPy(qLow string) bool {
+	cleaned := strings.ReplaceAll(qLow, "comfyui-natupy", "")
+	cleaned = strings.ReplaceAll(cleaned, "natupy-motion", "")
+	return hasASCIIWord(cleaned, "natupy")
+}
+
 // RetrieveTopK returns the top-k most relevant atomic knowledge cards for a JP/EN query.
 // Cards with zero token overlap are excluded; if none match, an empty slice is returned.
 func RetrieveTopK(query string, k int) []Chunk {
@@ -439,15 +464,22 @@ func RetrieveTopK(query string, k int) []Chunk {
 		return nil
 	}
 	normQuery := norm.NFC.String(query)
+	qLow := strings.ToLower(normQuery)
 	qTok := queryTokens(normQuery)
 	if len(qTok) == 0 {
 		return []Chunk{}
 	}
+	tokens := make([]string, 0, len(qTok))
+	for t := range qTok {
+		tokens = append(tokens, t)
+	}
+	slices.Sort(tokens)
+	standaloneNatuPy := hasStandaloneNatuPy(qLow)
 
 	list := make([]scoredChunk, 0, len(idx.chunks))
 	for i, ic := range idx.chunks {
 		sc := 0.0
-		for t := range qTok {
+		for _, t := range tokens {
 			idf := idx.idf[t]
 			if idf == 0 {
 				continue
@@ -457,6 +489,9 @@ func RetrieveTopK(query string, k int) []Chunk {
 			} else if _, ok := ic.bodyTok[t]; ok {
 				sc += bodyW * idf
 			}
+		}
+		if i == idx.natupyIdx && standaloneNatuPy {
+			sc += titleAliasW * idx.idf["natupy"]
 		}
 		if sc > 0 {
 			sc /= math.Sqrt(float64(ic.tokenCount) + lengthNormBase)
@@ -469,7 +504,7 @@ func RetrieveTopK(query string, k int) []Chunk {
 	slices.SortStableFunc(list, func(a, b scoredChunk) int {
 		return cmp.Compare(b.score, a.score)
 	})
-	list = applyOpenOPPAIDisambiguation(strings.ToLower(normQuery), idx, list, k)
+	list = applyOpenOPPAIDisambiguation(qLow, idx, list, k)
 	k = min(k, len(list))
 	out := make([]Chunk, k)
 	for i := range k {

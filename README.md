@@ -47,9 +47,20 @@ go build -o yure ./cmd/yure
 ./yure fig --adult --volume 743.54 --condition none --motion run_fitted --lens physbone
 ./yure fig --adult --volume 743.54 --motion run_fitted --lens garment
 
-# 5) ローカル国産 LLM（llama-server）連携
-llama-server -m /path/to/edama-petit-mobile-m29-bal-v2.gguf --port 8080
+# 5) ローカル国産 LLM（自動起動 Sidecar / 手動起動 llama-server）
+# モデルと llama-server が検出されれば yure ask / yure lab が自動でバックグラウンド起動・終了します
+./yure model status
+./yure model path
+./yure model pull --url <https://.../edama-yure-m20-v2.gguf>
+
+# 自動起動（起動ログは stderr に1行だけ出力し、stdout は汚しません）
 ./yure ask --adult "743mLの走行で下に沈まない理由を線形バネと比較して教えて"
+./yure ask --adult --model /path/to/edama-yure-m20-v2.gguf "NatuRustとsymplect3dの違いは？"
+./yure ask --adult --no-auto-llm "NatuRustとは？"
+./yure lab --adult --volume 743.54 --condition none --model /path/to/edama-yure-m20-v2.gguf
+
+# 既存の手動起動 llama-server が http://127.0.0.1:8080 で応答していればそちらを優先利用します
+llama-server -m /path/to/edama-yure-m20-v1.gguf --port 8080
 ```
 
 ### `yure lab` の `:` 自然言語コマンドバー＆OpenOPPAI 生き字引パネル

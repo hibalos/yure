@@ -1072,6 +1072,16 @@ func (m *LabModel) writeFooter(sb *strings.Builder, aiLines []string) {
 	}
 }
 
+// LabOptions configures an interactive yure lab session.
+type LabOptions struct {
+	VolumeML      float64
+	Condition     string
+	Motion        physics.MotionPreset
+	View          render.ViewSpec
+	LLM           *ai.Client
+	InitialStatus string
+}
+
 // RunLab launches the interactive Bubble Tea 2D biomechanics workbench.
 func RunLab(vol float64, cond string, motion physics.MotionPreset, view render.ViewSpec) error {
 	return RunLabWithLLM(vol, cond, motion, view, ai.NewClient(""))
@@ -1079,11 +1089,25 @@ func RunLab(vol float64, cond string, motion physics.MotionPreset, view render.V
 
 // RunLabWithLLM launches the interactive workbench with the supplied AI client.
 func RunLabWithLLM(vol float64, cond string, motion physics.MotionPreset, view render.ViewSpec, llm *ai.Client) error {
-	m, err := NewLabModelWithLLM(vol, cond, motion, view, llm)
+	return RunLabWithOptions(context.Background(), LabOptions{
+		VolumeML:  vol,
+		Condition: cond,
+		Motion:    motion,
+		View:      view,
+		LLM:       llm,
+	})
+}
+
+// RunLabWithOptions launches the interactive workbench with context cancellation and an optional initial status line.
+func RunLabWithOptions(ctx context.Context, opts LabOptions) error {
+	m, err := NewLabModelWithLLM(opts.VolumeML, opts.Condition, opts.Motion, opts.View, opts.LLM)
 	if err != nil {
 		return err
 	}
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	if opts.InitialStatus != "" {
+		m.statusMsg = opts.InitialStatus
+	}
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx))
 	_, err = p.Run()
 	return err
 }

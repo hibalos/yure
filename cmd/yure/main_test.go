@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,9 +75,11 @@ func TestRunSubcommands(t *testing.T) {
 	const (
 		cmdFig     = "fig"
 		cmdDoctor  = "doctor"
+		cmdModel   = "model"
 		flagAdult  = "--adult"
 		flagVolume = "--volume"
 		flagLens   = "--lens"
+		flagModel  = "--model"
 		volRef     = "743.54"
 	)
 
@@ -106,6 +110,11 @@ func TestRunSubcommands(t *testing.T) {
 		{name: "doctor_error_exit", args: []string{cmdDoctor, badCSVPath}, wantOut: "[ERROR]", wantErr: true},
 		{name: "doctor_help", args: []string{cmdDoctor, "--help"}, wantStderr: "Usage: yure doctor"},
 		{name: "ask_flag_after_positional", args: []string{"ask", "400mL ストラップ", flagAdult, "--llm-url", "http://127.0.0.1:1"}, wantOut: "PLAN: FALLBACK"},
+		{name: "ask_no_auto_llm", args: []string{"ask", flagAdult, "--no-auto-llm", "--llm-url", "http://127.0.0.1:1", "400mL ストラップ"}, wantOut: "PLAN: FALLBACK"},
+		{name: "ask_missing_adult_skips_sidecar", args: []string{"ask", flagModel, "/nonexistent/model.gguf", "test"}, wantErr: true},
+		{name: "model_usage_error", args: []string{cmdModel}, wantStderr: "yure model status", wantErr: true},
+		{name: "model_path_missing", args: []string{cmdModel, "path", flagModel, "/nonexistent/model.gguf"}, wantErr: true},
+		{name: "model_pull_missing_url", args: []string{cmdModel, "pull"}, wantStderr: "YURE_MODEL_URL", wantErr: true},
 		{name: "dataset_missing_adult", args: []string{"dataset"}, wantErr: true},
 	}
 
@@ -124,6 +133,68 @@ func TestRunSubcommands(t *testing.T) {
 				t.Fatalf("run(%v) stderr missing %q:\n%s", tt.args, tt.wantStderr, stderr.String())
 			}
 		})
+	}
+}
+
+func TestRunModelCommands(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fakeGGUF := filepath.Join(dir, "edama-yure-test.gguf")
+	if err := os.WriteFile(fakeGGUF, []byte("GGUF123456"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		cmdModel  = "model"
+		flagModel = "--model"
+	)
+	var stdout, stderr bytes.Buffer
+	if err := run(t.Context(), []string{cmdModel, "status", flagModel, fakeGGUF}, &stdout, &stderr, false); err != nil {
+		t.Fatalf("model status failed: %v (stderr=%s)", err, stderr.String())
+	}
+	for _, want := range []string{"Model       :", fakeGGUF, "llama-server:", "Cache dir   :"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("model status missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(t.Context(), []string{cmdModel, "path", flagModel, fakeGGUF}, &stdout, &stderr, false); err != nil {
+		t.Fatalf("model path failed: %v (stderr=%s)", err, stderr.String())
+	}
+	if got := strings.TrimSpace(stdout.String()); got != fakeGGUF {
+		t.Fatalf("model path = %q, want %q", got, fakeGGUF)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("GGUF-remote-data"))
+	}))
+	defer srv.Close()
+
+	pullDst := filepath.Join(dir, "downloaded.gguf")
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(t.Context(), []string{cmdModel, "pull", "--url", srv.URL + "/edama-yure-m20-v2.gguf", "--out", pullDst}, &stdout, &stderr, false); err != nil {
+		t.Fatalf("model pull failed: %v (stderr=%s)", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), pullDst) {
+		t.Fatalf("model pull stdout missing path: %s", stdout.String())
+	}
+	got, err := os.ReadFile(pullDst) //nolint:gosec // reads test output under t.TempDir()
+	if err != nil || string(got) != "GGUF-remote-data" {
+		t.Fatalf("unexpected downloaded file: %q err=%v", string(got), err)
+	}
+}
+
+func TestReorderAskArgsWithModel(t *testing.T) {
+	t.Parallel()
+	const flagModel = "--model"
+	got := reorderAskArgs([]string{"NatuRust とは", "--adult", flagModel, "/tmp/m.gguf", "--no-auto-llm"})
+	want := []string{"--adult", flagModel, "/tmp/m.gguf", "--no-auto-llm", "NatuRust とは"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("reorderAskArgs = %v, want %v", got, want)
 	}
 }
 

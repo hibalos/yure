@@ -462,6 +462,31 @@ func TestLabModelAsyncCommand_Offline(t *testing.T) {
 	}
 }
 
+func TestLabModelInitialStatusFits80x24(t *testing.T) {
+	t.Parallel()
+	m, err := NewLabModelWithLLM(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.useColor = false
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.statusMsg = "auto-started local LLM (edama-yure-m20-v2.gguf) on http://127.0.0.1:18080"
+
+	out := strings.TrimSuffix(m.View(), "\n")
+	if !strings.Contains(out, "auto-started local LLM") {
+		t.Fatalf("expected initial status message in View():\n%s", out)
+	}
+	lines := strings.Split(out, "\n")
+	if len(lines) > 24 {
+		t.Fatalf("expected <= 24 lines for 80x24 terminal, got %d:\n%s", len(lines), out)
+	}
+	for i, line := range lines {
+		if w := lipgloss.Width(line); w > 80 {
+			t.Fatalf("line %d exceeds width 80 (width=%d): %q", i, w, line)
+		}
+	}
+}
+
 func TestLabModelFits80x24WithCommandBarAndAIPanel(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

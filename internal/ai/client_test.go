@@ -182,23 +182,14 @@ func TestAskOnlineAndInvalidPlanFallback(t *testing.T) {
 
 				callCount++
 				content := "grounded test explanation"
-				finish := "stop"
+				finish := testFinishStop
 				if callCount == 1 {
 					content = tt.planJSON
 					if tt.finishReason != "" {
 						finish = tt.finishReason
 					}
 				}
-				resp := map[string]any{
-					"choices": []map[string]any{
-						{
-							"finish_reason": finish,
-							"message":       map[string]string{"content": content},
-						},
-					},
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(resp)
+				encodeFakeChoice(w, finish, content)
 			}))
 			defer srv.Close()
 

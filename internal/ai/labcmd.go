@@ -689,7 +689,7 @@ func formatOfflineKnowledge(chunks []Chunk) string {
 // ExplainKnowledge answers pure OpenOPPAI encyclopedia questions using only RAG chunks
 // (matching the openoppai_encyclopedia training format without injecting unrelated frame metrics).
 func (c *Client) ExplainKnowledge(ctx context.Context, query string) LabExplainResult {
-	chunks := RetrieveTopK(query, encyclopediaTopK(query))
+	chunks := RetrieveTopK(query, EncyclopediaTopK(query))
 	titles := make([]string, len(chunks))
 	for i, ch := range chunks {
 		titles[i] = ch.Title
@@ -710,7 +710,7 @@ func (c *Client) ExplainKnowledge(ctx context.Context, query string) LabExplainR
 		}
 	}
 
-	userPrompt := FormatAskExplainPrompt(query, "", chunks)
+	userPrompt := FormatEncyclopediaPrompt(query, chunks)
 	ans, err := c.complete(ctx, []chatMsg{
 		{Role: roleSystem, Content: EncyclopediaSystemPrompt},
 		{Role: roleUser, Content: userPrompt},

@@ -23,29 +23,33 @@ import (
 )
 
 const (
-	actionFig               = "fig"
-	actionFold              = "fold"
-	actionSweep             = "sweep"
-	actionExplain           = "explain"
-	keyMode                 = "mode"
-	keyVolumeML             = "volume_ml"
-	keyCondition            = "condition"
-	keyMotion               = "motion"
-	keyEvidence             = "evidence"
-	roleSystem              = "system"
-	roleUser                = "user"
-	healthPath              = "/health"
-	maxRespBytes            = 1 << 20
-	healthTimeout           = 2 * time.Second
-	completeTimeout         = 90 * time.Second
-	maxRAGRunes             = 650
-	maxEncyclopediaRAGRunes = 1100
-	encyclopediaMaxTokens   = 320
-	encyclopediaTemp        = 0.2
-	planMinAmp              = 0.5
-	planMaxAmp              = 50.0
-	planMinFreq             = 0.5
-	planMaxFreq             = 12.0
+	actionFig             = "fig"
+	actionFold            = "fold"
+	actionSweep           = "sweep"
+	actionExplain         = "explain"
+	keyMode               = "mode"
+	keyVolumeML           = "volume_ml"
+	keyCondition          = "condition"
+	keyMotion             = "motion"
+	keyEvidence           = "evidence"
+	roleSystem            = "system"
+	roleUser              = "user"
+	healthPath            = "/health"
+	maxRespBytes          = 1 << 20
+	healthTimeout         = 2 * time.Second
+	completeTimeout       = 90 * time.Second
+	encyclopediaMaxTokens = 320
+	encyclopediaTemp      = 0.2
+	planMinAmp            = 0.5
+	planMaxAmp            = 50.0
+	planMinFreq           = 0.5
+	planMaxFreq           = 12.0
+)
+
+// Exported RAG context rune budgets shared across inference and dataset generation.
+const (
+	GroundedRAGRunes     = 650
+	EncyclopediaRAGRunes = 1100
 )
 
 // PlanGrammar is a compact GBNF grammar constraining tiny local models (e.g. edama micro)
@@ -485,7 +489,7 @@ func (c *Client) AskWithLens(ctx context.Context, query, lens string, adult bool
 	}
 	k := 2
 	if res.plan.Action == actionExplain {
-		k = encyclopediaTopK(query)
+		k = EncyclopediaTopK(query)
 	}
 	chunks := RetrieveTopK(query, k)
 	header := formatPlanHeader(res)
@@ -703,15 +707,20 @@ func truncateRunes(s string, maxRunes int) string {
 
 // FormatRAGContext formats retrieved knowledge chunks capped to the local prompt budget.
 func FormatRAGContext(chunks []Chunk) string {
-	return FormatRAGContextBudget(chunks, maxRAGRunes)
+	return FormatRAGContextBudget(chunks, GroundedRAGRunes)
+}
+
+// FormatEncyclopediaPrompt builds the card-grounded user prompt for openoppai_encyclopedia queries.
+func FormatEncyclopediaPrompt(query string, chunks []Chunk) string {
+	return fmt.Sprintf("質問: %s\n知識:\n%s", query, FormatRAGContextBudget(chunks, EncyclopediaRAGRunes))
 }
 
 // FormatAskExplainPrompt builds the user prompt for yure ask grounded explanations.
 func FormatAskExplainPrompt(query, metricsJSON string, chunks []Chunk) string {
 	if metricsJSON == "" {
-		return fmt.Sprintf("質問: %s\n知識:\n%s", query, FormatRAGContextBudget(chunks, maxEncyclopediaRAGRunes))
+		return FormatEncyclopediaPrompt(query, chunks)
 	}
-	return fmt.Sprintf("質問: %s\nMETRICS: %s\n知識:\n%s", query, metricsJSON, FormatRAGContextBudget(chunks, maxRAGRunes))
+	return fmt.Sprintf("質問: %s\nMETRICS: %s\n知識:\n%s", query, metricsJSON, FormatRAGContextBudget(chunks, GroundedRAGRunes))
 }
 
 func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON string, chunks []Chunk, online bool) string {

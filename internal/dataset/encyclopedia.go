@@ -3,6 +3,7 @@ package dataset
 import (
 	"fmt"
 	"math/rand/v2"
+	"strings"
 
 	"github.com/hibalos/yure/internal/ai"
 )
@@ -10,599 +11,702 @@ import (
 const (
 	encCatSingle     = "single_topic"
 	encCatComparison = "comparison"
-	encCatConstraint = "constraint"
+	encCatMisleading = "misleading"
+	encCatSynthBase  = "synthetic_copy"
 
-	topicNatuPy     = "NatuPy"
-	topicNatuRust   = "NatuRust"
-	topicFORM       = "FORM-SoftBody"
-	topicOpenOppai  = "openoppai"
-	topicSymplect3d = "symplect3d"
-	topicComfyUI    = "ComfyUI-NatuPy"
-	topicYure       = "yure"
-	topicEvolvedBra = "Evolved Bra"
-	topicTawawa     = "Tawawa Engine"
+	topicNatuPy       = "NatuPy"
+	topicStrap        = "片方向ストラップ"
+	topicResonance    = "非線形共振"
+	topicSpatial      = "空間モード・根拠レベル"
+	topicBPM168       = "公開前 FEM 研究 (BPM 168)"
+	topicNeDO         = "NeDO"
+	topicOpenOppaiNyx = "OpenOPPAI (@NyxYujin)"
+	topicGMstudent    = "@GMstudent016"
+	topicEvolvedBra   = "evolved-bra"
+	topicNatuRust     = "NatuRust"
+	topicSymplect3d   = "symplect3d v0.4.0"
+	topicOpenOppaiHon = "openoppai (honsunrise)"
+	topicFORM         = "FORM-SoftBody"
+	topicComfyUI      = "ComfyUI-NatuPy"
+	topicYure         = "yure"
+	topicRTX5080      = "CUDA RTX 5080"
+	topicEnginePorts  = "PlotPhysics・natupy-motion・Unity"
+	topicTawawa       = "Tawawa Engine"
+	topicOtherParts   = "他部位・衣服応用"
+	topicPhysBone     = "PhysBone 再現検証"
+	topicBraDirection = "ブラ効果の方向依存"
+	topicSilkMotion   = "Silk Motion 議論"
+	topicSportsWeak   = "スポーツブラ走行の弱点"
+	topicFPSOpen      = "30fps縮小と未検証テーマ"
+	topicScurr        = "Scurr 2009"
+	topicZhou         = "Zhou 2012"
 
 	kwFEM         = "FEM"
 	kwRust        = "Rust"
-	kwWebAssembly = "WebAssembly"
+	kwMIT         = "MIT"
 	kwTUI         = "TUI"
-	kwAblation    = "アブレーション"
+	kwUnity6      = "Unity 6"
+	kwWebAsm      = "WebAssembly"
+	kwEvolvedBra  = "evolved-bra"
+	kwSymplect    = "symplect3d v0.4.0"
+	kwNyxHandle   = "@NyxYujin"
+	kwHonRepo     = "honsunrise/openoppai"
+	kwRuHandle    = "@ru__ru__ru__ru"
+	kwClipHandle  = "@_clip_out_"
+	kwMechHandle  = "@mechamacha0120"
+	kwPaiHandle   = "@paipiange"
+	kwPyrin       = "@PyRIN3"
+	kwSummary     = "まとめ"
+	kwNatuPyRepo  = "mino-minomushi/NatuPy"
+	kwNatuRustID  = "takurot/NatuRust"
+	kwNeDORepo    = "github.com/zhojyu/nedo"
+	kwFORMRepo    = "yuyexili/FORM-SoftBody"
+	kwYureRepo    = "github.com/hibalos/yure"
+	kwPureGo      = "Pure Go"
+	kwOpenOPPAI   = "OpenOPPAI"
+	kwDiffProject = "別プロジェクト"
+	kwFreq28      = "2.8Hz"
+	kwNonlinearH  = "非線形硬化"
+	kwBodies21    = "21体"
+	kwRTX5080     = "RTX 5080"
+	kwFPS60       = "60fps"
+	kwFPS30       = "30fps"
+	kwPlotPhys    = "PlotPhysics"
+	kwMomoPhys    = "MomoPhys"
+	kwPhysBone    = "PhysBone"
+	kwSpringBone  = "SpringBone"
+	kwSilkMotion  = "Silk Motion"
+	kwMinus387    = "-38.7%"
+	kw18515mm     = "18.515mm"
+	kw30206mm     = "30.206mm"
+	kwOpenOppaiUI = "openoppai.com"
+	kwNatupyMot   = "natupy-motion"
+
+	cavFEMOnly        = "対FEMのみ"
+	cavHumanUncomp    = "人体実測未比較"
+	cavChordNotStrain = "皮膚ひずみではない"
+	cavPaused         = "開発休止中"
+	cavNoLicense      = "ライセンス未記載"
+	cavNoCodeReuse    = "コード流用不可"
+	cavUnpublished    = "条件未公開"
+	cavNoSimpleCmp    = "単純比較は不可"
+	cavNotUniformBM   = "統一ベンチマークではない"
+	cavDiffSystem     = "別系統"
+	cavDirectNoCmp    = "直接比較しない"
+	cavDoubtful       = "doubtful"
+	cavNotInhibition  = "抑制率ではなく対FEM差"
+	cavUnverified     = "未検証"
+	cavNotDirectCalib = "直接校正データではない"
+	cavGroundedRef    = "GROUNDED METRICS"
+	cavNoUnconfirmed  = "未確認の断定は避け"
+	cavNotSingleRate  = "単一の抑制率では表現できない"
+	cavDifferentScope = "対象領域が異なり"
+	cavCannotMerge    = "直接合算できない"
 )
 
 type encItem struct {
-	category string
-	topics   []string
-	keywords []string
-	ragHint  string
-	answer   string
-	mainQs   []string
-	blindQs  []string
+	category   string
+	topics     []string
+	shortLabel string
+	keywords   []string
+	exactNouns []string
+	caveats    []string
+	answer     string
+	mainQs     []string
+	blindQs    []string
 }
 
-var encBaseItems = []encItem{
+var encSingleItems = []encItem{
 	{
-		category: encCatSingle,
-		topics:   []string{topicNatuPy},
-		keywords: []string{topicNatuPy, kwFEM, "5自由度", "12本", "19点"},
-		ragHint:  "NatuPy アーキテクチャ",
-		answer:   "NatuPy（mino-minomushi/NatuPy, MIT, るー氏作）は、FEMシミュレーションで得た軟組織運動を軽量縮約モデルへ蒸留した基準Python実装です。5自由度連成振動子と12本の片方向スムーズヒンジストラップ、小さな履歴回帰補正項から成り、19点ランドマークを約1 ms/frameで計算します。",
+		category:   encCatSingle,
+		topics:     []string{topicNatuPy},
+		shortLabel: "NatuPy v0.1.0 アーキテクチャ",
+		keywords:   []string{topicNatuPy, kwFEM, "5自由度", "12本", "19点"},
+		exactNouns: []string{kwNatuPyRepo, kwRuHandle, kwMIT},
+		caveats:    []string{cavFEMOnly, cavHumanUncomp, cavChordNotStrain},
+		answer:     "mino-minomushi/NatuPy（MIT, @ru__ru__ru__ru）はFEM蒸留の5自由度＋12本片方向ストラップ＋履歴補正からなる基準Python実装（約1 ms/frame）です。19点2-5-5-5-2（先端N3）・離散9体積・4条件を扱い、3p技術報告は対FEMのみで人体実測未比較、点間距離は弦長変化で皮膚ひずみではない点に注意が必要です。",
 		mainQs: []string{
-			"NatuPyとはどんなライブラリですか？",
-			"NatuPy v0.1.0の物理モデル構成を教えて",
-			"NatuPyの特徴と計算速度は？",
-			"NatuPyは何のライセンスで公開されていますか？",
-			"NatuPyの入力と出力の仕様を説明して",
-			"NatuPyの作者と位置づけを教えて",
-			"NatuPyが蒸留ベースである意味は？",
-			"NatuPyは人体計測と直接比較されていますか？",
+			"NatuPy v0.1.0 アーキテクチャとは何ですか？",
+			"NatuPy の正規ID・ライセンス・モデル構成を教えて",
+			"NatuPy v0.1.0 の AT_REST と19点構造・体積仕様は？",
+			"NatuPy の計算速度と履歴補正の役割を説明して",
+			"NatuPy 3p技術報告は人体実測と比較されていますか？",
+			"NatuPy の点間距離変化は皮膚ひずみですか？",
+			"mino-minomushi/NatuPy の作者ハンドルと注意点は？",
 		},
-		blindQs: []string{
-			"基準実装としてのNatuPyの概要を簡潔にまとめてください",
-		},
+		blindQs: []string{"基準Python実装 NatuPy v0.1.0 の構成・作者・留保条件を要約してください"},
 	},
 	{
-		category: encCatSingle,
-		topics:   []string{topicNatuRust},
-		keywords: []string{topicNatuRust, kwRust, "200倍", "Python"},
-		ragHint:  "NatuRust OpenOPPAI エコシステム",
-		answer:   "NatuRust（takurot/NatuRust）は、NatuPyと同一の数式をRustへ移植した高速実装です。M2環境で約3 µs/stepと約200倍速で動作し、Pythonバインディングや30人同時デモも提供しています。",
+		category:   encCatSingle,
+		topics:     []string{topicStrap},
+		shortLabel: "片方向ストラップと上下非対称性",
+		keywords:   []string{"STRAP", "非対称", "Linear Twin", "履歴項"},
+		exactNouns: []string{"STRAP LINEARIZED/Linear Twin", "NatuPy one-sided smooth-hinge straps"},
+		caveats:    []string{cavGroundedRef, "非物理回帰補正"},
+		answer:     "NatuPy one-sided smooth-hinge straps は下方向で張力と減衰が急増して沈み込みを抑え、上方向では弛緩して大変位を許すため上下非対称性が生まれます。両方向線形置換（STRAP LINEARIZED/Linear Twin）では対称側へ寄りFEM誤差が拡大します。履歴項は寄与が小さい非物理回帰補正で、数値は GROUNDED METRICS 参照です。",
 		mainQs: []string{
-			"NatuRustとは何ですか？",
-			"NatuRustの性能と機能の特徴を教えて",
-			"NatuRustはPythonから呼べますか？",
-			"NatuRustは何人同時のデモに対応していますか？",
-			"NatuRustの高速化は数式の簡略化によるものですか？",
-			"NatuRustの役割をOpenOPPAIの中で説明して",
-			"大量キャラ同時シミュレーションに向くRust実装は？",
-			"NatuRustのリポジトリ作者を教えて",
+			"片方向ストラップと上下非対称性の仕組みを教えて",
+			"なぜ片方向ストラップだと下に沈み込みにくいの？",
+			"STRAP LINEARIZED/Linear Twin に替えるとどうなりますか？",
+			"ブラ等の着用条件で上下非対称性はどう変わりますか？",
+			"NatuPy の履歴項は物理的なバネですか？",
+			"NatuPy one-sided smooth-hinge straps の動作と注意点は？",
+			"上方向と下方向でストラップの効きが違う理由は？",
 		},
-		blindQs: []string{
-			"高速なRust移植であるNatuRustの要点と利点を教えてください",
-		},
+		blindQs: []string{"片方向スムーズヒンジ構造が上下差を生む理由と Linear Twin 置換時の影響を整理して"},
 	},
 	{
-		category: encCatSingle,
-		topics:   []string{topicFORM},
-		keywords: []string{topicFORM, "Unity 6", "接触", "ライセンス未記載"},
-		ragHint:  "FORM-SoftBody OpenOPPAI エコシステム",
-		answer:   "FORM-SoftBody（yuyexili/FORM-SoftBody）はUnity 6向けの実装で、事前計算したFEM変形に加えてリアルタイムの接触・押し込み・回弾に対応します。ただしライセンス未記載のため、コード利用ではなく概要比較のみに留める必要があります。",
+		category:   encCatSingle,
+		topics:     []string{topicResonance},
+		shortLabel: "非線形共振と周波数スイープ",
+		keywords:   []string{"resonance", "ゲイン圧縮", "ピーク", "軸依存"},
+		exactNouns: []string{"NatuPy nonlinear resonance & sweep"},
+		caveats:    []string{cavGroundedRef, "条件・体積・軸依存"},
+		answer:     "NatuPy nonlinear resonance & sweep は硬化型片方向ストラップのため単一の線形共振を持ちません。大振幅ほどピークが高周波へシフトしてGainは低下（ゲイン圧縮）し、低次モードはx軸支配的でy軸主モードは高周波側に出ます。ピークやGainは条件・体積・軸依存のため GROUNDED METRICS の値を正とします。",
 		mainQs: []string{
-			"FORM-SoftBodyとはどんなプロジェクトですか？",
-			"FORM-SoftBodyが対応するエンジンと表現を教えて",
-			"FORM-SoftBodyを使う際のライセンス上の注意点は？",
-			"リアルタイムの押し込みや接触に対応するOpenOPPAI実装は？",
-			"Unity 6で事前計算FEM変形を使うツールは？",
-			"FORM-SoftBodyのコード流用が避けられる理由は？",
-			"FORM-SoftBodyは回弾表現に対応していますか？",
-			"FORM-SoftBodyの制約を要約して",
+			"非線形共振と周波数スイープの特徴を教えて",
+			"大振幅で共振ピークがシフトする理由は？",
+			"ゲイン圧縮とはどんな現象ですか？",
+			"NatuPy nonlinear resonance & sweep の x軸と y軸のモード差は？",
+			"片方向ストラップ系の共振は単一の線形共振ですか？",
+			"共振ピークとGainを読むときの注意点は？",
+			"硬化型片方向ストラップの周波数応答を要約して",
 		},
-		blindQs: []string{
-			"FORM-SoftBodyの機能面と法務上の注意点をまとめてください",
-		},
+		blindQs: []string{"振幅依存の周波数応答におけるピーク移動・ゲイン圧縮・軸ごとの差を説明して"},
 	},
 	{
-		category: encCatSingle,
-		topics:   []string{topicOpenOppai},
-		keywords: []string{topicOpenOppai, kwRust, kwWebAssembly, "ジェスチャー"},
-		ragHint:  "openoppai OpenOPPAI エコシステム",
-		answer:   "openoppai（honsunrise/openoppai）はRust製の2D軟体シミュレーションに手ジェスチャー認識とNatuPy 3D統合を組み合わせた実装です。WebAssemblyによるブラウザデモが提供されています。",
+		category:   encCatSingle,
+		topics:     []string{topicSpatial},
+		shortLabel: "空間モード・左右対称性・根拠レベル",
+		keywords:   []string{"PCA", "左右対称", "根拠", "DOUBTFUL"},
+		exactNouns: []string{"NatuPy spatial modes & Evidence Levels", "FEM/MODEL/DOUBTFUL/DOUBTFUL FEM + MODEL"},
+		caveats:    []string{cavChordNotStrain, cavHumanUncomp},
+		answer:     "NatuPy spatial modes & Evidence Levels では19点×3軸はPCA上位3モードで大部分を説明でき位相差は小さめです。純鉛直加振は左右対称ですが横加速度・回旋で差が出ます。根拠は FEM/MODEL/DOUBTFUL/DOUBTFUL FEM + MODEL の4種です。点間距離は弦長変化で皮膚ひずみではない点と人体実測未比較に注意してください。",
 		mainQs: []string{
-			"openoppaiリポジトリの特徴を教えて",
-			"openoppaiはブラウザで動きますか？",
-			"手ジェスチャー認識と連動する実装はどれ？",
-			"openoppaiの2Dと3Dの統合構成を説明して",
-			"WebAssemblyデモを持つ軟体シミュレーションは？",
-			"honsunrise/openoppaiの実装言語は何ですか？",
-			"openoppaiとOpenOPPAIエコシステムの全体像は？",
-			"ブラウザ上で触って試せるプロジェクトを教えて",
+			"空間モード・左右対称性・根拠レベルについて教えて",
+			"19点×3軸の変位はPCA何モードで説明できますか？",
+			"純鉛直加振と横加速度で左右対称性はどう変わりますか？",
+			"FEM/MODEL/DOUBTFUL/DOUBTFUL FEM + MODEL の4段階根拠とは？",
+			"NatuPy spatial modes & Evidence Levels の注意点を教えて",
+			"空間モード解析で位相差は大きいですか？",
+			"点間距離と皮膚ひずみ・根拠レベルの解釈規約は？",
 		},
-		blindQs: []string{
-			"honsunrise/openoppaiが提供する機能とデモ形態を教えてください",
-		},
+		blindQs: []string{"19点空間モード・対称性・4段階の根拠表記と解釈上の留保をまとめてください"},
 	},
 	{
-		category: encCatSingle,
-		topics:   []string{topicSymplect3d},
-		keywords: []string{topicSymplect3d, kwRust, "NVIDIA GPU", "ギャザー"},
-		ragHint:  "symplect3d OpenOPPAI エコシステム",
-		answer:   "symplect3d（皆実つづみ氏）はNVIDIA GPU不要で動作するRust製3D物理・レンダリングエンジンです。服のギャザー変形まで含めて3D物理で連動できる点が特徴です。",
+		category:   encCatSingle,
+		topics:     []string{topicBPM168},
+		shortLabel: "公開前 FEM 研究 BPM 168 (2.8Hz)",
+		keywords:   []string{kwFreq28, "168 BPM", "162〜180 BPM", "K_rest"},
+		exactNouns: []string{kwRuHandle, "pre-release FEM study", "K_rest"},
+		caveats:    []string{kwNonlinearH, "シフト"},
+		answer:     "@ru__ru__ru__ru の pre-release FEM study（公開前FEM研究）ではブラ・スポブラを比較し、固有振動数約2.8Hz（≒168 BPM）が走行歩調（162〜180 BPM）と重なると報告しています。yure は K_rest 固有値分解で f₁ と BPM を算出しますが、実走は非線形硬化と減衰でシフトするため yure sweep で確認します。",
 		mainQs: []string{
-			"symplect3dとはどんなエンジンですか？",
-			"symplect3dのGPU要件と特徴を教えて",
-			"服のギャザーまで3D物理連動するツールは？",
-			"NVIDIA GPUが無くても動く3D物理エンジンは？",
-			"symplect3dの実装言語と作者を教えて",
-			"symplect3dの用途をOpenOPPAIの中で説明して",
-			"衣服変形と連動するOpenOPPAI関連ツールは？",
-			"symplect3dの強みを3行以内で教えて",
+			"公開前 FEM 研究と BPM 168 (2.8Hz) 固有振動数について教えて",
+			"固有振動数 2.8Hz と走行歩調 162〜180 BPM の関係は？",
+			"yure は固有振動数 f₁ と BPM をどうやって算出しますか？",
+			"@ru__ru__ru__ru の公開前FEM研究では何を比較していますか？",
+			"BPM 168 は実走時にも固定値のままですか？",
+			"K_rest 固有値分解と実走シフトの関係を教えて",
+			"走行歩調と 2.8Hz の重なりが意味することは？",
 		},
-		blindQs: []string{
-			"symplect3dの主な特徴とハードウェア前提を教えてください",
-		},
+		blindQs: []string{"公開前 FEM 研究での 2.8Hz ≒ 168 BPM の知見と実走時の非線形シフトを解説して"},
 	},
 	{
-		category: encCatSingle,
-		topics:   []string{topicComfyUI},
-		keywords: []string{topicComfyUI, "ComfyUI", topicNatuPy, "ノード"},
-		ragHint:  "ComfyUI-NatuPy OpenOPPAI エコシステム",
-		answer:   "ComfyUI-NatuPy（東氏）は、画像・動画生成ワークフローのComfyUIへNatuPyの軟組織物理シミュレーションを組み込むノード群です。生成パイプライン内で物理挙動を連携させたい用途に向いています。",
+		category:   encCatSingle,
+		topics:     []string{topicNeDO},
+		shortLabel: "NeDO UE5 布×軟組織双方向接触",
+		keywords:   []string{topicNeDO, "Unreal Engine 5", "双方向接触", "布"},
+		exactNouns: []string{kwNeDORepo, "@MENGYIZHANG10"},
+		caveats:    []string{cavDiffSystem, "直接の精度比較対象ではない"},
+		answer:     "github.com/zhojyu/nedo（@MENGYIZHANG10）は Unreal Engine 5 上で衣服と軟組織の双方向接触・連成変形を扱う別系統研究です。NatuPy の胸郭駆動縮約モデルとは異なり布×軟組織の相互干渉に焦点を当てるため、NatuPy 52ケースFEM検証や yure の縮約係数とは別系統で直接の精度比較対象ではない点に注意してください。",
 		mainQs: []string{
-			"ComfyUI-NatuPyとは何ですか？",
-			"ComfyUIに軟組織物理を組み込むノード群は？",
-			"ComfyUI-NatuPyの役割を教えて",
-			"東氏によるNatuPy連携ツールは何ですか？",
-			"画像生成ワークフローとNatuPyを繋ぐ方法は？",
-			"ComfyUI-NatuPyの用途を簡潔に説明して",
-			"ComfyUIノードとしてNatuPyを使う利点は？",
-			"ComfyUI-NatuPyの特徴をまとめて",
+			"NeDO（UE5 布×軟組織双方向接触）とは何ですか？",
+			"github.com/zhojyu/nedo の作者ハンドルとエンジンは？",
+			"NeDO と NatuPy は同じ検証アプローチですか？",
+			"@MENGYIZHANG10 の双方向接触研究の特徴を教えて",
+			"UE5 で布と軟組織の連成変形を扱う研究は？",
+			"NeDO を NatuPy 52ケースと直接精度比較できますか？",
+			"NeDO の研究焦点と位置づけを簡潔にまとめて",
 		},
-		blindQs: []string{
-			"ワークフロー統合向けのComfyUI-NatuPyとはどんなツールですか？",
-		},
+		blindQs: []string{"UE5 ベースの NeDO 研究が扱う対象と NatuPy との系統差を整理してください"},
 	},
 	{
-		category: encCatSingle,
-		topics:   []string{topicYure},
-		keywords: []string{topicYure, "Go", kwTUI, kwAblation, "GBNF"},
-		ragHint:  "yure OpenOPPAI エコシステム",
-		answer:   "yureはNatuPyをPure Goへ移植した単一バイナリの2D TUI生体力学ワークベンチです。部品アブレーション、非線形共振スイープ、さらにローカルllama-server＋GBNF＋RAGによる実測連動解説を統合しています。",
+		category:   encCatSingle,
+		topics:     []string{topicOpenOppaiNyx},
+		shortLabel: "OpenOPPAI @NyxYujin版 開発休止中",
+		keywords:   []string{kwOpenOPPAI, kwOpenOppaiUI, kwMIT, "ハンドトラッキング"},
+		exactNouns: []string{kwOpenOppaiUI, kwNyxHandle, kwHonRepo},
+		caveats:    []string{cavPaused, kwDiffProject},
+		answer:     "OpenOPPAI / openoppai.com（@NyxYujin）はオリジナル物理デモ・ハンドトラッキング接触版を公開したプロジェクトです。公式サイト openoppai.com は開発休止中ですが、デモのソースコードは MIT 条件で配布済みです。プロジェクト全体の適用範囲は別途確認が必要で、honsunrise/openoppai とは別プロジェクトです。",
 		mainQs: []string{
-			"yureとはどんなCLIツールですか？",
-			"yureがPython依存ゼロで動く理由は？",
-			"yureに搭載されている主要サブコマンドや機能は？",
-			"yureで使えるアブレーションとは何ですか？",
-			"yureのローカルLLM連携方式を教えて",
-			"yureでGBNFとRAGを併用する目的は？",
-			"2D TUIで側面断面や共振マップを見るツールは？",
-			"yureの位置づけをOpenOPPAIの中で説明して",
+			"OpenOPPAI（@NyxYujin版・開発休止中）について教えて",
+			"openoppai.com の現在の状態とライセンスは？",
+			"@NyxYujin 版のデモソースは配布されていますか？",
+			"@NyxYujin 版 OpenOPPAI はハンドトラッキングに対応していますか？",
+			"OpenOPPAI（@NyxYujin）は honsunrise/openoppai と同じですか？",
+			"openoppai.com の注意点を簡潔に教えて",
+			"@NyxYujin によるオリジナル物理デモの状況をまとめて",
 		},
-		blindQs: []string{
-			"本CLIであるyureの技術構成と検証機能を要約してください",
-		},
+		blindQs: []string{"@NyxYujin 側の OpenOPPAI の公開状況・MIT配布範囲・同名別実装との区別を述べて"},
 	},
 	{
-		category: encCatSingle,
-		topics:   []string{topicEvolvedBra},
-		keywords: []string{topicEvolvedBra, "過圧縮", "ブラ", "進化的探索"},
-		ragHint:  "Evolved Bra OpenOPPAI エコシステム",
-		answer:   "Evolved Braは、過度な圧縮（過圧縮）を避けながら揺れを効果的に抑えるブラ拘束条件を、進化的探索によって見つけ出すプロジェクトです。",
+		category:   encCatSingle,
+		topics:     []string{topicGMstudent},
+		shortLabel: "@GMstudent016 独自 FEM 実験",
+		keywords:   []string{topicGMstudent, kwFEM, "自己評価", "境界条件"},
+		exactNouns: []string{topicGMstudent},
+		caveats:    []string{"別条件", cavCannotMerge},
+		answer:     "@GMstudent016 による独自 FEM 実験の自己評価レポートは、軟組織 FEM 試作の境界条件・物性仮定の妥当性を検証した独立報告です。NatuPy 同梱の52ケース FEM データセットとは別条件の実験であるため、変位や誤差数値は直接合算できない点に注意が必要です。",
 		mainQs: []string{
-			"Evolved Braとはどんなプロジェクトですか？",
-			"Evolved Braの最適化目標を教えて",
-			"過圧縮を避けるブラ設計を探索する取り組みは？",
-			"Evolved Braはどんな手法を使っていますか？",
-			"Evolved Braにおける揺れ抑制と快適性のバランスは？",
-			"Evolved Braの目的を簡潔に説明して",
-			"支持具条件の進化的探索プロジェクト名は？",
-			"Evolved BraをOpenOPPAIの文脈で紹介して",
+			"独自 FEM 実験の自己評価（@GMstudent016）とは？",
+			"@GMstudent016 のレポートは何を評価していますか？",
+			"@GMstudent016 の FEM 結果を NatuPy 52ケースと合算できますか？",
+			"境界条件と物性仮定を自己評価した独立FEM試作は？",
+			"@GMstudent016 の位置づけと注意点を教えて",
+			"独自FEM実験の報告が提供する知見は何ですか？",
+			"@GMstudent016 の作者報告と NatuPy のデータセットの関係は？",
 		},
-		blindQs: []string{
-			"進化的アプローチを用いるEvolved Braの狙いを教えてください",
-		},
+		blindQs: []string{"@GMstudent016 の独立 FEM 試作レポートの趣旨と NatuPy 検証値との非合算ルールを説明して"},
 	},
 	{
-		category: encCatSingle,
-		topics:   []string{topicTawawa},
-		keywords: []string{topicTawawa, "非FEM", "リアルタイム"},
-		ragHint:  "Tawawa Engine OpenOPPAI エコシステム",
-		answer:   "Tawawa Engineは、有限要素法（FEM）蒸留系ではない非FEM系のリアルタイム軟組織シミュレーションエンジンです。",
+		category:   encCatSingle,
+		topics:     []string{topicEvolvedBra},
+		shortLabel: "evolved-bra 遺伝的アルゴリズム ブラ拘束",
+		keywords:   []string{kwEvolvedBra, "遺伝的アルゴリズム", "過圧縮", "V2", kwBodies21},
+		exactNouns: []string{kwEvolvedBra, "@Yu_muimi"},
+		caveats:    []string{cavUnverified, "シミュレーション上の拘束条件最適化"},
+		answer:     "evolved-bra（@Yu_muimi）は遺伝的アルゴリズムで「揺れ抑制」と「過圧縮（過度な締め付け）回避」の両立を図るブラ拘束探索プロジェクトです。V2で21体比較まで実施していますが、あくまでシミュレーション上の拘束条件最適化であり人体での着用評価・実測快適性とは未検証です。",
 		mainQs: []string{
-			"Tawawa Engineとは何ですか？",
-			"Tawawa EngineはFEMベースのモデルですか？",
-			"非FEM系のリアルタイム軟組織エンジンを教えて",
-			"Tawawa Engineの分類と特徴を説明して",
-			"OpenOPPAIに含まれる非FEM系エンジンは？",
-			"Tawawa EngineとFEM蒸留系モデルの立ち位置の違いは？",
-			"Tawawa Engineの概要を短く教えて",
-			"リアルタイム重視の非FEM実装を教えて",
+			"evolved-bra（遺伝的アルゴリズムによるブラ拘束探索）とは？",
+			"evolved-bra の作者ハンドルと最適化手法を教えて",
+			"evolved-bra の V2 では何体の比較を行いましたか？",
+			"evolved-bra は過圧縮をどう扱っていますか？",
+			"evolved-bra の快適性は人体で実測済みですか？",
+			"@Yu_muimi の evolved-bra のトレードオフ検証とは？",
+			"ブラ拘束を遺伝的アルゴリズムで探索するプロジェクトは？",
 		},
-		blindQs: []string{
-			"Tawawa EngineがFEM系実装とどう分類上異なるか教えてください",
-		},
+		blindQs: []string{"@Yu_muimi が手掛ける evolved-bra の探索目的・V2規模・人体評価上の留保を要約して"},
 	},
 	{
-		category: encCatSingle,
-		topics:   []string{"Scurr 2009"},
-		keywords: []string{"Scurr", "2009", "8の字", "トレッドミル"},
-		ragHint:  "Scurr 2009 8の字",
-		answer:   "Scurr et al. (2009, J. Appl. Biomech.)は、トレッドミル走行中における胸部の特徴的な8の字軌道（figure-of-eight trajectory）を報告した基礎生体力学論文です。",
+		category:   encCatSingle,
+		topics:     []string{topicNatuRust},
+		shortLabel: "NatuRust Rust 高速移植版",
+		keywords:   []string{topicNatuRust, kwRust, "約200倍速", "30人同時デモ"},
+		exactNouns: []string{kwNatuRustID, "@hspeeddigital"},
+		caveats:    []string{"条件依存", cavNotUniformBM},
+		answer:     "takurot/NatuRust（@hspeeddigital）は NatuPy と同一数式を Rust へ移植した独立再現で、M2で約3µs/step・約200倍速、60fps同時実行数は約12人から約2,500人へ拡大と報告しています。Pythonバインディングと30人同時デモを備えますが、人数は条件依存で描画コスト等を含む統一ベンチマークではない点に注意してください。",
 		mainQs: []string{
-			"Scurr 2009年の論文は何を報告していますか？",
-			"8の字軌道を報告した学術論文を教えて",
-			"Scurr et al. (2009)の掲載誌と知見は？",
-			"トレッドミル走行時の軌道特徴を示した文献は？",
-			"figure-of-eight trajectoryとはどの論文の知見？",
-			"Scurr 2009はyureのどの可視化と関係しますか？",
-			"走行中の胸部軌道を記述した2009年論文を説明して",
-			"Scurr 2009の要点を簡潔に教えて",
+			"NatuRust（Rust 高速移植版）の特徴を教えて",
+			"takurot/NatuRust の作者と速度報告は？",
+			"NatuRust の60fps同時実行数は何人と報告されていますか？",
+			"NatuRust は Python バインディングや30人同時デモがありますか？",
+			"NatuRust の約2,500人は統一ベンチマークの結果ですか？",
+			"@hspeeddigital による Rust 移植の留保点は？",
+			"NatuPy 同一数式を M2 で約3µs/step にした実装は？",
 		},
-		blindQs: []string{
-			"Scurr et al. (2009)が示した走行時軌道のポイントを教えてください",
-		},
+		blindQs: []string{"takurot/NatuRust の性能報告値・提供機能・ベンチマーク上の注意点を述べてください"},
 	},
 	{
-		category: encCatSingle,
-		topics:   []string{"Zhou 2012"},
-		keywords: []string{"Zhou", "2012", "蝶形", "多軸"},
-		ragHint:  "Zhou 2012 蝶形",
-		answer:   "Zhou et al. (2012, Textile Res. J.)は、蝶形軌道（butterfly-like trajectory）と、鉛直・内外側・前後の多軸成分が連成する挙動を報告した学術論文です。",
+		category:   encCatSingle,
+		topics:     []string{topicSymplect3d},
+		shortLabel: "symplect3d v0.4.0 CPU 4K 二層布",
+		keywords:   []string{kwSymplect, kwRust, "二層布", "ギャザー", "4K"},
+		exactNouns: []string{kwSymplect, "@tuzuminami", "皆実つづみ"},
+		caveats:    []string{"人体実測に対する精度を意味しない"},
+		answer:     "symplect3d v0.4.0（@tuzuminami / 皆実つづみ）は Rust 3D物理・描画エンジンです。NatuPy の Rust 再現（Python版差<0.000001mm）に加えて二層布と服のギャザー変形を3D物理連動し、CPUのみで4K描画（NVIDIA GPU不要）します。なお高精度一致は NatuPy 数式への検証値であり人体実測に対する精度を意味しない点に注意です。",
 		mainQs: []string{
-			"Zhou 2012年の論文は何を報告していますか？",
-			"蝶形軌道を示した基礎生体力学文献は？",
-			"Zhou et al. (2012)の掲載誌と内容は？",
-			"多軸成分の連成挙動を報告した2012年論文を教えて",
-			"butterfly-like trajectoryとはどの研究の知見？",
-			"鉛直・内外側・前後の連成を議論した論文は？",
-			"Zhou 2012の要点を簡潔にまとめて",
-			"Zhou 2012年の研究成果を説明して",
+			"symplect3d v0.4.0 の特徴とハードウェア要件を教えて",
+			"symplect3d の Python 版との差はどのくらいですか？",
+			"symplect3d v0.4.0 は NVIDIA GPU が必要ですか？",
+			"@tuzuminami（皆実つづみ）氏の二層布・ギャザー機能とは？",
+			"symplect3d の <0.000001mm は人体実測の精度ですか？",
+			"CPUのみで4K描画する NatuPy Rust 再現エンジンは？",
+			"symplect3d v0.4.0 の注意点を簡潔に教えて",
 		},
-		blindQs: []string{
-			"Zhou et al. (2012)の軌道研究で押さえるべき特徴を教えてください",
-		},
-	},
-}
-
-var encCompareItems = []encItem{
-	{
-		category: encCatComparison,
-		topics:   []string{topicNatuPy, topicNatuRust},
-		keywords: []string{topicNatuPy, topicNatuRust, kwRust, "200倍", "Python"},
-		ragHint:  "NatuPy NatuRust 比較",
-		answer:   "NatuPyはPython製の基準実装（約1 ms/frame・論文付き・MIT）で、NatuRustは同数式をRust移植して約200倍速（M2で約3 µs/step）に高速化した実装です。NatuRustにはPythonバインディングもあり、30人同時デモのような高負荷用途に向きます。",
-		mainQs: []string{
-			"NatuPyとNatuRustの違いを比較して",
-			"NatuRustはNatuPyと数式が違うのですか？",
-			"NatuPyとNatuRustは速度がどれくらい違いますか？",
-			"基準実装と高速Rust移植の使い分けを教えて",
-			"Python版とRust版のNatuPy系の差を説明して",
-			"NatuPyからNatuRustへ切り替えるメリットは？",
-		},
-		blindQs: []string{
-			"NatuPyとNatuRustの性能面・用途面の相違点を整理してください",
-		},
+		blindQs: []string{"皆実つづみ氏の symplect3d v0.4.0 の主要機能と精度数値の意味合いを整理して"},
 	},
 	{
-		category: encCatComparison,
-		topics:   []string{topicNatuPy, topicYure},
-		keywords: []string{topicNatuPy, topicYure, "Go", kwTUI, kwAblation},
-		ragHint:  "NatuPy yure 比較",
-		answer:   "NatuPyがPythonの数値ライブラリ基準実装であるのに対し、yureは同数式をPure Goへ移植した単一バイナリの2D TUI生体力学ワークベンチです。yureでは部品アブレーション・共振スイープ・ローカルLLM解説をPython不要で実行できます。",
+		category:   encCatSingle,
+		topics:     []string{topicOpenOppaiHon},
+		shortLabel: "honsunrise/openoppai Rust/WASM版",
+		keywords:   []string{kwHonRepo, kwRust, kwWebAsm, "手ジェスチャー"},
+		exactNouns: []string{kwHonRepo, "NyxYujin"},
+		caveats:    []string{cavPaused, "別実装"},
+		answer:     "honsunrise/openoppai は Rust 製2D軟体物理＋手ジェスチャー認識＋NatuPy 3D統合による WebAssembly ブラウザデモです。NyxYujin の2Dデモと NatuPy の3Dモデルを移植元として明記する独立再現で、@NyxYujin版（openoppai.com・開発休止中）とは作者・構成とも異なる同名の別実装です。",
 		mainQs: []string{
-			"NatuPyとyureの違いを教えて",
-			"yureをPure Goで作る意義は何ですか？",
-			"PythonのNatuPyとGoのyureの役割分担は？",
-			"yureはNatuPyより何が観察しやすいですか？",
-			"NatuPyとyureの比較を簡潔にまとめて",
-			"研究検証の観点でNatuPyとyureはどう違う？",
+			"openoppai（honsunrise/openoppai・Rust/WASM版）とは？",
+			"honsunrise/openoppai の構成と移植元を教えて",
+			"WebAssembly ブラウザデモと手ジェスチャーを持つ実装は？",
+			"honsunrise/openoppai は @NyxYujin 版と同一ですか？",
+			"Rust製2D軟体と NatuPy 3D統合を組み合わせたデモは？",
+			"honsunrise/openoppai の位置づけと注意点を教えて",
+			"ブラウザで動く WASM 版 openoppai を要約して",
 		},
-		blindQs: []string{
-			"NatuPyとyureの実装言語とワークフロー上の差を説明してください",
-		},
+		blindQs: []string{"honsunrise/openoppai の技術構成・移植元明記・同名別プロジェクトとの違いを説明して"},
 	},
 	{
-		category: encCatComparison,
-		topics:   []string{topicNatuRust, topicYure},
-		keywords: []string{topicNatuRust, topicYure, "200倍", kwTUI, kwAblation},
-		ragHint:  "NatuRust yure 比較",
-		answer:   "NatuRustは30人同時デモもこなす約200倍速のRust計算ライブラリで、yureは2D TUI上での可視化・部品アブレーション・共振解析・ローカルLLM解説に特化したGo製CLIです。大量実行速度ならNatuRust、対話的な科学解剖ならyureが適しています。",
+		category:   encCatSingle,
+		topics:     []string{topicFORM},
+		shortLabel: "FORM-SoftBody Unity 6 接触",
+		keywords:   []string{topicFORM, kwUnity6, "事前計算FEM", "押し込み"},
+		exactNouns: []string{kwFORMRepo, kwUnity6},
+		caveats:    []string{cavNoLicense, cavNoCodeReuse, "概要比較のみ"},
+		answer:     "yuyexili/FORM-SoftBody は Unity 6 向けに事前計算FEM変形とリアルタイム接触・押し込み・回弾表現を組み合わせた実装で、外部接触応答を重視します。ただしリポジトリにライセンス未記載のためコード流用不可であり、本知識ベースでは概要比較のみに留めます。",
 		mainQs: []string{
-			"NatuRustとyureの違いを教えて",
-			"NatuRustとyureはどちらを選ぶべきですか？",
-			"高速計算のNatuRustとワークベンチのyureの比較は？",
-			"NatuRustとyureの目的の違いを説明して",
-			"GoのyureとRustのNatuRustの特徴を比較して",
-			"NatuRustとyureをどう使い分けますか？",
+			"FORM-SoftBody（Unity 6 事前計算FEM＋リアルタイム接触）とは？",
+			"yuyexili/FORM-SoftBody の特徴と NatuPy との違いは？",
+			"FORM-SoftBody のライセンス状況はどうなっていますか？",
+			"FORM-SoftBody のコードを流用してよいですか？",
+			"Unity 6 で押し込み・回弾表現に対応する実装は？",
+			"FORM-SoftBody を扱う際の法務上の制約は？",
+			"事前計算FEMとリアルタイム接触を組み合わせた Unity 6 実装は？",
 		},
-		blindQs: []string{
-			"用途選定の視点からNatuRustとyureの違いを解説してください",
-		},
+		blindQs: []string{"yuyexili/FORM-SoftBody の接触機能とライセンス上の利用制限を要約してください"},
 	},
 	{
-		category: encCatComparison,
-		topics:   []string{topicNatuRust, topicOpenOppai},
-		keywords: []string{topicNatuRust, topicOpenOppai, kwWebAssembly, "ジェスチャー", "30人"},
-		ragHint:  "NatuRust openoppai",
-		answer:   "どちらもRustを活用しますが、NatuRustはNatuPy同数式の超高速エンジン（約3 µs/step・Python連携・30人同時デモ）です。一方openoppaiは2D軟体物理と手ジェスチャー認識、NatuPy 3D統合、WebAssemblyブラウザデモを特徴とします。",
+		category:   encCatSingle,
+		topics:     []string{topicComfyUI},
+		shortLabel: "ComfyUI-NatuPy ワークフロー統合ノード",
+		keywords:   []string{topicComfyUI, "ComfyUI", "東氏", "ノード"},
+		exactNouns: []string{topicComfyUI, "東氏"},
+		caveats:    []string{cavUnverified},
+		answer:     "ComfyUI-NatuPy（東氏）は画像・動画生成ワークフローの ComfyUI へ NatuPy 軟組織物理を組み込む独立再現カスタムノード群です。生成処理内で物理挙動を連携させたい制作用途に向きますが、他 ComfyUI 物理モデルとの統一検証（定量精度比較）は未検証テーマとして残ります。",
 		mainQs: []string{
-			"NatuRustとopenoppaiの違いは？",
-			"同じRust実装でもNatuRustとopenoppaiはどう違う？",
-			"openoppaiとNatuRustの用途比較を教えて",
-			"ブラウザデモ向きなのはNatuRustとopenoppaiのどちら？",
-			"手ジェスチャーと30人同時デモの対応実装を整理して",
-			"NatuRustとopenoppaiの特徴を並べて説明して",
+			"ComfyUI-NatuPy（ComfyUI ワークフロー統合ノード群）とは？",
+			"ComfyUI-NatuPy の作者と想定用途を教えて",
+			"東氏の ComfyUI カスタムノードは何を連携しますか？",
+			"ComfyUI-NatuPy は他物理モデルと定量比較済みですか？",
+			"画像・動画生成ワークフローに NatuPy を組み込むノード群は？",
+			"ComfyUI-NatuPy の注意点・未検証課題を教えて",
+			"生成処理内で軟組織物理を使うツールを要約して",
 		},
-		blindQs: []string{
-			"同じRust系であるNatuRustとopenoppaiの差別化点を教えてください",
-		},
+		blindQs: []string{"東氏の ComfyUI-NatuPy の役割と残っている定量比較課題を説明して"},
 	},
 	{
-		category: encCatComparison,
-		topics:   []string{topicFORM, topicNatuPy},
-		keywords: []string{topicFORM, topicNatuPy, "Unity 6", "接触", "ライセンス未記載"},
-		ragHint:  "FORM-SoftBody NatuPy",
-		answer:   "NatuPyはMITライセンスのPython縮約モデルで自由運動の蒸留シミュレーションに特化しています。FORM-SoftBodyはUnity 6向けで事前計算FEM変形に加えて接触・押し込み・回弾に対応しますが、ライセンス未記載のため概要比較のみに留めます。",
+		category:   encCatSingle,
+		topics:     []string{topicYure},
+		shortLabel: "yure Pure Go 2D TUI ワークベンチ",
+		keywords:   []string{topicYure, kwPureGo, kwTUI, "Compare3", "GBNF"},
+		exactNouns: []string{kwYureRepo, kwPureGo, "<=0.0011mm"},
+		caveats:    []string{cavHumanUncomp, "--adult必須"},
+		answer:     "github.com/hibalos/yure（Pure Go CLI）は NatuPy を移植し52件FEM一致（<=0.0011mm）を確認した単一バイナリの2D TUI生体力学ワークベンチです。アブレーション・Compare3レンズ・BPM軸スイープ・極小LLM（llama-server+GBNF+RAG）を統合しますが、対FEM検証モデルで人体実測未比較かつ --adult必須です。",
 		mainQs: []string{
-			"FORM-SoftBodyとNatuPyの違いを比較して",
-			"接触や押し込みが必要なときNatuPyとFORM-SoftBodyの差は？",
-			"FORM-SoftBodyとNatuPyのライセンス条件の違いは？",
-			"Unity向けとPython基準実装の違いを説明して",
-			"NatuPyにないFORM-SoftBodyの特徴と制約は？",
-			"FORM-SoftBodyとNatuPyのどちらをコード参照すべき？",
+			"yure（Pure Go 2D TUI 生体力学ワークベンチ）とは？",
+			"github.com/hibalos/yure の FEM 一致精度と主要機能は？",
+			"yure の Compare3レンズとローカルLLM連携方式を教えて",
+			"yure は人体実測で検証されたツールですか？",
+			"yure を実行する際の必須フラグと根拠前提は？",
+			"Pure Go で NatuPy を移植した単一バイナリCLIの特徴は？",
+			"BPM軸スイープと GBNF+RAG を備えるワークベンチは？",
 		},
-		blindQs: []string{
-			"NatuPyとFORM-SoftBodyの機能差およびライセンス上の差を教えてください",
-		},
+		blindQs: []string{"github.com/hibalos/yure の実装構成・FEM精度・利用前提と注意点を整理して"},
 	},
 	{
-		category: encCatComparison,
-		topics:   []string{topicSymplect3d, topicOpenOppai},
-		keywords: []string{topicSymplect3d, topicOpenOppai, "NVIDIA GPU", "ギャザー", kwWebAssembly},
-		ragHint:  "symplect3d openoppai",
-		answer:   "symplect3dはNVIDIA GPU不要のRust 3D物理・レンダリングエンジンで、服のギャザーまで3D物理連動します。openoppaiは2D軟体＋手ジェスチャー認識＋NatuPy 3D統合とWebAssemblyブラウザデモを備える点が異なります。",
+		category:   encCatSingle,
+		topics:     []string{topicRTX5080},
+		shortLabel: "CUDA RTX 5080 3万人@60fps 報告",
+		keywords:   []string{kwRTX5080, "CUDA", "3万人", kwFPS60},
+		exactNouns: []string{kwPyrin, kwRTX5080, "CUDA"},
+		caveats:    []string{cavUnpublished, cavNoSimpleCmp},
+		answer:     "@PyRIN3 の RTX 5080 CUDA report は、GPU並列計算で3万人を60fps駆動したとの作者報告です。ただし状態次元・サブステップ・描画有無・転送含む計測範囲がすべて条件未公開のため、NatuRust 等との単純比較は不可である点に注意してください。",
 		mainQs: []string{
-			"symplect3dとopenoppaiの違いを教えて",
-			"服のギャザー連動とブラウザデモのどちらを重視すべき？",
-			"symplect3dとopenoppaiの使い分けは？",
-			"Rust製ツールとしてsymplect3dとopenoppaiを比較して",
-			"GPU不要の3D描画と手ジェスチャー2D軟体の違いは？",
-			"symplect3dとopenoppaiの得意領域を説明して",
+			"CUDA RTX 5080（3万人@60fps 報告）とは何ですか？",
+			"@PyRIN3 の RTX 5080 報告はどこまで公開されていますか？",
+			"RTX 5080 の3万人@60fps を NatuRust と直接比べられますか？",
+			"CUDA 3万人60fps報告で未公開の検証条件は何ですか？",
+			"大規模GPU並列報告の @PyRIN3 について注意点を教えて",
+			"結果のみ公開されている RTX 5080 報告の評価は？",
+			"GPU 並列計算の参考事例 RTX 5080 の概要をまとめて",
 		},
-		blindQs: []string{
-			"symplect3dとopenoppaiの設計方針の違いをまとめてください",
-		},
+		blindQs: []string{"@PyRIN3 の RTX 5080 CUDA 報告の内容と単純比較できない具体的理由を述べて"},
 	},
 	{
-		category: encCatComparison,
-		topics:   []string{topicComfyUI, topicYure},
-		keywords: []string{topicComfyUI, topicYure, "ノード", kwTUI, kwAblation},
-		ragHint:  "ComfyUI-NatuPy yure",
-		answer:   "ComfyUI-NatuPyは生成AIワークフローのComfyUIにNatuPy物理を組み込むノード群です。yureは2D TUIでFEM誤差・ストラップ張力・部品アブレーション・共振スイープを対話的に検証する科学ワークベンチです。",
+		category:   encCatSingle,
+		topics:     []string{topicEnginePorts},
+		shortLabel: "Unity・PlotPhysics・natupy-motion",
+		keywords:   []string{kwPlotPhys, "VRChat", kwNatupyMot, "108通り"},
+		exactNouns: []string{"@haribote0073", "@nexrushvr", "@kumi0708", kwPlotPhys, kwNatupyMot},
+		caveats:    []string{"座標系・重力符号・fpsが異なる", "yure doctor"},
+		answer:     "エンジン展開事例として @haribote0073 の Unity 組込、@nexrushvr の VRChat PlotPhysics、@kumi0708 の natupy-motion（Three.js/UE5 で歩く・走る・跳ぶ108通り比較）があります。エンジン間で座標系・重力符号・fpsが異なるため yure doctor で確認してください。",
 		mainQs: []string{
-			"ComfyUI-NatuPyとyureの違いは？",
-			"生成ワークフロー用と解析TUI用の違いを教えて",
-			"ComfyUI-NatuPyとyureはどう使い分けますか？",
-			"ノード連携のComfyUI-NatuPyとGo CLIのyureを比較して",
-			"物理学の検証に向くのはyureとComfyUI-NatuPyのどちら？",
-			"ComfyUI-NatuPyとyureの役割分担を説明して",
+			"Unity 検証・PlotPhysics（VRChat）・natupy-motion の事例を教えて",
+			"@kumi0708 の natupy-motion はどんな比較をしていますか？",
+			"@nexrushvr の PlotPhysics はどのプラットフォーム向けですか？",
+			"@haribote0073 の事例とゲームエンジン展開時の注意点は？",
+			"Three.js/UE5 で108通り比較したプロジェクトは何ですか？",
+			"エンジン間で座標系や重力符号が違うとき何を使いますか？",
+			"VRChat と Unity の NatuPy 関連実装事例をまとめて",
 		},
-		blindQs: []string{
-			"ComfyUI-NatuPyとyureの想定ユーザーと機能差を教えてください",
-		},
+		blindQs: []string{"@haribote0073・@nexrushvr・@kumi0708 の展開事例と検証時チェック手段を要約して"},
 	},
 	{
-		category: encCatComparison,
-		topics:   []string{topicEvolvedBra, topicTawawa},
-		keywords: []string{topicEvolvedBra, topicTawawa, "過圧縮", "進化的探索", "非FEM"},
-		ragHint:  "Evolved Bra Tawawa Engine",
-		answer:   "Evolved Braは過圧縮を避けつつ揺れを抑えるブラ拘束条件の進化的探索プロジェクトです。Tawawa Engineは非FEM系のリアルタイム軟組織シミュレーションエンジンであり、アプローチと目的が異なります。",
+		category:   encCatSingle,
+		topics:     []string{topicTawawa},
+		shortLabel: "Tawawa Engine 非FEM系エンジン",
+		keywords:   []string{topicTawawa, "非FEM", "リアルタイム"},
+		exactNouns: []string{topicTawawa},
+		caveats:    []string{cavDirectNoCmp},
+		answer:     "Tawawa Engine は FEM 蒸留系（NatuPy 系統）とは異なる非FEMアプローチのリアルタイム軟組織エンジンです。表現速度や対話性を重視した作者報告の系統であり、数式構成や FEM 参照データが異なるため NatuPy 52ケースの RMSE とは直接比較しない点に注意してください。",
 		mainQs: []string{
-			"Evolved BraとTawawa Engineの違いを教えて",
-			"拘束条件の探索と非FEMエンジンの比較をして",
-			"Evolved BraとTawawa Engineの役割を整理して",
-			"Tawawa EngineとEvolved Braは同じ系統ですか？",
-			"Evolved BraとTawawa Engineの目的の違いは？",
-			"ブラ設計最適化とリアルタイムエンジンの差を説明して",
+			"Tawawa Engine（非FEM系リアルタイム軟組織エンジン）とは？",
+			"Tawawa Engine は NatuPy と同じ FEM 蒸留系ですか？",
+			"Tawawa Engine と NatuPy 52ケースの RMSE を比較できますか？",
+			"表現速度や対話性を重視する非FEM系エンジンは？",
+			"Tawawa Engine の位置づけと注意点を教えて",
+			"非FEMアプローチの軟組織エンジンの概要をまとめて",
+			"Tawawa Engine が直接比較対象外である理由は？",
 		},
-		blindQs: []string{
-			"Evolved BraとTawawa Engineが解決しようとする課題の差を教えてください",
-		},
+		blindQs: []string{"Tawawa Engine の分類上の特徴と NatuPy RMSE と比べない理由を説明して"},
 	},
 	{
-		category: encCatComparison,
-		topics:   []string{"Scurr 2009", "Zhou 2012"},
-		keywords: []string{"Scurr", "2009", "Zhou", "2012", "8の字", "蝶形"},
-		ragHint:  "Scurr 2009 Zhou 2012",
-		answer:   "Scurr et al. (2009)はトレッドミル走行中の8の字軌道（figure-of-eight trajectory）を報告しました。Zhou et al. (2012)は蝶形軌道（butterfly-like trajectory）と鉛直・内外側・前後の多軸連成挙動を報告しており、多軸軌道理解を補完し合います。",
+		category:   encCatSingle,
+		topics:     []string{topicOtherParts},
+		shortLabel: "他部位・衣服応用 スカート・髪・MomoPhys",
+		keywords:   []string{"スカート", "腰布", kwMomoPhys, "約20倍速"},
+		exactNouns: []string{"@towa_aidev", "@gf_t97", "@myriad_games", kwMomoPhys},
+		caveats:    []string{cavDifferentScope, "定量検証範囲は個別確認要"},
+		answer:     "縮約物理の周辺部位・衣服応用として、@towa_aidev のスカート（CPU1コア布シム比約20倍速・GPU差なし）、@gf_t97 の髪・腰布、@myriad_games のお尻・太もも MomoPhys があります。胸部19点FEM検証52件とは対象領域が異なり定量検証範囲は個別確認要です。",
 		mainQs: []string{
-			"Scurr 2009とZhou 2012の軌道報告の違いは？",
-			"8の字軌道と蝶形軌道はそれぞれ誰の論文ですか？",
-			"Scurr 2009年とZhou 2012年の比較を教えて",
-			"トレッドミル走行軌道と多軸連成研究の差を説明して",
-			"Scurr et al. (2009)とZhou et al. (2012)を並べて解説して",
-			"2つの基礎生体力学論文の特徴を比較して",
+			"他部位・衣服への応用（スカート・髪・腰布・MomoPhys）を教えて",
+			"@towa_aidev のスカート実装の速度報告は？",
+			"@gf_t97 と @myriad_games はそれぞれどの部位に応用していますか？",
+			"お尻・太ももの MomoPhys は胸部52件と同等に検証済みですか？",
+			"スカート・髪・腰布への縮約物理応用をまとめて",
+			"@towa_aidev / @gf_t97 / @myriad_games の注意点は？",
+			"CPU1コア布シム比約20倍速と報告された応用部位は？",
 		},
-		blindQs: []string{
-			"Scurr 2009年論文とZhou 2012年論文の主な相違点を要約してください",
-		},
-	},
-}
-
-var encUseCaseItems = []encItem{
-	{
-		category: "use_case",
-		topics:   []string{topicNatuRust, topicOpenOppai, topicFORM},
-		keywords: []string{topicNatuRust, topicOpenOppai, topicFORM, "30人", kwWebAssembly, "Unity 6"},
-		ragHint:  "NatuRust openoppai FORM-SoftBody",
-		answer:   "30人規模の高速演算ならNatuRust、ブラウザのWebAssemblyデモ＋手ジェスチャー連携ならopenoppaiが適しています。Unity 6での接触・押し込み表現はFORM-SoftBodyが該当しますが、ライセンス未記載のため概要比較のみに留めます。",
-		mainQs: []string{
-			"30人同時・ブラウザデモ・Unity接触ではそれぞれ何を選ぶべき？",
-			"用途別にNatuRust・openoppai・FORM-SoftBodyを選んで",
-			"リアルタイムデモ制作に合うOpenOPPAI実装の選定基準は？",
-			"多人数シミュレーションとWebデモで使うツールを教えて",
-		},
-		blindQs: []string{
-			"実行環境（多人数/Web/Unity 6）に応じたOpenOPPAI実装の選び方を教えてください",
-		},
+		blindQs: []string{"胸部以外の部位・衣服への3つの応用例と胸部52件検証とのスコープ差を整理して"},
 	},
 	{
-		category: "use_case",
-		topics:   []string{topicSymplect3d, topicComfyUI, topicYure},
-		keywords: []string{topicSymplect3d, topicComfyUI, topicYure, "NVIDIA GPU", "ノード", kwTUI},
-		ragHint:  "symplect3d ComfyUI-NatuPy yure",
-		answer:   "NVIDIA GPU不要で服のギャザーまで3D連動するならsymplect3d、ComfyUIのワークフローへノードとして組み込むならComfyUI-NatuPy、Python不要の2D TUIでアブレーションやローカルLLM解説を行うならyureが最適です。",
+		category:   encCatSingle,
+		topics:     []string{topicPhysBone},
+		shortLabel: "PhysBone 再現検証 @_clip_out_",
+		keywords:   []string{kwPhysBone, kwSpringBone, "底抜け", "位相遅れ"},
+		exactNouns: []string{kwClipHandle, kwPhysBone, kwSpringBone},
+		caveats:    []string{"過度に硬くなる", "yure fig --lens physbone"},
+		answer:     "@_clip_out_ の PhysBone comparison では、両方向バネ（PhysBone/SpringBone）は振幅合わせで底抜けと位相遅れが生じ、下死点タイミングを合わせるほどバネが過度に硬くなる構造差を指摘しています。yure fig --lens physbone でk倍率・Δt・PtP比を比較可能です。",
 		mainQs: []string{
-			"GPU不要3D・ComfyUI連携・TUI物理検証のおすすめツールは？",
-			"symplect3d・ComfyUI-NatuPy・yureの選定指針を教えて",
-			"服のギャザー連動とノード連携と部品解剖の担当ツールは？",
-			"OpenOPPAIの中で制作・検証用途別にツールを分類して",
+			"PhysBone 再現検証（@_clip_out_）の内容を教えて",
+			"両方向バネ PhysBone/SpringBone で振幅を合わせると何が起きますか？",
+			"下死点タイミングを合わせると PhysBone はどうなりますか？",
+			"@_clip_out_ の指摘を確認する yure コマンドは？",
+			"PhysBone が過度に硬くなる構造的な原因は？",
+			"SpringBone 再現検証で観察される底抜けと位相遅れとは？",
+			"PhysBone 再現検証の要点を3行以内で教えて",
 		},
-		blindQs: []string{
-			"制作ワークフローと科学検証でsymplect3d/ComfyUI-NatuPy/yureをどう選びますか？",
-		},
+		blindQs: []string{"@_clip_out_ が報告した PhysBone/SpringBone の硬化トレードオフと検証コマンドを説明して"},
 	},
 	{
-		category: "use_case",
-		topics:   []string{topicNatuPy, topicEvolvedBra, topicTawawa},
-		keywords: []string{topicNatuPy, topicEvolvedBra, topicTawawa, kwFEM, "過圧縮", "非FEM"},
-		ragHint:  "NatuPy Evolved Bra Tawawa Engine",
-		answer:   "論文付きのFEM蒸留基準モデルを検証するならNatuPy、過圧縮を避けるブラ設計を探索するならEvolved Bra、非FEMのリアルタイム表現を参照するならTawawa Engineが対応します。",
+		category:   encCatSingle,
+		topics:     []string{topicBraDirection},
+		shortLabel: "ブラ効果の方向・共振周波数依存 @mechamacha0120",
+		keywords:   []string{kwMechHandle, "加振軸", "増幅側", "ΔGain%"},
+		exactNouns: []string{kwMechHandle, "yure sweep --compare bra --axes x,y,z"},
+		caveats:    []string{cavNotSingleRate},
+		answer:     "@mechamacha0120 の指摘によれば、ブラによる揺れ抑制率は全方向・全周波数で一定ではなく、加振軸(x/y/z)と共振ピークのシフト方向で大きく変わり、特定帯域では増幅側に転じる場合もあります。単一の抑制率では表現できないため yure sweep --compare bra --axes x,y,z でΔGain%分布を検証します。",
 		mainQs: []string{
-			"基準FEMモデル・ブラ設計探索・非FEMエンジンをそれぞれ教えて",
-			"NatuPy・Evolved Bra・Tawawa Engineの用途の違いは？",
-			"研究目的別にFEM蒸留系と進化的探索と非FEM系を使い分けるには？",
-			"ブラ拘束の最適化と非FEMシミュレーションのプロジェクト名は？",
+			"ブラ効果の方向・共振周波数依存（@mechamacha0120）を教えて",
+			"ブラの揺れ抑制率は全周波数で一定ですか？",
+			"加振軸によってブラが特定帯域で増幅側に転じることはありますか？",
+			"@mechamacha0120 の指摘を検証する yure コマンドは？",
+			"なぜブラ効果を単一の抑制率で表現できないのですか？",
+			"ΔGain% 分布を確認する方法と背景の指摘は？",
+			"@mechamacha0120 の方向依存の考察を要約して",
 		},
-		blindQs: []string{
-			"FEM基準・拘束最適化・非FEM実行それぞれの該当プロジェクトを教えてください",
-		},
-	},
-}
-
-var encConstraintItems = []encItem{
-	{
-		category: encCatConstraint,
-		topics:   []string{topicNatuPy, topicYure},
-		keywords: []string{"100", "984.55", "sports", "DOUBTFUL", kwFEM},
-		ragHint:  "離散 9 体積 sports doubtful",
-		answer:   "NatuPy v0.1.0とyureは片側成人モデルの離散9体積（100, 200, 300, 400, 534.21, 635.07, 743.54, 859.93, 984.55 mL）のみを受け付け中間値は拒否します。また走行検証のsports条件はDOUBTFUL扱いであり、FEM検証結果は人体実測ではありません。",
-		mainQs: []string{
-			"離散9体積の一覧とスポーツブラ条件の注意点を教えて",
-			"なぜ450mLなどの中間体積はエラーになるのですか？",
-			"NatuPy v0.1.0でsports条件が要注意扱いなのはなぜ？",
-			"対応体積の範囲と根拠レベル上の制約をまとめて",
-		},
-		blindQs: []string{
-			"モデルが許容する体積制約とsports条件検証の注意点を教えてください",
-		},
+		blindQs: []string{"@mechamacha0120 によるブラ抑制率の方向・周波数依存の指摘と検証手順を述べて"},
 	},
 	{
-		category: encCatConstraint,
-		topics:   []string{topicNatuPy, topicYure},
-		keywords: []string{"AT_REST", "9.80665", "N3", "19点", "弦長"},
-		ragHint:  "AT_REST N3 弦長 皮膚ひずみ",
-		answer:   "静止時の胸郭駆動ベクトルはAT_REST = (0, -9.80665, 0, 0, 0, 0, 0, 0, 0)で、出力は2-5-5-5-2配列の19点（先端はN3）です。隣接マーカー間の距離変化は弦長変化であり、連続体皮膚ひずみの直接測定値ではありません。",
+		category:   encCatSingle,
+		topics:     []string{topicSilkMotion},
+		shortLabel: "Silk Motion 映像追跡議論 @paipiange",
+		keywords:   []string{kwSilkMotion, "襟元", "角速度ω", "遠心力"},
+		exactNouns: []string{kwSilkMotion, kwPaiHandle, "zero_rotation"},
+		caveats:    []string{cavNoUnconfirmed},
+		answer:     "Silk Motion discussion（@paipiange）は生成動画の襟元など単一点追跡の限界を議論しています。並進運動中心・低fpsで角速度ωや角加速度αが欠落しやすく、遠心力・コリオリ力・オイラー力を含まないため3D物理とは検証前提が異なります。個別映像への未確認の断定は避け、角速度0検知は yure doctor の zero_rotation 警告を使います。",
 		mainQs: []string{
-			"AT_RESTの値と19点ランドマーク構造を教えて",
-			"点間距離変化はそのまま皮膚ひずみと呼べますか？",
-			"静止時の駆動ベクトル定義と先端N3の意味を説明して",
-			"yureで扱う弦長変化と連続体皮膚ひずみの違いは？",
+			"映像追跡と物理検証の違い（Silk Motion 議論・@paipiange）を教えて",
+			"単一点の襟元追跡ではどの回転要素が欠落しやすいですか？",
+			"遠心力・コリオリ力・オイラー力を含まない入力の問題は？",
+			"角速度0入力を yure で検知する警告名は何ですか？",
+			"@paipiange の Silk Motion 議論で注意すべき態度は？",
+			"生成動画の追跡と3D駆動物理シミュレーションの前提差は？",
+			"Silk Motion 議論の要点を簡潔にまとめて",
 		},
-		blindQs: []string{
-			"座標駆動の静止定義AT_RESTと19点距離指標の解釈注意点を教えてください",
-		},
+		blindQs: []string{"@paipiange の Silk Motion 議論における観察欠落要素・断定回避・doctor警告を整理して"},
 	},
 	{
-		category: encCatConstraint,
-		topics:   []string{topicNatuPy, topicYure},
-		keywords: []string{"PCA", "空間モード", "履歴", kwFEM, "人体"},
-		ragHint:  "空間モード PCA 履歴 FEM",
-		answer:   "19点×3軸の変位はPCA/SVDの上位3空間モードで大部分が説明でき、点間の位相差は小さいため差は主に振幅分布に現れます。履歴補正項は未学習走行への寄与が小さい非物理的回帰項で、全体の検証もFEM基準であり人体実測とは未比較です。",
+		category:   encCatSingle,
+		topics:     []string{topicSportsWeak},
+		shortLabel: "スポーツブラ走行の弱点 -38.7%",
+		keywords:   []string{kwMinus387, kw30206mm, kw18515mm, "run_unseen"},
+		exactNouns: []string{"400mL sports run_unseen", kw30206mm, kw18515mm, kwMinus387},
+		caveats:    []string{cavDoubtful, cavNotInhibition},
+		answer:     "NatuPy validation の 400mL sports run_unseen では FEM 30.206mm vs Model 18.515mm = -38.7%（doubtful）と大幅過小評価が見られます。これは揺れ抑制率ではなく対FEM差です。yure fig --adult --volume 400 --condition sports --motion run_unseen と GROUNDED METRICS で確認します。",
 		mainQs: []string{
-			"空間モードPCAと履歴補正項の位置づけを教えて",
-			"19点の動きに位相差は大きいですか？",
-			"履歴回帰補正項は物理的なバネですか？",
-			"FEM検証とin-vivo人体計測の境界について説明して",
+			"スポーツブラ走行の弱点（-38.7% vs FEM）について教えて",
+			"400mL sports run_unseen の FEM と Model の数値を教えて",
+			"-38.7% はスポーツブラによる揺れ抑制率ですか？",
+			"doubtful かつ大幅過小評価になる条件は何ですか？",
+			"30.206mm と 18.515mm の差を確認する yure コマンドは？",
+			"スポブラ走行の -38.7% の正しい解釈を説明して",
+			"NatuPy 検証で最も注意すべきスポブラの弱点は？",
 		},
-		blindQs: []string{
-			"PCAモード構造と履歴補正項の性質、さらに人体計測未比較の前提を教えてください",
-		},
+		blindQs: []string{"400mL sports run_unseen における -38.7% の実測値と抑制率ではない理由を説明して"},
 	},
 	{
-		category: encCatConstraint,
-		topics:   []string{topicNatuPy, topicYure},
-		keywords: []string{kwFEM, "MODEL", "DOUBTFUL", "DOUBTFUL FEM + MODEL"},
-		ragHint:  "Evidence Levels FEM MODEL DOUBTFUL",
-		answer:   "根拠レベルは4種類あり、無改造で同梱FEMと比較されたケースがFEM、比較ペア外の予測や通常アブレーションがMODELです。元FEM品質に懸念があるケースはDOUBTFUL、さらにその改造比較はDOUBTFUL FEM + MODELと表示されます。",
+		category:   encCatSingle,
+		topics:     []string{topicFPSOpen},
+		shortLabel: "30fps vs 60fps 縮小と未検証テーマ",
+		keywords:   []string{kwFPS30, kwFPS60, "4〜12%", "未検証テーマ"},
+		exactNouns: []string{kwFPS30, kwFPS60, "yure fig --lens fps", kwSpringBone},
+		caveats:    []string{cavUnverified, "同一条件・同一計測定義で検証"},
+		answer:     "NatuPy README 記載の 30fps vs 60fps における 4〜12% 縮小は yure fig --lens fps で検証可能です。一方で ComfyUI 他モデル比較や NatuPy/NatuRust/SpringBone 統一比較は未検証テーマです。ベンチマークは同一条件・同一計測定義で検証する必要があります。",
 		mainQs: []string{
-			"FEM・MODEL・DOUBTFUL・DOUBTFUL FEM + MODELの4分類を教えて",
-			"アブレーション時の根拠レベルはどう変わりますか？",
-			"yureの根拠レベル定義を一覧で説明して",
-			"DOUBTFUL FEM + MODELになる条件は何ですか？",
+			"30fps vs 60fps 縮小（-4〜12%）と未検証テーマについて教えて",
+			"30fps での縮小率を yure で検証するコマンドは？",
+			"まだ未検証の横断比較テーマには何がありますか？",
+			"NatuPy/NatuRust/SpringBone の統一ベンチマークは完了していますか？",
+			"ComfyUI 他モデル比較は検証済みですか？",
+			"fps 縮小や横断ベンチマークを評価する際の注意点は？",
+			"NatuPy README の fps 注記とオープン課題を要約して",
 		},
-		blindQs: []string{
-			"4つのEvidence Levelがどの実験条件に付与されるか整理してください",
+		blindQs: []string{"30fps 縮小の検証方法と未検証のまま残る横断比較課題を整理してください"},
+	},
+	{
+		category:   encCatSingle,
+		topics:     []string{topicScurr},
+		shortLabel: "Scurr 2009 8の字軌道論文",
+		keywords:   []string{"Scurr", "2009", "8の字軌道", "トレッドミル"},
+		exactNouns: []string{"Scurr et al. (2009, J. Appl. Biomech.)", "figure-of-eight trajectory"},
+		caveats:    []string{cavNotDirectCalib},
+		answer:     "Scurr et al. (2009, J. Appl. Biomech.) はトレッドミル走行中の胸部の8の字軌道（figure-of-eight trajectory）を報告した基礎生体力学論文です。正面軌道など多軸観察の定性的背景となりますが、人体計測研究であり FEM 蒸留モデル NatuPy/yure の直接校正データではない点に注意してください。",
+		mainQs: []string{
+			"基礎生体力学論文 Scurr et al. (2009) の内容を教えて",
+			"8の字軌道（figure-of-eight trajectory）を報告した論文は？",
+			"Scurr 2009 の掲載誌と観察条件は？",
+			"Scurr 2009 は NatuPy/yure の直接校正データですか？",
+			"トレッドミル走行時の軌道を記述した2009年論文の役割は？",
+			"J. Appl. Biomech. の胸部軌道論文を簡潔にまとめて",
+			"Scurr 2009 の知見と利用時の留保を教えて",
 		},
+		blindQs: []string{"Scurr et al. (2009) の軌道知見とモデル校正における位置づけを要約して"},
+	},
+	{
+		category:   encCatSingle,
+		topics:     []string{topicZhou},
+		shortLabel: "Zhou 2012 蝶形軌道論文",
+		keywords:   []string{"Zhou", "2012", "蝶形軌道", "多軸連成"},
+		exactNouns: []string{"Zhou et al. (2012, Textile Res. J.)", "butterfly-like trajectory"},
+		caveats:    []string{cavFEMOnly, "定性的参照"},
+		answer:     "Zhou et al. (2012, Textile Res. J.) は蝶形軌道（butterfly-like trajectory）と鉛直・内外側・前後の多軸連成挙動を報告した基礎生体力学論文です。単軸振動では捉えきれない立体運動理解を補いますが、あくまで定性的参照であり NatuPy/yure の定量検証は対FEMのみです。",
+		mainQs: []string{
+			"基礎生体力学論文 Zhou et al. (2012) の内容を教えて",
+			"蝶形軌道（butterfly-like trajectory）を報告した論文は？",
+			"Zhou 2012 の掲載誌と多軸挙動のポイントは？",
+			"Zhou 2012 は NatuPy/yure の定量検証データですか？",
+			"単軸振動の限界を補う2012年の基礎生体力学論文とは？",
+			"Textile Res. J. の蝶形軌道研究を簡潔にまとめて",
+			"Zhou 2012 の知見と留保点を教えて",
+		},
+		blindQs: []string{"Zhou et al. (2012) が示した蝶形軌道・多軸連成と定量検証上の注意を説明して"},
 	},
 }
 
-func encMeta(category string, item encItem) map[string]any {
+func buildEncMeta(item encItem, category string) map[string]any {
 	return map[string]any{
-		metaCategory:   category,
-		metaTopics:     item.topics,
-		metaExpectedKW: item.keywords,
+		metaCategory:        category,
+		metaTopics:          item.topics,
+		metaExpectedKW:      item.keywords,
+		metaExactNouns:      item.exactNouns,
+		metaExpectedCaveats: item.caveats,
 	}
 }
 
-func appendEncItems(items []encItem, main, blind []Record) ([]Record, []Record, error) {
-	for _, item := range items {
+func verifyAndMakeEncRecord(q string, item encItem, category string) (Record, error) {
+	chunks := ai.RetrieveTopK(q, ai.EncyclopediaTopK(q))
+	if len(chunks) == 0 {
+		return Record{}, fmt.Errorf("no RAG chunk matched encyclopedia query %q", q)
+	}
+	userPrompt := ai.FormatEncyclopediaPrompt(q, chunks)
+	for _, noun := range item.exactNouns {
+		if !strings.Contains(userPrompt, noun) {
+			return Record{}, fmt.Errorf("encyclopedia query %q missing exact_noun %q in retrieved RAG prompt", q, noun)
+		}
+		if !strings.Contains(item.answer, noun) {
+			return Record{}, fmt.Errorf("encyclopedia answer for %q missing exact_noun %q", q, noun)
+		}
+	}
+	for _, cav := range item.caveats {
+		if !strings.Contains(item.answer, cav) {
+			return Record{}, fmt.Errorf("encyclopedia answer for %q missing caveat %q", q, cav)
+		}
+	}
+	for _, kw := range item.keywords {
+		if !strings.Contains(strings.ToLower(item.answer), strings.ToLower(kw)) {
+			return Record{}, fmt.Errorf("encyclopedia answer for %q missing keyword %q", q, kw)
+		}
+	}
+	return makeRecord(TaskEncyclopedia, ai.EncyclopediaSystemPrompt, userPrompt, item.answer, buildEncMeta(item, category)), nil
+}
+
+func appendSingleGroup(rng *rand.Rand, main, blind []Record) ([]Record, []Record, error) {
+	extraTpls := []string{
+		"要点を整理して: %s",
+		"%s の正規IDと注意点を簡潔に教えて",
+		"技術メモ用に %s を要約して",
+		"確認ですが、%s の状態ラベルと留保は何ですか？",
+		"%s の概要と根拠の限界を教えて",
+	}
+	for _, item := range encSingleItems {
 		for _, q := range item.mainQs {
-			chunks := ai.RetrieveTopK(q+" "+item.ragHint, 2)
-			if len(chunks) == 0 {
-				return nil, nil, fmt.Errorf("no RAG chunk matched encyclopedia query %q", q)
+			rec, err := verifyAndMakeEncRecord(q, item, encCatSingle)
+			if err != nil {
+				return nil, nil, err
 			}
-			userPrompt := ai.FormatAskExplainPrompt(q, "", chunks)
-			main = append(main, makeRecord(TaskEncyclopedia, ai.AskExplainSystemPrompt, userPrompt, item.answer, encMeta(item.category, item)))
+			main = append(main, rec)
+		}
+		for i, tpl := range extraTpls {
+			q := fmt.Sprintf(tpl, item.shortLabel)
+			if i%2 == 1 && rng.IntN(2) == 0 {
+				q = "教えて: " + item.shortLabel + " の特徴・留保"
+				if i == 3 {
+					q = "短く解説: " + item.shortLabel + " の状態と注意"
+				}
+			}
+			rec, err := verifyAndMakeEncRecord(q, item, encCatSingle+"_paraphrase")
+			if err != nil {
+				return nil, nil, err
+			}
+			main = append(main, rec)
 		}
 		for _, q := range item.blindQs {
-			chunks := ai.RetrieveTopK(q+" "+item.ragHint, 2)
-			if len(chunks) == 0 {
-				return nil, nil, fmt.Errorf("no RAG chunk matched blind encyclopedia query %q", q)
+			rec, err := verifyAndMakeEncRecord(q, item, encCatSingle)
+			if err != nil {
+				return nil, nil, err
 			}
-			userPrompt := ai.FormatAskExplainPrompt(q, "", chunks)
-			blind = append(blind, makeRecord(TaskEncyclopedia, ai.AskExplainSystemPrompt, userPrompt, item.answer, encMeta(item.category, item)))
+			blind = append(blind, rec)
 		}
 	}
 	return main, blind, nil
 }
 
-func appendEncParaphrases(rng *rand.Rand, main, blind []Record) ([]Record, []Record, error) {
-	mainPrefixes := []string{"教えてください: ", "簡単に整理すると、", "初心者向けに、", "技術メモとして、", "要点を絞って、"}
-	blindPrefixes := []string{"確認したいのですが、", "参考のため、"}
-
-	allItems := make([]encItem, 0, len(encBaseItems)+len(encCompareItems)+len(encUseCaseItems)+len(encConstraintItems))
-	allItems = append(allItems, encBaseItems...)
-	allItems = append(allItems, encCompareItems...)
-	allItems = append(allItems, encUseCaseItems...)
-	allItems = append(allItems, encConstraintItems...)
-
-	for _, item := range allItems {
-		for k := range 7 {
-			baseQ := item.mainQs[k%len(item.mainQs)]
-			p := mainPrefixes[(k+rng.IntN(len(mainPrefixes)))%len(mainPrefixes)]
-			q := p + baseQ
-			chunks := ai.RetrieveTopK(q+" "+item.ragHint, 2)
-			if len(chunks) == 0 {
-				return nil, nil, fmt.Errorf("no RAG chunk matched paraphrase query %q", q)
+func appendRealEncGroup(main, blind []Record, items []encItem) ([]Record, []Record, error) {
+	for _, item := range items {
+		for _, q := range item.mainQs {
+			rec, err := verifyAndMakeEncRecord(q, item, item.category)
+			if err != nil {
+				return nil, nil, err
 			}
-			main = append(main, makeRecord(TaskEncyclopedia, ai.AskExplainSystemPrompt, ai.FormatAskExplainPrompt(q, "", chunks), item.answer, encMeta(item.category+"_paraphrase", item)))
+			main = append(main, rec)
 		}
-		bp := blindPrefixes[rng.IntN(len(blindPrefixes))]
-		qBlind := bp + item.blindQs[0]
-		chunks := ai.RetrieveTopK(qBlind+" "+item.ragHint, 2)
-		if len(chunks) == 0 {
-			return nil, nil, fmt.Errorf("no RAG chunk matched blind paraphrase query %q", qBlind)
+		for _, q := range item.blindQs {
+			rec, err := verifyAndMakeEncRecord(q, item, item.category)
+			if err != nil {
+				return nil, nil, err
+			}
+			blind = append(blind, rec)
 		}
-		blind = append(blind, makeRecord(TaskEncyclopedia, ai.AskExplainSystemPrompt, ai.FormatAskExplainPrompt(qBlind, "", chunks), item.answer, encMeta(item.category+"_paraphrase", item)))
 	}
 	return main, blind, nil
 }
@@ -611,11 +715,17 @@ func buildEncyclopedia(rng *rand.Rand) (main, blind []Record, err error) {
 	main = []Record{}
 	blind = []Record{}
 
-	for _, group := range [][]encItem{encBaseItems, encCompareItems, encUseCaseItems, encConstraintItems} {
-		main, blind, err = appendEncItems(group, main, blind)
-		if err != nil {
-			return nil, nil, err
-		}
+	main, blind, err = appendSingleGroup(rng, main, blind)
+	if err != nil {
+		return nil, nil, err
 	}
-	return appendEncParaphrases(rng, main, blind)
+	main, blind, err = appendRealEncGroup(main, blind, encCompareItems)
+	if err != nil {
+		return nil, nil, err
+	}
+	main, blind, err = appendRealEncGroup(main, blind, encMisleadingItems)
+	if err != nil {
+		return nil, nil, err
+	}
+	return appendSyntheticCopyGroup(main, blind)
 }
