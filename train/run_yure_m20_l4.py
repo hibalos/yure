@@ -40,8 +40,22 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+for cand in (SCRIPT_DIR, Path("/mnt/gcs/edama-voice-companion/step4_inputs")):
+    if cand.exists() and str(cand) not in sys.path:
+        sys.path.insert(0, str(cand))
+
+
+def copy_buffered(src: Path, dst: Path, chunk_bytes: int = 16 * 1024 * 1024) -> None:
+    """Sequential buffered copy (avoids sendfile/mmap stalls on GCSFuse)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".part")
+    with src.open("rb") as fi, tmp.open("wb") as fo:
+        while True:
+            buf = fi.read(chunk_bytes)
+            if not buf:
+                break
+            fo.write(buf)
+    tmp.replace(dst)
 
 PATTERN_52 = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME"
 HIDDEN_DIM = 2688
@@ -51,13 +65,17 @@ EOS_ID = 65001
 THINK_CLOSE_ID = 65025
 
 # Exact 20L subset of M29-Bal-v2 (indices into 29L M29-Bal-v2):
-# Maps to 52L layers [0,1,2,3,4,5,6,7,8, 12,13, 18,19, 24, 29,30,31,33, 50,51]
 # Pattern: MEMEM*EME*EM*EME*EME (7M / 9E / 4*, zero MM/**/EEE, every * followed by E)
+KEEP_LAYERS_M29_V2 = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 18, 19, 24, 26,
+    29, 30, 31, 33, 40, 41, 45, 47, 48, 49, 50, 51,
+]
 M29_SUBSET_IDX_20L = [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 18, 19, 20, 21, 27, 28]
-KEEP_LAYERS_M20_52L = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 18, 19, 24, 29, 30, 31, 33, 50, 51]
+KEEP_LAYERS_M20_52L = [KEEP_LAYERS_M29_V2[i] for i in M29_SUBSET_IDX_20L]
 PATTERN_M20 = "".join(PATTERN_52[l] for l in KEEP_LAYERS_M20_52L)
 assert PATTERN_M20 == "MEMEM*EME*EM*EME*EME", f"Bad pattern: {PATTERN_M20}"
 assert "MM" not in PATTERN_M20 and "**" not in PATTERN_M20 and "EEE" not in PATTERN_M20
+assert all(PATTERN_M20[i + 1] == "E" for i, c in enumerate(PATTERN_M20) if c == "*")
 
 
 @dataclass
@@ -381,7 +399,12 @@ def build_m20_from_m29(
     assert len(m29_pat) == 29, f"Expected 29L M29 manifest, got {len(m29_pat)}"
 
     type_map = {"M": "mamba", "E": "moe", "*": "attention"}
-    base_cfg = AutoConfig.from_pretrained(hf_repo, trust_remote_code=True, token=False)
+    cfg_kwargs: dict[str, Any] = {"trust_remote_code": True}
+    if Path(hf_repo).exists():
+        cfg_kwargs["local_files_only"] = True
+    else:
+        cfg_kwargs["token"] = False
+    base_cfg = AutoConfig.from_pretrained(hf_repo, **cfg_kwargs)
     cfg_dict = base_cfg.to_dict()
     cfg_dict.pop("hybrid_override_pattern", None)
     cfg_dict["num_hidden_layers"] = len(M29_SUBSET_IDX_20L)
@@ -751,6 +774,7 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=1.5e-4)
     p.add_argument("--max-seq-len", type=int, default=1024)
     p.add_argument("--eval-every", type=int, default=120)
+    p.add_argument("--deadline-sec", type=int, default=1400)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--mini-test", action="store_true")
     args = p.parse_args()
@@ -759,7 +783,7 @@ def main() -> None:
         run_mini_test(args.m29_json, args.m29_bin)
         return
 
-    assert torch.cuda.is_available(), "CUDA GPU (Colab L4) required"
+    assert torch.cuda.is_available(), "CUDA GPU required"
     _ = torch.zeros(1, device="cuda:0")
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -769,17 +793,38 @@ def main() -> None:
 
     device = torch.device("cuda:0")
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    tmp_out = Path("/tmp/yure_m20_out")
+    tmp_out.mkdir(parents=True, exist_ok=True)
     spec = YureMobileSpec()
+
+    # Stage M29 deployed bin from GCSFuse sequentially to /tmp, then delete immediately after load
+    m29_bin_local = args.m29_bin
+    staged_tmp_bin: Path | None = None
+    if str(args.m29_bin).startswith("/mnt/gcs"):
+        staged_tmp_bin = Path("/tmp/m29_deployed_stage.bin")
+        t_cp = time.time()
+        print(f">>> Staging {args.m29_bin} -> {staged_tmp_bin} (16 MiB sequential)...", flush=True)
+        copy_buffered(args.m29_bin, staged_tmp_bin)
+        print(f">>> Staged {staged_tmp_bin.stat().st_size / 1024**2:.1f} MiB in {time.time() - t_cp:.1f}s", flush=True)
+        m29_bin_local = staged_tmp_bin
 
     from transformers import AutoTokenizer
     print(f">>> Loading tokenizer from {args.hf_repo}...", flush=True)
-    tokenizer = AutoTokenizer.from_pretrained(args.hf_repo, trust_remote_code=True, token=False)
+    tok_kwargs: dict[str, Any] = {"trust_remote_code": True}
+    if Path(args.hf_repo).exists():
+        tok_kwargs["local_files_only"] = True
+    else:
+        tok_kwargs["token"] = False
+    tokenizer = AutoTokenizer.from_pretrained(args.hf_repo, **tok_kwargs)
     train_items = load_tokenized_jsonl(args.data_dir / "train.jsonl", tokenizer, args.max_seq_len)
     eval_items = load_tokenized_jsonl(args.data_dir / "eval.jsonl", tokenizer, args.max_seq_len)
     print(f">>> Loaded tokenized data: train={len(train_items)}, eval={len(eval_items)}", flush=True)
 
     use_gmm = probe_grouped_mm_cuda()
-    student, _ = build_m20_from_m29(args.m29_json, args.m29_bin, args.hf_repo, spec, device, use_gmm)
+    student, _ = build_m20_from_m29(args.m29_json, m29_bin_local, args.hf_repo, spec, device, use_gmm)
+    if staged_tmp_bin is not None and staged_tmp_bin.exists():
+        staged_tmp_bin.unlink()
+        print(">>> Deleted /tmp staged M29 bin immediately after GPU load.", flush=True)
     student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     decay_p, nodecay_p = [], []
@@ -823,10 +868,17 @@ def main() -> None:
     student.train()
     rng = random.Random(args.seed)
 
+    deadline_hit = False
     for epoch in range(1, args.epochs + 1):
+        if deadline_hit:
+            break
         order = list(range(len(train_items)))
         rng.shuffle(order)
         for idx in order:
+            if time.time() - t_start >= args.deadline_sec:
+                print(f">>> Internal deadline {args.deadline_sec}s reached at step={opt_step}; stopping cleanly to pack.", flush=True)
+                deadline_hit = True
+                break
             ids, lbls, _ = train_items[idx]
             inp = torch.tensor([ids], dtype=torch.long, device=device)
             tgt = torch.tensor([lbls], dtype=torch.long, device=device)
@@ -883,11 +935,22 @@ def main() -> None:
     del best_state
     gc.collect()
 
-    pack_info = pack_deployed(student, spec, args.out_dir, device)
+    pack_info = pack_deployed(student, spec, tmp_out, device)
     dep_eval, dep_tasks = eval_nll(student, eval_items, device)
     print(f">>> DEPLOYED UNPACKED EVAL NLL = {dep_eval:.4f} (delta={dep_eval - best_eval:+.5f}) | {dep_tasks}", flush=True)
 
     smokes = smoke_generate(student, tokenizer, device, args.data_dir / "eval.jsonl")
+
+    # Copy outputs sequentially from /tmp to args.out_dir (safe for GCSFuse)
+    dst_bin = args.out_dir / Path(pack_info["deployed_bin"]).name
+    dst_json = args.out_dir / Path(pack_info["deployed_json"]).name
+    if Path(pack_info["deployed_bin"]).resolve() != dst_bin.resolve():
+        copy_buffered(Path(pack_info["deployed_bin"]), dst_bin)
+        copy_buffered(Path(pack_info["deployed_json"]), dst_json)
+        Path(pack_info["deployed_bin"]).unlink(missing_ok=True)
+    pack_info["deployed_bin"] = str(dst_bin)
+    pack_info["deployed_json"] = str(dst_json)
+
     summary = {
         "spec": spec.__dict__,
         "pattern": PATTERN_M20,
@@ -905,8 +968,10 @@ def main() -> None:
         "history": history,
         "smoke_generations": smokes,
     }
-    summary_path = args.out_dir / f"edama_yure_{spec.name}_summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_summary = tmp_out / f"edama_yure_{spec.name}_summary.json"
+    tmp_summary.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    summary_path = args.out_dir / tmp_summary.name
+    copy_buffered(tmp_summary, summary_path)
     print(f">>> DONE! Saved {pack_info['deployed_bin']} ({pack_info['deployed_bin_mib']} MiB) & {summary_path}", flush=True)
 
 
