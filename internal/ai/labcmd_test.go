@@ -269,6 +269,9 @@ func TestParseLabCommandFallback_Boundaries(t *testing.T) {
 		{name: "lens_physbone", query: "PhysBoneの硬さを見せて", want: LabCommand{Intent: IntentBoth, Lens: LabLensPhysBone}},
 		{name: "lens_garment", query: "ブラあり・なし・スポブラを並べて", want: LabCommand{Intent: IntentBoth, Lens: LabLensGarment}},
 		{name: "preset_sports_weakness", query: "スポブラ走行の-39%を見せて", want: LabCommand{Intent: IntentBoth, VolumeML: 400, Condition: physics.CondSports, Motion: string(physics.MotionRunUnseen), Lens: LabLensAblation}},
+		{name: "fem_compare_want", query: "FEM比較が見たい", want: LabCommand{Intent: IntentBoth, Motion: string(physics.MotionDance), Lens: LabLensAblation}},
+		{name: "ground_truth_compare", query: "正解データと比較して", want: LabCommand{Intent: IntentBoth, Motion: string(physics.MotionDance), Lens: LabLensAblation}},
+		{name: "fem_vs_model_explain_only", query: "根拠レベルのFEMとMODELの違いは？", want: LabCommand{Intent: IntentExplain}},
 		{name: "display_offset_nonlinear_no_false_control", query: "explain display offset nonlinear response", want: LabCommand{Intent: IntentExplain}},
 	})
 }
@@ -310,6 +313,53 @@ func TestLabSnapshot_CompactJSON(t *testing.T) {
 	parts, ok := decoded["parts"].(map[string]any)
 	if !ok || parts["strap"] != "ON" {
 		t.Fatalf("expected parts.strap=ON, got %#v", decoded["parts"])
+	}
+}
+
+func TestLabSnapshot_CompactJSON_DefaultAblationOmitsLens(t *testing.T) {
+	t.Parallel()
+	for _, lens := range []string{"", LabLensAblation} {
+		snap := LabSnapshot{
+			VolumeML:    743.54,
+			Condition:   physics.CondNone,
+			Motion:      string(physics.MotionRunFitted),
+			View:        LabViewProfile,
+			Lens:        lens,
+			LensSummary: "should omit",
+			Parts:       physics.DefaultParts(),
+			Evidence:    physics.EvidenceFEM,
+			DeltaPtPPct: 0,
+		}
+		var decoded map[string]any
+		raw := snap.CompactJSON()
+		if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+			t.Fatalf("CompactJSON invalid JSON %q: %v", raw, err)
+		}
+		if _, ok := decoded["lens"]; ok {
+			t.Fatalf("expected lens omitted for lens=%q delta=0, got %s", lens, raw)
+		}
+		if _, ok := decoded["lens_summary"]; ok {
+			t.Fatalf("expected lens_summary omitted for lens=%q delta=0, got %s", lens, raw)
+		}
+	}
+
+	garmentSnap := LabSnapshot{
+		VolumeML:    743.54,
+		Condition:   physics.CondNone,
+		Motion:      string(physics.MotionRunFitted),
+		View:        LabViewProfile,
+		Lens:        LabLensGarment,
+		LensSummary: "GARMENT summary",
+		Parts:       physics.DefaultParts(),
+		Evidence:    physics.EvidenceModel,
+	}
+	var decoded map[string]any
+	raw := garmentSnap.CompactJSON()
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		t.Fatalf("CompactJSON invalid JSON %q: %v", raw, err)
+	}
+	if decoded["lens"] != LabLensGarment || decoded["lens_summary"] != "GARMENT summary" {
+		t.Fatalf("expected lens and lens_summary for garment lens, got %s", raw)
 	}
 }
 
@@ -479,6 +529,9 @@ func TestClient_ExplainLabState_Online(t *testing.T) {
 	}
 	if captured.ChatTemplateKwargs["enable_thinking"] != false {
 		t.Fatalf("expected enable_thinking=false")
+	}
+	if captured.Temperature != 0.15 {
+		t.Fatalf("expected explain temperature=0.15, got %g", captured.Temperature)
 	}
 	if captured.MaxTokens != labExplainMaxTokens || captured.MinP != 0.06 || captured.DryMultiplier != 0.8 {
 		t.Fatalf("unexpected explain params: max=%d min_p=%g dry=%g", captured.MaxTokens, captured.MinP, captured.DryMultiplier)

@@ -771,10 +771,68 @@ func (m *LabModel) dismissAIOnEsc() {
 	}
 }
 
+func (m *LabModel) jumpToFEMCase() {
+	curVol := physics.VolumesML[m.volIdx]
+	curCond := physics.Conditions[m.condIdx]
+	curMotion := labMotions[m.motionIdx]
+	danceIdx := slices.Index(labMotions, physics.MotionDance)
+	runFittedIdx := slices.Index(labMotions, physics.MotionRunFitted)
+	refVolIdx := slices.Index(physics.VolumesML, physics.ReferenceVolumeML)
+
+	wasOtherLens := m.lensIdx != 0
+	m.lensIdx = 0
+
+	switch {
+	case wasOtherLens:
+		if _, ok := physics.LookupValidationMeta(curVol, curCond, curMotion); !ok && danceIdx >= 0 {
+			m.motionIdx = danceIdx
+			m.cursor = 0
+			m.simTime = 0
+		}
+	case !m.hasActiveFEM():
+		if danceIdx >= 0 {
+			m.motionIdx = danceIdx
+			m.cursor = 0
+			m.simTime = 0
+		}
+	case curMotion == physics.MotionDance:
+		if _, ok := physics.LookupValidationMeta(curVol, curCond, physics.MotionRunFitted); !ok && refVolIdx >= 0 {
+			m.volIdx = refVolIdx
+		}
+		if runFittedIdx >= 0 {
+			m.motionIdx = runFittedIdx
+			m.cursor = 0
+			m.simTime = 0
+		}
+	default:
+		if danceIdx >= 0 {
+			m.motionIdx = danceIdx
+			m.cursor = 0
+			m.simTime = 0
+		}
+	}
+
+	m.applyRecompute()
+	tag := "[FEM]"
+	if m.active != nil && (m.active.Evidence == physics.EvidenceDoubtful || m.active.Evidence == physics.EvidenceDoubtfulModel) {
+		tag = "[FEM/要確認]"
+	}
+	m.statusMsg = fmt.Sprintf("FEM照合ありへ切替: %s mL · %s · %s %s",
+		physics.FormatVolume(physics.VolumesML[m.volIdx]),
+		labCondLabel(physics.Conditions[m.condIdx]),
+		labMotionLabel(labMotions[m.motionIdx]),
+		tag,
+	)
+}
+
 func (m *LabModel) handleCanvasKey(msg tea.KeyPressMsg) tea.Cmd {
 	key := msg.String()
 	m.statusMsg = ""
 
+	if key == "f" {
+		m.jumpToFEMCase()
+		return nil
+	}
 	if m.handlePlaybackKey(key) || m.handleModelKey(key) {
 		return nil
 	}

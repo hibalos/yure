@@ -21,11 +21,16 @@ const (
 	colorDanger = "196"
 	colorInfo   = "117"
 
-	wideThreshold  = 110
-	labFixedChrome = 5  // header + divider + bottom divider + input + footer
-	labPaneFixed   = 10 // subheader + colHeader + 3 metrics + divider + 4 bottom rows
-	ptMapExtraRows = 6
-	noFEMNote      = "この条件には FEM の参照データがないため、モデルどうしを比べています。"
+	wideThreshold     = 110
+	labFixedChrome    = 5  // header + divider + bottom divider + input + footer
+	labPaneFixed      = 10 // subheader + colHeader + 3 metrics + divider + 4 bottom rows
+	ptMapExtraRows    = 6
+	noFEMNote         = "この条件には FEM の参照データがないため、モデルどうしを比べています。"
+	colLabelFEM       = "FEM 参照"
+	colLabelNatuPy    = "標準モデル"
+	colLabelLinear    = "直線ばね版"
+	labelModelCompare = "モデル比較"
+	hintTipOrbit      = "先端N3の軌跡"
 )
 
 func runeDisplayWidth(r rune) int {
@@ -128,9 +133,9 @@ func labLensLabel(l render.LensMode) string {
 	case render.LensPhysBone:
 		return "PhysBone 比較"
 	case render.LensAblation:
-		return "モデル比較"
+		return labelModelCompare
 	default:
-		return "モデル比較"
+		return labelModelCompare
 	}
 }
 
@@ -165,15 +170,29 @@ func (m *LabModel) evidenceStatusText(compact bool) (text, color string) {
 		}
 		color = colorDanger
 	case physics.EvidenceModel:
-		text = "推定モデル（FEM 照合なし）"
-		if compact {
-			text = "推定モデル"
+		if !m.hasActiveFEM() {
+			text = "モデル比較中 ([f]でFEM照合へ)"
+			if compact {
+				text = "モデル比較([f]FEM)"
+			}
+		} else {
+			text = "モデル比較中（FEM 参照あり）"
+			if compact {
+				text = labelModelCompare
+			}
 		}
 		color = colorWarn
 	default:
-		text = "推定モデル（FEM 照合なし）"
-		if compact {
-			text = "推定モデル"
+		if !m.hasActiveFEM() {
+			text = "モデル比較中 ([f]でFEM照合へ)"
+			if compact {
+				text = "モデル比較([f]FEM)"
+			}
+		} else {
+			text = "モデル比較中（FEM 参照あり）"
+			if compact {
+				text = labelModelCompare
+			}
 		}
 		color = colorWarn
 	}
@@ -232,7 +251,22 @@ func (m *LabModel) useTwoColumnNoFEM() bool {
 	return labLenses[m.lensIdx] == render.LensAblation && !m.hasActiveFEM()
 }
 
-func (m *LabModel) buildLabColumns() (cols []render.TraceColumn, primaryIdx int, statLabel string) {
+func pickColLabel(colW int, candidates ...string) string {
+	if len(candidates) == 0 {
+		return ""
+	}
+	if colW <= 0 {
+		return candidates[len(candidates)-1]
+	}
+	for _, c := range candidates {
+		if lipgloss.Width(c) <= colW {
+			return c
+		}
+	}
+	return candidates[len(candidates)-1]
+}
+
+func (m *LabModel) buildLabColumns(colW int) (cols []render.TraceColumn, primaryIdx int, statLabel string) {
 	switch labLenses[m.lensIdx] {
 	case render.LensGarment:
 		if m.garmentRes != nil {
@@ -248,16 +282,19 @@ func (m *LabModel) buildLabColumns() (cols []render.TraceColumn, primaryIdx int,
 		}
 	case render.LensAblation:
 	}
+	natuLabel := pickColLabel(colW, "標準モデル（NatuPy・片方向ストラップ）", "標準モデル（片方向）", colLabelNatuPy)
+	linLabel := pickColLabel(colW, "直線ばね版（普通のバネ比較用）", "直線ばね版（普通バネ）", colLabelLinear)
 	if !m.hasActiveFEM() {
 		return []render.TraceColumn{
-			{Label: "標準モデル", Trace: m.active, Color: render.ColorCyan},
-			{Label: "直線ばね版", Trace: m.twin, Color: render.ColorAmber},
+			{Label: natuLabel, Trace: m.active, Color: render.ColorCyan},
+			{Label: linLabel, Trace: m.twin, Color: render.ColorAmber},
 		}, 0, "非対称度"
 	}
+	femLabel := pickColLabel(colW, "FEM 参照（正解シミュレーション）", "FEM 参照（正解データ）", colLabelFEM)
 	return []render.TraceColumn{
-		{Label: "FEM 参照", Trace: m.active, UseFEM: true, Color: render.ColorGreen},
-		{Label: "標準モデル", Trace: m.active, Color: render.ColorCyan},
-		{Label: "直線ばね版", Trace: m.twin, Color: render.ColorAmber},
+		{Label: femLabel, Trace: m.active, UseFEM: true, Color: render.ColorGreen},
+		{Label: natuLabel, Trace: m.active, Color: render.ColorCyan},
+		{Label: linLabel, Trace: m.twin, Color: render.ColorAmber},
 	}, 1, "誤差"
 }
 
@@ -356,18 +393,21 @@ func (m *LabModel) llmStatusBadge() (text, color string) {
 
 func (m *LabModel) legendLines() []string {
 	v := labViews[m.viewIdx]
+	const stripNote = "白縦線 = 現在時刻 / 張力 .→#→@（赤＝強く引っ張って制動）"
 	switch v.Mode {
 	case render.ViewProfile:
 		return []string{
 			"点線 = 静止時の輪郭",
 			"実線 = 現在の断面",
 			"＋   = 先端 (N3)",
+			stripNote,
 		}
 	case render.ViewMesh:
 		return []string{
 			"点線 = 静止時の格子",
 			"実線 = 現在の 19 点格子",
 			"＋   = 先端 (N3)",
+			stripNote,
 		}
 	case render.ViewOrbit:
 		if v.Plane == render.PlanePhase {
@@ -375,20 +415,53 @@ func (m *LabModel) legendLines() []string {
 				"横軸 = 上下変位 Y (mm)",
 				"縦軸 = 上下速度 Vy (cm/s)",
 				"＋   = 現在フレーム",
+				stripNote,
 			}
 		}
 		return []string{
 			"線   = 先端 (N3) の軌跡",
 			"濃色 = 直近の動き",
 			"＋   = 現在フレーム",
+			stripNote,
 		}
 	default:
 		return []string{
 			"点線 = 静止",
 			"実線 = 現在",
 			"＋   = 先端 (N3)",
+			stripNote,
 		}
 	}
+}
+
+func wrapLegendLines(lines []string, maxW int) []string {
+	var out []string
+	for _, line := range lines {
+		if lipgloss.Width(line) <= maxW {
+			out = append(out, line)
+			continue
+		}
+		if head, tail, ok := strings.Cut(line, "（"); ok && head != "" {
+			tail = "（" + tail
+			if lipgloss.Width(head) <= maxW && lipgloss.Width(tail) <= maxW {
+				out = append(out, head, tail)
+				continue
+			}
+		}
+		out = append(out, wrapJapanese(line, max(8, maxW))...)
+	}
+	return out
+}
+
+func (m *LabModel) noFEMHint() string {
+	if m.active == nil {
+		return noFEMNote
+	}
+	volStr := physics.FormatVolume(m.active.VolumeML)
+	if _, hasRun := physics.LookupValidationMeta(m.active.VolumeML, m.active.Condition, physics.MotionRunFitted); hasRun {
+		return volStr + "mLは「ダンス」「走行」にFEM正解あり（[f]で切替）。"
+	}
+	return volStr + "mLは「ダンス」にFEM正解あり（[f]で切替）。走行のFEM正解は400/743.54mL。"
 }
 
 func (m *LabModel) widePaneWidths(totalW int) (leftW, rightW int) {
@@ -400,26 +473,153 @@ func (m *LabModel) widePaneWidths(totalW int) (leftW, rightW int) {
 	return leftW, rightW
 }
 
-func (m *LabModel) canvasHeightFor(bodyH int) int {
+func (m *LabModel) showWideSummary(w, bodyH int) bool {
+	if w < wideThreshold {
+		return false
+	}
 	fixed := labPaneFixed
 	if m.showPtMap {
 		fixed += ptMapExtraRows
 	}
-	return max(5, bodyH-fixed)
+	return bodyH-fixed-1 >= 5
+}
+
+func (m *LabModel) canvasHeightFor(bodyH int, withSummary bool) int {
+	fixed := labPaneFixed
+	if withSummary {
+		fixed++
+	}
+	if m.showPtMap {
+		fixed += ptMapExtraRows
+	}
+	return max(4, bodyH-fixed)
+}
+
+func labViewOrientationHints(v render.ViewSpec) (longHint, medHint, shortHint string) {
+	switch v.Mode {
+	case render.ViewProfile:
+		return "横から見た断面（左の縦線＝胸壁｜右が前 +Z｜上が +Y）",
+			"横から見た断面（左の縦線=胸壁｜右が前+Z｜上+Y）",
+			"左縦線=胸壁|右が前+Z|上+Y"
+	case render.ViewMesh:
+		return "正面から見た19点メッシュ（左右 X・上下 Y）",
+			"正面から見た19点メッシュ（左右 X・上下 Y）",
+			"正面19点メッシュ（左右X・上下Y）"
+	case render.ViewOrbit:
+		switch v.Plane {
+		case render.PlaneSide:
+			return "先端N3の軌跡（右が前 +Z・上が +Y）",
+				"先端N3の軌跡（右が前+Z・上+Y）",
+				hintTipOrbit
+		case render.PlanePhase:
+			return "上下位置 Y × 上下速度 Vy",
+				"上下位置 Y × 上下速度 Vy",
+				"位置Y × 速度Vy"
+		case render.PlaneFront:
+			return "先端N3の軌跡（左右 X・上下 Y）",
+				hintTipOrbit,
+				hintTipOrbit
+		default:
+			return "先端N3の軌跡（左右 X・上下 Y）",
+				hintTipOrbit,
+				hintTipOrbit
+		}
+	default:
+		return "横から見た断面（左の縦線＝胸壁｜右が前 +Z｜上が +Y）",
+			"横から見た断面（左の縦線=胸壁｜右が前+Z｜上+Y）",
+			"左縦線=胸壁|右が前+Z|上+Y"
+	}
 }
 
 func (m *LabModel) renderLeftSubheader(leftW int, mmPerDot float64) string {
-	left := fmt.Sprintf("%s · %s", labLensLabel(labLenses[m.lensIdx]), labViewLabel(labViews[m.viewIdx]))
+	lens := labLenses[m.lensIdx]
+	view := labViews[m.viewIdx]
+	lensLabel := labLensLabel(lens)
+	viewLabel := labViewLabel(view)
+	longHint, medHint, shortHint := labViewOrientationHints(view)
+
 	scale := fmt.Sprintf("%.2f mm/dot", mmPerDot)
-	if labViews[m.viewIdx].Mode == render.ViewOrbit && labViews[m.viewIdx].Plane == render.PlanePhase {
+	if view.Mode == render.ViewOrbit && view.Plane == render.PlanePhase {
 		scale = fmt.Sprintf("y=%.2fmm/dot", mmPerDot)
 	}
 	maxLeft := max(8, leftW-lipgloss.Width(scale)-2)
-	if lipgloss.Width(left) > maxLeft {
-		left = truncateLine(left, maxLeft)
+
+	candidates := make([]string, 0, 5)
+	candidates = append(candidates, lensLabel+" · "+viewLabel+"  "+longHint)
+	if lens == render.LensAblation {
+		candidates = append(candidates, viewLabel+"｜"+longHint, viewLabel+"｜"+medHint)
+	}
+	candidates = append(candidates,
+		lensLabel+" · "+viewLabel+"  "+shortHint,
+		lensLabel+" · "+viewLabel,
+	)
+
+	left := truncateLine(viewLabel, maxLeft)
+	for _, c := range candidates {
+		if lipgloss.Width(c) <= maxLeft {
+			left = c
+			break
+		}
 	}
 	gap := max(1, leftW-lipgloss.Width(left)-lipgloss.Width(scale))
-	return m.styleLine(colorMuted, left+strings.Repeat(" ", gap)+scale)
+	return m.styleLine(colorMuted, truncateLine(left+strings.Repeat(" ", gap)+scale, leftW))
+}
+
+func (m *LabModel) ablationSummaryText(leftW int) (text, color string) {
+	if m.active == nil {
+		return "", colorInfo
+	}
+	if m.hasActiveFEM() {
+		_, _, aPtP := m.active.TipRangeMM()
+		_, _, fPtP, hasFEMRange := m.active.FEMTipRangeMM()
+		isDoubtful := m.active.Evidence == physics.EvidenceDoubtful || m.active.Evidence == physics.EvidenceDoubtfulModel
+		if isDoubtful && hasFEMRange && fPtP > 1e-9 {
+			if deltaPct := (aPtP - fPtP) / fPtP * 100.0; deltaPct <= -30.0 {
+				return fmt.Sprintf("▶ 注意: FEM比 %+.1f%% の過小評価（DOUBTFUL・スポーツブラ走行の弱点）", deltaPct), colorDanger
+			}
+		}
+		aRMSE, _ := m.active.RMSE19MM()
+		var tRMSE float64
+		if m.twin != nil {
+			tRMSE, _ = m.twin.RMSE19MM()
+		}
+		long := fmt.Sprintf("▶ いまの差: FEM誤差 標準 %.2fmm vs 直線ばね %.2fmm（片方向ストラップで下沈み抑制）", aRMSE, tRMSE)
+		short := fmt.Sprintf("▶ いまの差: FEM誤差 標準 %.2fmm vs 直線ばね %.2fmm（片方向で下沈み抑制）", aRMSE, tRMSE)
+		return pickColLabel(leftW, long, short), colorInfo
+	}
+	aMax, aMin, _ := m.active.TipRangeMM()
+	var tMax, tMin float64
+	if m.twin != nil {
+		tMax, tMin, _ = m.twin.TipRangeMM()
+	}
+	long := fmt.Sprintf("▶ いまの差: 標準 上%+.0f/下%+.0fmm（下で止まる）vs 直線ばね %+.0f/%+.0fmm（対称寄り）", aMax, aMin, tMax, tMin)
+	short := fmt.Sprintf("▶ いまの差: 標準 上%+.0f/下%+.0fmm(下抑制) vs 直線ばね %+.0f/%+.0fmm(対称)", aMax, aMin, tMax, tMin)
+	return pickColLabel(leftW, long, short), colorInfo
+}
+
+func (m *LabModel) renderWideSummaryLine(leftW int) string {
+	var text string
+	color := colorInfo
+	switch labLenses[m.lensIdx] {
+	case render.LensGarment:
+		if m.garmentRes != nil {
+			text = fmt.Sprintf("▶ いまの差: ノーブラ比 ブラ %+.1f%% / スポーツブラ %+.1f%%",
+				m.garmentRes.BraDeltaPct, m.garmentRes.SportsDeltaPct)
+		}
+	case render.LensFPS:
+		if m.fpsRes != nil {
+			text = fmt.Sprintf("▶ いまの差: 60fps %+.1f%% / 30fps %+.1f%%（低fpsほど衝撃ピークが縮小）",
+				m.fpsRes.Delta60Pct, m.fpsRes.Delta30Pct)
+		}
+	case render.LensPhysBone:
+		if m.physboneRes != nil {
+			text = fmt.Sprintf("▶ いまの差: 振幅一致は遅れ %+.0fms / 位相一致(k=%.1fx)は振れ幅 %.0f%% に硬化",
+				m.physboneRes.AmpLagMS, m.physboneRes.PhaseKScale, m.physboneRes.PhasePtPRatio*100.0)
+		}
+	case render.LensAblation:
+		text, color = m.ablationSummaryText(leftW)
+	}
+	return m.styleLine(color, padRightPlain(text, leftW))
 }
 
 func (m *LabModel) renderPtMapRows(width int) []string {
@@ -441,11 +641,18 @@ func (m *LabModel) renderPtMapRows(width int) []string {
 	return out
 }
 
-func (m *LabModel) renderWideLeftPane(leftW, bodyH int) []string {
-	cols, primaryIdx, statLabel := m.buildLabColumns()
+func (m *LabModel) renderWideLeftPane(leftW, bodyH int, withSummary bool) []string {
+	numCols := 3
+	if m.useTwoColumnNoFEM() {
+		numCols = 2
+	}
 	colGap := 2
-	colW := max(14, (leftW-colGap*(len(cols)-1))/len(cols))
-	canvasH := m.canvasHeightFor(bodyH)
+	colW := max(14, (leftW-colGap*(numCols-1))/numCols)
+	cols, primaryIdx, statLabel := m.buildLabColumns(colW)
+	if len(cols) > 0 && len(cols) != numCols {
+		colW = max(14, (leftW-colGap*(len(cols)-1))/len(cols))
+	}
+	canvasH := m.canvasHeightFor(bodyH, withSummary)
 
 	fig := render.LabColumns(cols, render.LabFigureOptions{
 		View:         labViews[m.viewIdx],
@@ -467,9 +674,12 @@ func (m *LabModel) renderWideLeftPane(leftW, bodyH int) []string {
 	for _, line := range fig.MetricRows {
 		rows = append(rows, padStyledRight(line, leftW))
 	}
+	if withSummary {
+		rows = append(rows, m.renderWideSummaryLine(leftW))
+	}
 	rows = append(rows, m.styleLine(colorBorder, strings.Repeat("─", leftW)))
 
-	strips := render.LabStrips(m.active, leftW, m.cursor, m.useColor)
+	strips := render.LabStripsWide(m.active, leftW, m.cursor, m.useColor)
 	for _, line := range strips {
 		rows = append(rows, padStyledRight(line, leftW))
 	}
@@ -622,13 +832,61 @@ func wrapJapanese(text string, maxW int) []string {
 	return out
 }
 
+type rightPaneSpec struct {
+	aiAreaH      int
+	legendLines  []string
+	exampleLines []string
+}
+
+func (m *LabModel) rightPanePlan(rightW, bodyH int) rightPaneSpec {
+	avail := max(1, bodyH-2)
+	wrappedLegend := wrapLegendLines(m.legendLines(), rightW)
+	examples := []string{
+		"・スポーツブラに替えて比較して",
+		"・直線ばね版と何が違うの？",
+		"・30fps と 60fps を比べて",
+	}
+	legendFullH := 2 + len(wrappedLegend)
+	examplesFullH := 2 + len(examples)
+
+	switch {
+	case avail-legendFullH-examplesFullH >= 5:
+		return rightPaneSpec{
+			aiAreaH:      avail - legendFullH - examplesFullH,
+			legendLines:  wrappedLegend,
+			exampleLines: examples,
+		}
+	case avail-legendFullH-3 >= 4:
+		exCount := min(len(examples), max(1, avail-legendFullH-4-2))
+		ex := examples[:exCount]
+		return rightPaneSpec{
+			aiAreaH:      avail - legendFullH - (2 + len(ex)),
+			legendLines:  wrappedLegend,
+			exampleLines: ex,
+		}
+	case avail-legendFullH >= 4:
+		return rightPaneSpec{
+			aiAreaH:     avail - legendFullH,
+			legendLines: wrappedLegend,
+		}
+	case avail >= 7:
+		legCount := max(1, avail-4-2)
+		leg := wrappedLegend[:min(len(wrappedLegend), legCount)]
+		return rightPaneSpec{
+			aiAreaH:     avail - (2 + len(leg)),
+			legendLines: leg,
+		}
+	default:
+		return rightPaneSpec{aiAreaH: avail}
+	}
+}
+
 func (m *LabModel) aiVisibleLines() (visibleLines int, wrapW int) {
 	w, h := m.termSize()
-	bodyH := max(14, h-labFixedChrome)
+	bodyH := max(6, h-labFixedChrome)
 	if w >= wideThreshold {
 		_, rightW := m.widePaneWidths(w)
-		// right pane: title(1) + div(1) + [aiAreaH] + div(1) + legend(4) + div(1) + examples(4)
-		aiAreaH := max(4, bodyH-12)
+		aiAreaH := m.rightPanePlan(rightW, bodyH).aiAreaH
 		// Reserve 1 line inside aiArea for status/source header.
 		return max(1, aiAreaH-1), max(12, rightW-1)
 	}
@@ -684,9 +942,16 @@ func (m *LabModel) renderRightAIContent(rightW, aiAreaH int) []string {
 	default:
 		out = append(out, m.styleLine(colorMuted, padRightPlain("下の入力欄から質問や操作ができます。", rightW)))
 		if m.useTwoColumnNoFEM() {
-			out = append(out, "")
-			for _, line := range wrapJapanese(noFEMNote, max(12, rightW-1)) {
+			if aiAreaH >= 6 {
+				out = append(out, "")
+			}
+			for _, line := range wrapJapanese(m.noFEMHint(), max(12, rightW-1)) {
 				out = append(out, m.styleLine(colorWarn, padRightPlain(line, rightW)))
+			}
+			if aiAreaH >= 9 {
+				for _, line := range wrapJapanese(noFEMNote, max(12, rightW-1)) {
+					out = append(out, m.styleLine(colorMuted, padRightPlain(line, rightW)))
+				}
 			}
 		}
 	}
@@ -702,30 +967,25 @@ func (m *LabModel) renderWideRightPane(rightW, bodyH int) []string {
 	title := m.styleLine(colorBright, "AI の回答")
 	gap := max(1, rightW-lipgloss.Width(title)-lipgloss.Width(badge))
 
+	plan := m.rightPanePlan(rightW, bodyH)
 	rows := make([]string, 0, bodyH)
 	rows = append(rows, title+strings.Repeat(" ", gap)+badge)
 	rows = append(rows, m.styleLine(colorBorder, strings.Repeat("─", rightW)))
+	rows = append(rows, m.renderRightAIContent(rightW, plan.aiAreaH)...)
 
-	legend := m.legendLines()
-	examples := []string{
-		"・スポーツブラに替えて比較して",
-		"・直線ばね版と何が違うの？",
-		"・30fps と 60fps を比べて",
+	if len(plan.legendLines) > 0 {
+		rows = append(rows, m.styleLine(colorBorder, strings.Repeat("─", rightW)))
+		rows = append(rows, m.styleLine(colorAccent, padRightPlain("いまの図の読みかた", rightW)))
+		for _, line := range plan.legendLines {
+			rows = append(rows, m.styleLine(colorText, padRightPlain(line, rightW)))
+		}
 	}
-	fixedBottom := (1 + len(legend)) + 1 + (1 + len(examples)) + 1
-	aiAreaH := max(3, bodyH-2-fixedBottom)
-	rows = append(rows, m.renderRightAIContent(rightW, aiAreaH)...)
-
-	rows = append(rows, m.styleLine(colorBorder, strings.Repeat("─", rightW)))
-	rows = append(rows, m.styleLine(colorAccent, padRightPlain("いまの図の読みかた", rightW)))
-	for _, line := range legend {
-		rows = append(rows, m.styleLine(colorText, padRightPlain(line, rightW)))
-	}
-
-	rows = append(rows, m.styleLine(colorBorder, strings.Repeat("─", rightW)))
-	rows = append(rows, m.styleLine(colorAccent, padRightPlain("試せる質問", rightW)))
-	for _, line := range examples {
-		rows = append(rows, m.styleLine(colorMuted, padRightPlain(line, rightW)))
+	if len(plan.exampleLines) > 0 {
+		rows = append(rows, m.styleLine(colorBorder, strings.Repeat("─", rightW)))
+		rows = append(rows, m.styleLine(colorAccent, padRightPlain("試せる質問", rightW)))
+		for _, line := range plan.exampleLines {
+			rows = append(rows, m.styleLine(colorMuted, padRightPlain(line, rightW)))
+		}
 	}
 
 	for len(rows) < bodyH {
@@ -736,7 +996,8 @@ func (m *LabModel) renderWideRightPane(rightW, bodyH int) []string {
 
 func (m *LabModel) renderWideBody(w, bodyH int) []string {
 	leftW, rightW := m.widePaneWidths(w)
-	leftRows := m.renderWideLeftPane(leftW, bodyH)
+	withSummary := m.showWideSummary(w, bodyH)
+	leftRows := m.renderWideLeftPane(leftW, bodyH, withSummary)
 	rightRows := m.renderWideRightPane(rightW, bodyH)
 	sep := m.styleLine(colorBorder, " │ ")
 	out := make([]string, bodyH)
@@ -756,7 +1017,7 @@ func (m *LabModel) renderNarrowGuideColumn(guideW, totalRows int) []string {
 	}
 	if m.useTwoColumnNoFEM() {
 		out = append(out, strings.Repeat(" ", guideW))
-		for _, wl := range wrapJapanese("FEM 参照なしのためモデル比較中", max(8, guideW)) {
+		for _, wl := range wrapJapanese("FEM 参照なし（[f]でFEM照合へ）", max(8, guideW)) {
 			out = append(out, m.styleLine(colorWarn, padRightPlain(wl, guideW)))
 		}
 	}
@@ -805,8 +1066,8 @@ func (m *LabModel) renderNarrowBottomAI(w int) []string {
 }
 
 func (m *LabModel) renderNarrowBody(w, bodyH int) []string {
-	cols, primaryIdx, statLabel := m.buildLabColumns()
-	canvasH := m.canvasHeightFor(bodyH)
+	cols, primaryIdx, statLabel := m.buildLabColumns(0)
+	canvasH := m.canvasHeightFor(bodyH, false)
 	rows := make([]string, 0, bodyH)
 
 	if len(cols) == 2 {
@@ -917,7 +1178,11 @@ func (m *LabModel) renderFooterLine(w int) string {
 	case focusInput:
 		help = "Enter 送信   ↑↓ 履歴   Tab 図の操作へ   Ctrl+C 終了"
 	case focusCanvas:
-		help = "Space 再生/停止   ←→ コマ送り   Tab 入力へ   s 設定   ? ヘルプ   q 終了"
+		if w >= wideThreshold {
+			help = "Space 再生/停止   ←→ コマ送り   Tab 入力へ   f FEM切替   s 設定   ? ヘルプ   q 終了"
+		} else {
+			help = "Space 再生/停止   ←→ コマ送り   Tab 入力へ   s 設定   ? ヘルプ   q 終了"
+		}
 	case focusSettings:
 		help = "↑↓ 項目   ←→ 変更   0 部品を標準へ   Esc/s 閉じる   Ctrl+C 終了"
 	case focusHelp:
@@ -941,12 +1206,15 @@ func (m *LabModel) viewLab() (string, *tea.Cursor) {
 	case focusInput, focusCanvas:
 	}
 
-	bodyH := max(14, h-labFixedChrome)
+	bodyH := max(6, h-labFixedChrome)
 	var body []string
 	if w >= wideThreshold {
 		body = m.renderWideBody(w, bodyH)
 	} else {
 		body = m.renderNarrowBody(w, bodyH)
+	}
+	if h >= labFixedChrome && len(body) > h-labFixedChrome {
+		body = body[:h-labFixedChrome]
 	}
 
 	lines := make([]string, 0, len(body)+labFixedChrome)
@@ -958,6 +1226,15 @@ func (m *LabModel) viewLab() (string, *tea.Cursor) {
 	lines = append(lines, m.renderInputLine(w))
 	lines = append(lines, m.renderFooterLine(w))
 
+	if h > 0 && len(lines) > h {
+		keepBottom := min(h, 3)
+		trimmed := make([]string, 0, h)
+		trimmed = append(trimmed, lines[:max(0, h-keepBottom)]...)
+		trimmed = append(trimmed, lines[len(lines)-keepBottom:]...)
+		lines = trimmed
+		inputRow = max(0, len(lines)-2)
+	}
+
 	var cur *tea.Cursor
 	if m.focus == focusInput {
 		if c := m.input.Cursor(); c != nil {
@@ -966,5 +1243,5 @@ func (m *LabModel) viewLab() (string, *tea.Cursor) {
 			cur = c
 		}
 	}
-	return strings.Join(lines, "\n") + "\n", cur
+	return strings.Join(lines, "\n"), cur
 }

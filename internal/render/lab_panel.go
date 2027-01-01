@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	labMetricLabelWidth = 9
-	labStripLabelWidth  = 11
-	labStripRowCount    = 4
+	labMetricLabelWidth    = 9
+	labStripLabelWidth     = 11
+	labStripWideLabelWidth = 14
+	labStripRowCount       = 4
 )
 
 // LabFigureOptions configures a 2- or 3-column lab figure panel.
@@ -220,18 +221,37 @@ func LabColumns(cols []TraceColumn, opts LabFigureOptions) LabFigureResult {
 // LabStrips renders the fixed 4-row lower telemetry strip block for yure lab:
 // row 0 is the tip vertical sparkline and rows 1..3 are the top 3 active strap tensions.
 func LabStrips(active *physics.Trace, totalW, cursor int, useColor bool) []string {
+	return labStrips(active, totalW, cursor, useColor, false)
+}
+
+// LabStripsWide renders the fixed 4-row lower telemetry strip block with expanded Japanese labels
+// suitable for wide terminal layouts.
+func LabStripsWide(active *physics.Trace, totalW, cursor int, useColor bool) []string {
+	return labStrips(active, totalW, cursor, useColor, true)
+}
+
+func labStrips(active *physics.Trace, totalW, cursor int, useColor, wide bool) []string {
+	labelW := labStripLabelWidth
+	tipLabel := "先端の上下"
+	strapFmt := "張力 S%02d"
+	if wide {
+		labelW = labStripWideLabelWidth
+		tipLabel = "先端N3の上下"
+		strapFmt = "バネ張力 S%02d"
+	}
+
 	out := make([]string, labStripRowCount)
 	if active == nil || len(active.Frames) == 0 {
-		out[0] = padMetricCell("先端の上下", labStripLabelWidth)
+		out[0] = padMetricCell(tipLabel, labelW)
 		return out
 	}
 
-	barW := max(8, totalW-labStripLabelWidth)
+	barW := max(8, totalW-labelW)
 	yVals := make([]float64, len(active.Frames))
 	for i, fr := range active.Frames {
 		yVals[i] = fr.DispMM[physics.TipIndex][1]
 	}
-	out[0] = padMetricCell("先端の上下", labStripLabelWidth) + Sparkline(yVals, barW, cursor, useColor)
+	out[0] = padMetricCell(tipLabel, labelW) + Sparkline(yVals, barW, cursor, useColor)
 
 	topStraps, peaks := active.TopActiveStraps(3)
 	if len(topStraps) == 0 {
@@ -246,8 +266,8 @@ func LabStrips(active *physics.Trace, totalW, cursor int, useColor bool) []strin
 		for fi, fr := range active.Frames {
 			sVals[fi] = fr.Straps[sIdx]
 		}
-		label := fmt.Sprintf("張力 S%02d", sIdx+1)
-		out[i+1] = padMetricCell(label, labStripLabelWidth) + TensionStrip(sVals, globalMax, barW, cursor, useColor)
+		label := fmt.Sprintf(strapFmt, sIdx+1)
+		out[i+1] = padMetricCell(label, labelW) + TensionStrip(sVals, globalMax, barW, cursor, useColor)
 	}
 	return out
 }

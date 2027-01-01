@@ -126,3 +126,47 @@ func TestRenderLabStripsAlwaysFourLines(t *testing.T) {
 		t.Fatalf("expected inactive strap note in row 1, got %q", off[1])
 	}
 }
+
+func TestRenderLabStripsWide(t *testing.T) {
+	t.Parallel()
+	act, err := physics.SimulatePreset(physics.Options{
+		VolumeML:  physics.ReferenceVolumeML,
+		Condition: physics.CondNone,
+		Adult:     true,
+	}, physics.MotionRunFitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	on := LabStripsWide(act, 72, 0, false)
+	if len(on) != 4 {
+		t.Fatalf("len(on) = %d, want 4", len(on))
+	}
+	if !strings.Contains(on[0], "先端N3の上下") {
+		t.Fatalf("expected 先端N3の上下 in wide strip row 0, got %q", on[0])
+	}
+	if !strings.Contains(on[1], "バネ張力 S") {
+		t.Fatalf("expected バネ張力 S in wide strip row 1, got %q", on[1])
+	}
+
+	parts := physics.DefaultParts()
+	parts.Strap = physics.StrapOff
+	offTrace, err := physics.SimulatePreset(physics.Options{
+		VolumeML:  physics.ReferenceVolumeML,
+		Condition: physics.CondNone,
+		Adult:     true,
+		Parts:     new(parts),
+	}, physics.MotionRunFitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := LabStripsWide(offTrace, 72, 0, false)
+	if len(off) != 4 {
+		t.Fatalf("len(off) = %d, want 4", len(off))
+	}
+	if !strings.Contains(off[0], "先端N3の上下") {
+		t.Fatalf("expected 先端N3の上下 in wide inactive strip row 0, got %q", off[0])
+	}
+	if !strings.Contains(off[1], "ストラップ: 停止中") {
+		t.Fatalf("expected inactive strap note in wide row 1, got %q", off[1])
+	}
+}

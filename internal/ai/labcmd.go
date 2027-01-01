@@ -223,16 +223,12 @@ func round3(v float64) float64 {
 
 // CompactJSON encodes the snapshot as compact JSON suitable for small local LLM prompts.
 func (s LabSnapshot) CompactJSON() string {
-	lens := s.Lens
-	if lens == "" {
-		lens = LabLensAblation
-	}
+	isDefaultAblation := s.Lens == "" || s.Lens == LabLensAblation
 	m := map[string]any{
 		keyVolumeML:  s.VolumeML,
 		keyCondition: s.Condition,
 		keyMotion:    s.Motion,
 		"view":       s.View,
-		"lens":       lens,
 		"parts": map[string]any{
 			"strap":   s.Parts.Strap.String(),
 			"quad":    s.Parts.Quad,
@@ -246,6 +242,16 @@ func (s LabSnapshot) CompactJSON() string {
 		"t_sec":           round3(s.TimeSec),
 		"current_n3_y_mm": round2(s.CurrentN3YMM),
 	}
+	if !isDefaultAblation || s.DeltaPtPPct != 0 {
+		lens := s.Lens
+		if lens == "" {
+			lens = LabLensAblation
+		}
+		m["lens"] = lens
+		if s.LensSummary != "" {
+			m["lens_summary"] = s.LensSummary
+		}
+	}
 	if s.FEMQuality != "" {
 		m["fem_quality"] = s.FEMQuality
 	}
@@ -257,9 +263,6 @@ func (s LabSnapshot) CompactJSON() string {
 		m["fem_ptp_mm"] = round2(s.FEMPtPMM)
 		m["model_ptp_mm"] = round2(s.ModelPtPMM)
 		m["delta_ptp_pct"] = round2(s.DeltaPtPPct)
-	}
-	if s.LensSummary != "" {
-		m["lens_summary"] = s.LensSummary
 	}
 	if len(s.TopStraps) > 0 {
 		m["top_straps"] = s.TopStraps
@@ -450,7 +453,43 @@ func hasExplainCue(q string) bool {
 		hasAnyASCIIWord(q, "why", "how", "what", "explain", "compare")
 }
 
+func parseLabFEMJump(q string, cmd *LabCommand) (matched, forceBoth bool) {
+	if !containsAny(q, "fem比較", "fem照合", "femと比", "femあり", "femある", "正解データ", "正解シミュレーション") {
+		return false, false
+	}
+	if !containsAny(q, "見たい", "見せて", "比較して", "比べて", "比べたい", "切替", "切り替", "にして", "出して", "表示") {
+		return false, false
+	}
+	cmd.Lens = LabLensAblation
+	switch {
+	case cmd.Motion == "":
+		cmd.Motion = string(physics.MotionDance)
+	case (cmd.Motion == string(physics.MotionRunFitted) || cmd.Motion == string(physics.MotionRunUnseen)) && cmd.VolumeML == 0:
+		cmd.VolumeML = physics.ReferenceVolumeML
+	}
+	return true, hasExplainCue(q)
+}
+
+func parseLabLensGarmentOrPhysBone(q string, cmd *LabCommand) (matched, forceBoth bool) {
+	if containsAny(q, "physbone", "springbone") &&
+		containsAny(q, "硬さ", "硬く", "見せて", "比較", "レンズ", "切替", "にして", "再現") {
+		cmd.Lens = LabLensPhysBone
+		cmd.Strap = ""
+		return true, hasExplainCue(q) || containsAny(q, "硬さ", "見せて")
+	}
+	if containsAny(q, "ブラあり", "着衣比較", "ブラ比較", "garment") ||
+		(containsAny(q, "ブラ") && containsAny(q, "スポ") && containsAny(q, "並べ", "比較", "見せて", "一覧")) {
+		cmd.Lens = LabLensGarment
+		cmd.Condition = ""
+		return true, hasExplainCue(q) || containsAny(q, "並べ", "見せて")
+	}
+	return false, false
+}
+
 func parseLabLensAndPreset(q string, cmd *LabCommand) (forceBoth bool) {
+	if matched, both := parseLabFEMJump(q, cmd); matched {
+		return both
+	}
 	if containsAny(q, "-39%", "39%", "-38.7%", "38.7%") &&
 		containsAny(q, "スポ", "sport") &&
 		containsAny(q, "見せて", "表示", "確認", "出し") {
@@ -465,19 +504,8 @@ func parseLabLensAndPreset(q string, cmd *LabCommand) (forceBoth bool) {
 		cmd.Lens = LabLensFPS
 		return hasExplainCue(q) || containsAny(q, "縮小", "見せて")
 	}
-	if containsAny(q, "physbone", "springbone") &&
-		containsAny(q, "硬さ", "硬く", "見せて", "比較", "レンズ", "切替", "にして", "再現") {
-		cmd.Lens = LabLensPhysBone
-		cmd.Strap = ""
-		return hasExplainCue(q) || containsAny(q, "硬さ", "見せて")
-	}
-	if containsAny(q, "ブラあり", "着衣比較", "ブラ比較", "garment") ||
-		(containsAny(q, "ブラ") && containsAny(q, "スポ") && containsAny(q, "並べ", "比較", "見せて", "一覧")) {
-		cmd.Lens = LabLensGarment
-		cmd.Condition = ""
-		return hasExplainCue(q) || containsAny(q, "並べ", "見せて")
-	}
-	return false
+	_, both := parseLabLensGarmentOrPhysBone(q, cmd)
+	return both
 }
 
 // DetectQueryLens detects an optional Compare3 lens (fps|physbone|garment) implied by a natural-language query.
@@ -782,7 +810,7 @@ func (c *Client) ExplainLabState(ctx context.Context, query string, snapshot Lab
 		{Role: roleSystem, Content: LabExplainSystemPrompt},
 		{Role: roleUser, Content: userPrompt},
 	}, completeOpts{
-		temperature:   0.3,
+		temperature:   0.15,
 		maxTokens:     labExplainMaxTokens,
 		minP:          0.06,
 		dryMultiplier: 0.8,

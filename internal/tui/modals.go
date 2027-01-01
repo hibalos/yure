@@ -112,23 +112,31 @@ func boolLabelJP(b bool) string {
 	return "OFF"
 }
 
+func femBadgeSuffix(hasFEM bool) string {
+	if hasFEM {
+		return " ★FEM"
+	}
+	return ""
+}
+
 func (m *LabModel) settingLabelValue(item settingItem) (label, value string) {
 	velVal, forceVal := "n/a (743.54 mL)", "n/a (743.54 mL)"
 	if physics.VolumesML[m.volIdx] != physics.ReferenceVolumeML {
 		velVal = boolLabelJP(m.parts.Velocity)
 		forceVal = boolLabelJP(m.parts.Force)
 	}
+	_, hasFEM := physics.LookupValidationMeta(physics.VolumesML[m.volIdx], physics.Conditions[m.condIdx], labMotions[m.motionIdx])
 	switch item {
 	case settingLens:
 		return "比べかた", labLensLabel(labLenses[m.lensIdx])
 	case settingView:
 		return "図の種類", labViewLabel(labViews[m.viewIdx])
 	case settingVolume:
-		return "体積", physics.FormatVolume(physics.VolumesML[m.volIdx]) + " mL"
+		return "体積", physics.FormatVolume(physics.VolumesML[m.volIdx]) + " mL" + femBadgeSuffix(hasFEM)
 	case settingCondition:
 		return "衣服", labCondLabel(physics.Conditions[m.condIdx])
 	case settingMotion:
-		return "動き", labMotionLabel(labMotions[m.motionIdx])
+		return "動き", labMotionLabel(labMotions[m.motionIdx]) + femBadgeSuffix(hasFEM)
 	case settingSpeed:
 		return "再生速度", fmt.Sprintf("%.2fx", labSpeeds[m.speedIdx])
 	case settingStrap:
@@ -181,7 +189,7 @@ func (m *LabModel) wrapOverlayFrame(w, h int, boxLines []string) string {
 	if len(lines) > h {
 		lines = lines[:h]
 	}
-	return strings.Join(lines, "\n") + "\n"
+	return strings.Join(lines, "\n")
 }
 
 func (m *LabModel) renderSettingsOverlay(w, h int) string {
@@ -251,6 +259,7 @@ func (m *LabModel) renderHelpOverlay(w, h int) string {
 	add("  w 図の種類   l 比べかた   v/V 体積   c 衣服   m 動き", "")
 	add("  g 19点マップ p ピン(P 解除) e 出力   [/] 速度  ,/. コマ送り", "")
 	add("  1-5 部品切替 0 標準リセット  a 設定の「モデルの部品」を開く", "")
+	add("  [f] FEM 正解データあり条件へ切替（ダンス ⇄ 走行）", colorOK)
 	add("  PgUp/PgDn AI 回答スクロール  x / Esc 回答を閉じる", "")
 	box = append(box, sep)
 	add(centerPlain("日本語の質問は図操作中に入力しても自動で入力欄へ移ります", innerW), colorMuted)
