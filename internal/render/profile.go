@@ -199,19 +199,15 @@ func profileCurveForFrame(rest [physics.NumPoints]physics.Vec3, tr *physics.Trac
 	return surf, CatmullRom(SideProfileControlPoints(rest, surf), profileSamplesPerSeg), true
 }
 
-func profileBoundsSeries(active, twin *physics.Trace) [][][2]float64 {
-	rest := active.RestMM
-	series := [][][2]float64{
-		CatmullRom(SideProfileControlPoints(rest, rest), profileSamplesPerSeg),
-	}
+func profileBoundsSeries3(cols [3]TraceColumn) [][][2]float64 {
+	var series [][][2]float64
 	appendTrace := func(tr *physics.Trace, useFEM bool) {
-		var maxIdx, minIdx int
-		var ok bool
-		if useFEM {
-			maxIdx, minIdx, ok = tr.FEMTipExtremes()
-		} else {
-			maxIdx, minIdx, ok = tr.TipExtremes()
+		if tr == nil {
+			return
 		}
+		rest := tr.RestMM
+		series = append(series, CatmullRom(SideProfileControlPoints(rest, rest), profileSamplesPerSeg))
+		maxIdx, minIdx, ok := traceExtremes(tr, useFEM)
 		if !ok {
 			return
 		}
@@ -221,15 +217,16 @@ func profileBoundsSeries(active, twin *physics.Trace) [][][2]float64 {
 				series = append(series, curve, SecondaryRibControlPoints(surf))
 			}
 		}
+		hAxis := 2
 		if useFEM {
-			series = append(series, traceTip2D(tr, true, 2))
+			series = append(series, traceTip2D(tr, true, hAxis))
 		} else {
-			series = append(series, traceTip2D(tr, false, 2))
+			series = append(series, traceTip2D(tr, false, hAxis))
 		}
 	}
-	appendTrace(active, true)
-	appendTrace(active, false)
-	appendTrace(twin, false)
+	for _, col := range cols {
+		appendTrace(col.Trace, col.UseFEM)
+	}
 	return series
 }
 
@@ -327,29 +324,35 @@ func drawDimTrail(cv *BrailleCanvas, vp Viewport, trail [][2]float64, cursor int
 	}
 }
 
-func profileCanvases(active, twin *physics.Trace, opts FigureOptions) (cvFEM, cvAct, cvTwin *BrailleCanvas, vp Viewport) {
-	vp = FitBoundsViewport(opts.ColW, opts.ColH, false, profileBoundsSeries(active, twin)...)
-	cvFEM = NewBrailleCanvas(opts.ColW, opts.ColH)
-	cvAct = NewBrailleCanvas(opts.ColW, opts.ColH)
-	cvTwin = NewBrailleCanvas(opts.ColW, opts.ColH)
-
-	if len(active.FEMMM) > 0 {
-		drawProfileColumn(cvFEM, vp, active, true, ColorGreen, opts.Cursor)
-	} else {
-		drawProfileGuides(cvFEM, vp, active.RestMM)
+func profileCanvases3(cols [3]TraceColumn, opts FigureOptions) (cvs [3]*BrailleCanvas, vp Viewport) {
+	vp = FitBoundsViewport(opts.ColW, opts.ColH, false, profileBoundsSeries3(cols)...)
+	primary := cols[opts.PrimaryIndex].Trace
+	for i, col := range cols {
+		cv := NewBrailleCanvas(opts.ColW, opts.ColH)
+		if col.Trace != nil {
+			if col.UseFEM && len(col.Trace.FEMMM) == 0 {
+				drawProfileGuides(cv, vp, col.Trace.RestMM)
+			} else {
+				cur := cursorForColumn(col, primary, opts.Cursor)
+				drawProfileColumn(cv, vp, col.Trace, col.UseFEM, col.Color, cur)
+			}
+		}
+		cvs[i] = cv
 	}
-	drawProfileColumn(cvAct, vp, active, false, ColorCyan, opts.Cursor)
-	drawProfileColumn(cvTwin, vp, twin, false, ColorAmber, opts.Cursor)
-	return cvFEM, cvAct, cvTwin, vp
+	return cvs, vp
 }
 
-func meshBoundsSeries(active, twin *physics.Trace) [][][2]float64 {
-	restPts := make([][2]float64, physics.NumPoints)
-	for p := range physics.NumPoints {
-		restPts[p] = [2]float64{active.RestMM[p][0], active.RestMM[p][1]}
-	}
-	series := [][][2]float64{restPts}
+func meshBoundsSeries3(cols [3]TraceColumn) [][][2]float64 {
+	var series [][][2]float64
 	appendTrace := func(tr *physics.Trace, useFEM bool) {
+		if tr == nil {
+			return
+		}
+		restPts := make([][2]float64, physics.NumPoints)
+		for p := range physics.NumPoints {
+			restPts[p] = [2]float64{tr.RestMM[p][0], tr.RestMM[p][1]}
+		}
+		series = append(series, restPts)
 		n := len(tr.Frames)
 		if useFEM {
 			n = len(tr.FEMMM)
@@ -359,21 +362,16 @@ func meshBoundsSeries(active, twin *physics.Trace) [][][2]float64 {
 		}
 		pts := make([][2]float64, 0, n*physics.NumPoints)
 		for i := range n {
-			var surf [physics.NumPoints]physics.Vec3
-			if useFEM {
-				surf, _ = tr.FEMSurfaceMM(i)
-			} else {
-				surf, _ = tr.SurfaceMM(i)
-			}
+			surf, _ := traceSurface(tr, useFEM, i)
 			for p := range physics.NumPoints {
 				pts = append(pts, [2]float64{surf[p][0], surf[p][1]})
 			}
 		}
 		series = append(series, pts)
 	}
-	appendTrace(active, true)
-	appendTrace(active, false)
-	appendTrace(twin, false)
+	for _, col := range cols {
+		appendTrace(col.Trace, col.UseFEM)
+	}
 	return series
 }
 
@@ -445,18 +443,20 @@ func drawMeshColumn(cv *BrailleCanvas, vp Viewport, tr *physics.Trace, useFEM bo
 	cv.DrawCross(nx, ny, ColorWhite, 10)
 }
 
-func meshCanvases(active, twin *physics.Trace, opts FigureOptions) (cvFEM, cvAct, cvTwin *BrailleCanvas, vp Viewport) {
-	vp = FitBoundsViewport(opts.ColW, opts.ColH, false, meshBoundsSeries(active, twin)...)
-	cvFEM = NewBrailleCanvas(opts.ColW, opts.ColH)
-	cvAct = NewBrailleCanvas(opts.ColW, opts.ColH)
-	cvTwin = NewBrailleCanvas(opts.ColW, opts.ColH)
-
-	if len(active.FEMMM) > 0 {
-		drawMeshColumn(cvFEM, vp, active, true, ColorGreen, opts.Cursor)
-	} else {
-		drawMesh(cvFEM, vp, active.RestMM, ColorDim, 2, true)
+func meshCanvases3(cols [3]TraceColumn, opts FigureOptions) (cvs [3]*BrailleCanvas, vp Viewport) {
+	vp = FitBoundsViewport(opts.ColW, opts.ColH, false, meshBoundsSeries3(cols)...)
+	primary := cols[opts.PrimaryIndex].Trace
+	for i, col := range cols {
+		cv := NewBrailleCanvas(opts.ColW, opts.ColH)
+		if col.Trace != nil {
+			if col.UseFEM && len(col.Trace.FEMMM) == 0 {
+				drawMesh(cv, vp, col.Trace.RestMM, ColorDim, 2, true)
+			} else {
+				cur := cursorForColumn(col, primary, opts.Cursor)
+				drawMeshColumn(cv, vp, col.Trace, col.UseFEM, col.Color, cur)
+			}
+		}
+		cvs[i] = cv
 	}
-	drawMeshColumn(cvAct, vp, active, false, ColorCyan, opts.Cursor)
-	drawMeshColumn(cvTwin, vp, twin, false, ColorAmber, opts.Cursor)
-	return cvFEM, cvAct, cvTwin, vp
+	return cvs, vp
 }

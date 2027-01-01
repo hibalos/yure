@@ -36,6 +36,10 @@ func TestFallbackPlan(t *testing.T) {
 		{name: "ignore_year_2009", query: "Scurr 2009年の論文", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "ignore_hz_200", query: "200Hzの振動", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "encyclopedia_naturust", query: "NatuRustやFORM-SoftBodyとの違いは？", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "encyclopedia_evolved_bra", query: "evolved-bra とは？", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "encyclopedia_sports_weakness", query: "スポーツブラ走行の弱点は？", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "encyclopedia_naturust_symplect3d", query: "NatuRustとsymplect3dの違いは？", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "encyclopedia_bra_direction", query: "ブラ効果の方向・共振周波数依存とは？", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -230,7 +234,7 @@ func TestAskOnlineAndInvalidPlanFallback(t *testing.T) {
 func TestAskExplainEncyclopediaMode(t *testing.T) {
 	t.Parallel()
 	callCount := 0
-	var explainPrompt string
+	var explainReq chatReq
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == healthPath {
 			w.WriteHeader(http.StatusOK)
@@ -243,7 +247,7 @@ func TestAskExplainEncyclopediaMode(t *testing.T) {
 		if callCount == 1 {
 			content = `{"action":"explain","volume_ml":743.54,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`
 		} else {
-			explainPrompt = req.Messages[1].Content
+			explainReq = req
 		}
 		resp := map[string]any{
 			"choices": []map[string]any{
@@ -266,11 +270,34 @@ func TestAskExplainEncyclopediaMode(t *testing.T) {
 	if !strings.Contains(out, "action=explain (OpenOPPAI encyclopedia)") {
 		t.Fatalf("expected encyclopedia header:\n%s", out)
 	}
+	explainPrompt := explainReq.Messages[1].Content
 	if strings.Contains(explainPrompt, "METRICS:") {
 		t.Fatalf("explain prompt should omit METRICS block, got:\n%s", explainPrompt)
 	}
 	if !strings.Contains(explainPrompt, "NatuRust") {
 		t.Fatalf("expected NatuRust RAG context in explain prompt, got:\n%s", explainPrompt)
+	}
+	if explainReq.Messages[0].Content != EncyclopediaSystemPrompt || explainReq.MaxTokens != encyclopediaMaxTokens || explainReq.Temperature != encyclopediaTemp {
+		t.Fatalf("unexpected encyclopedia request params: sys=%q max=%d temp=%g", explainReq.Messages[0].Content, explainReq.MaxTokens, explainReq.Temperature)
+	}
+}
+
+func TestBuildFigMetricsJSONIncludesDeltaPtPPct(t *testing.T) {
+	t.Parallel()
+	act, err := physics.SimulatePreset(physics.Options{VolumeML: 400, Condition: physics.CondSports, Adult: true}, physics.MotionRunUnseen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw, err := physics.SimulatePreset(physics.Options{VolumeML: 400, Condition: physics.CondSports, Adult: true, Parts: new(physics.LinearTwinParts())}, physics.MotionRunUnseen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := BuildFigMetricsJSON(act, tw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(raw, `"delta_ptp_pct":-38.7`) {
+		t.Fatalf("expected delta_ptp_pct -38.7 in %s", raw)
 	}
 }
 

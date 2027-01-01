@@ -118,6 +118,29 @@ func TestLabModelControls(t *testing.T) {
 	_, _ = m.Update(keyMsg("m"))
 }
 
+func TestLabModelLensCycle(t *testing.T) {
+	t.Parallel()
+	m, err := NewLabModel(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.useColor = false
+	for _, want := range []struct {
+		lens render.LensMode
+		text string
+	}{
+		{render.LensGarment, "GARMENT"},
+		{render.LensFPS, "FPS"},
+		{render.LensPhysBone, "PHYSBONE"},
+		{render.LensAblation, "NATUPY (ACTIVE)"},
+	} {
+		_, _ = m.Update(keyMsg("l"))
+		if m.ActiveLens() != want.lens || !strings.Contains(m.View(), want.text) {
+			t.Fatalf("after [l]: lens=%s (want %s), missing %q", m.ActiveLens(), want.lens, want.text)
+		}
+	}
+}
+
 func TestLabModelContinuousSpeeds(t *testing.T) {
 	t.Parallel()
 	runAtSpeed := func(speedIdx int) int {
@@ -266,6 +289,49 @@ func TestLabModelApplyLabCommand(t *testing.T) {
 	_, minIdx, ok := m.active.TipExtremes()
 	if !ok || m.playing || m.cursor != minIdx || m.ActiveView().Mode != render.ViewProfile {
 		t.Fatalf("expected paused at minIdx %d in profile view, got playing=%t cursor=%d view=%s", minIdx, m.playing, m.cursor, m.ActiveView().ShortLabel())
+	}
+}
+
+func TestLabModelApplyLabCommand_LensesAnd80x24(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		query    string
+		wantLens render.LensMode
+		wantText string
+	}{
+		{"30fpsと60fpsを比較して", render.LensFPS, "FPS"},
+		{"PhysBoneの硬さを見せて", render.LensPhysBone, "PHYSBONE"},
+		{"ブラあり・なし・スポブラを並べて", render.LensGarment, "GARMENT"},
+		{"スポブラ走行の-39%を見せて", render.LensAblation, "-38.7%"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.query, func(t *testing.T) {
+			t.Parallel()
+			m, err := NewLabModelWithLLM(743.54, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.useColor = false
+			_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+			cmd := ai.ParseLabCommandFallback(tc.query)
+			m.applyLabCommand(cmd)
+			if m.ActiveLens() != tc.wantLens {
+				t.Fatalf("query %q lens = %s, want %s (cmd=%+v)", tc.query, m.ActiveLens(), tc.wantLens, cmd)
+			}
+			out := strings.TrimSuffix(m.View(), "\n")
+			if !strings.Contains(out, tc.wantText) {
+				t.Fatalf("query %q output missing %q:\n%s", tc.query, tc.wantText, out)
+			}
+			lines := strings.Split(out, "\n")
+			if len(lines) > 24 {
+				t.Fatalf("query %q exceeded 24 lines (%d):\n%s", tc.query, len(lines), out)
+			}
+			for i, line := range lines {
+				if w := lipgloss.Width(line); w > 80 {
+					t.Fatalf("query %q line %d exceeded width 80 (%d): %q", tc.query, i, w, line)
+				}
+			}
+		})
 	}
 }
 

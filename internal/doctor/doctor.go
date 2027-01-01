@@ -258,6 +258,14 @@ func checkGravity(rep *Report, st csvStats) {
 }
 
 func checkAngularVelocity(rep *Report, st csvStats) {
+	if st.maxW < 1e-6 {
+		rep.Findings = append(rep.Findings, Finding{
+			Severity: SeverityWarn,
+			Check:    "zero_rotation",
+			Detail:   "胸郭の角速度が全フレーム 0 です。映像の襟元追跡など並進のみの入力では遠心力・コリオリ力・オイラー力が欠落します",
+		})
+		return
+	}
 	if st.maxW > 40.0 {
 		rep.Findings = append(rep.Findings, Finding{
 			Severity: SeverityWarn,

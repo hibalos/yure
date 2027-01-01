@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 )
 
 const maxSweepCells = 2000
@@ -274,5 +275,226 @@ func RunSweepMap(vol float64, cond string, adult bool, axis string, freqs, amps 
 		Amps:      slices.Clone(amps),
 		Grid:      grid,
 		RidgeIdx:  ridge,
+	}, nil
+}
+
+// HzToBPM converts frequency in Hz to beats/steps per minute.
+func HzToBPM(hz float64) float64 {
+	return hz * 60.0
+}
+
+func maxOffDiag5(a [5][5]float64) (p, q int, maxVal float64) {
+	for i := range dof {
+		for j := i + 1; j < dof; j++ {
+			if av := math.Abs(a[i][j]); av > maxVal {
+				maxVal = av
+				p, q = i, j
+			}
+		}
+	}
+	return p, q, maxVal
+}
+
+func jacobiEigenvalues5(a [5][5]float64) [5]float64 {
+	for range 100 {
+		p, q, maxVal := maxOffDiag5(a)
+		if maxVal < 1e-12 {
+			break
+		}
+		tau := (a[q][q] - a[p][p]) / (2.0 * a[p][q])
+		t := 1.0 / (math.Abs(tau) + math.Sqrt(1.0+tau*tau))
+		if tau < 0 {
+			t = -t
+		}
+		co := 1.0 / math.Sqrt(1.0+t*t)
+		si := t * co
+		app, aqq, apq := a[p][p], a[q][q], a[p][q]
+		a[p][p] = app - t*apq
+		a[q][q] = aqq + t*apq
+		a[p][q] = 0.0
+		a[q][p] = 0.0
+		for k := range dof {
+			if k == p || k == q {
+				continue
+			}
+			akp, akq := a[k][p], a[k][q]
+			a[k][p] = co*akp - si*akq
+			a[p][k] = a[k][p]
+			a[k][q] = si*akp + co*akq
+			a[q][k] = a[k][q]
+		}
+	}
+	var eigs [5]float64
+	for i := range dof {
+		eigs[i] = a[i][i]
+	}
+	sort.Float64s(eigs[:])
+	return eigs
+}
+
+// NaturalFrequencies returns the 5 ascending rest eigenfrequencies (Hz) derived from the
+// symmetric 5x5 rest tangent stiffness matrix K_rest = K_0 + sum(h_s * d_s * d_s^T).
+func NaturalFrequencies(volumeML float64, cond string) ([]float64, error) {
+	normCond, err := NormalizeCondition(cond)
+	if err != nil {
+		return nil, err
+	}
+	normVol, err := ValidateVolume(volumeML)
+	if err != nil {
+		return nil, err
+	}
+	c, err := loadCoeff(normVol, normCond)
+	if err != nil {
+		return nil, err
+	}
+	var kMat [5][5]float64
+	for i := range dof {
+		for j := range dof {
+			kMat[i][j] = c.Dynamics.Stiffness[i][j]
+		}
+	}
+	for _, s := range c.Dynamics.Straps {
+		h := hingeSlope(-s.Slack, c.Dynamics.Corner)
+		for i := range dof {
+			for j := range dof {
+				kMat[i][j] += h * s.Direction[i] * s.Direction[j]
+			}
+		}
+	}
+	for i := range dof {
+		for j := i + 1; j < dof; j++ {
+			avg := 0.5 * (kMat[i][j] + kMat[j][i])
+			kMat[i][j] = avg
+			kMat[j][i] = avg
+		}
+	}
+	eigs := jacobiEigenvalues5(kMat)
+	freqs := make([]float64, dof)
+	for i, eig := range eigs {
+		freqs[i] = math.Sqrt(max(0.0, eig)) / (2.0 * math.Pi)
+	}
+	return freqs, nil
+}
+
+// SweepDiffAxis holds signed Gain delta percentages ((compare - base) / base * 100) for one axis.
+type SweepDiffAxis struct {
+	Axis         string      `json:"axis"`
+	DeltaGainPct [][]float64 `json:"delta_gain_pct"` // [ampIdx][freqIdx]
+	MinDeltaPct  float64     `json:"min_delta_pct"`
+	MaxDeltaPct  float64     `json:"max_delta_pct"`
+	MeanDeltaPct float64     `json:"mean_delta_pct"`
+}
+
+// SweepDiffMap holds multi-axis garment suppression sweep differences.
+type SweepDiffMap struct {
+	VolumeML    float64         `json:"volume_ml"`
+	BaseCond    string          `json:"base_condition"`
+	CompareCond string          `json:"compare_condition"`
+	Freqs       []float64       `json:"freqs_hz"`
+	Amps        []float64       `json:"amps_ms2"`
+	Axes        []SweepDiffAxis `json:"axes"`
+}
+
+func validateSweepAxes(axes []string) ([]string, error) {
+	if len(axes) == 0 {
+		return []string{"x", "y", "z"}, nil
+	}
+	out := make([]string, 0, len(axes))
+	for _, raw := range axes {
+		ax, err := ValidateAxis(raw)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(out, ax) {
+			out = append(out, ax)
+		}
+	}
+	return out, nil
+}
+
+func diffSweepMaps(axis string, baseMap, cmpMap *SweepMap) SweepDiffAxis {
+	rows := make([][]float64, len(baseMap.Amps))
+	minVal := math.Inf(1)
+	maxVal := math.Inf(-1)
+	sum := 0.0
+	count := 0
+	for ai := range baseMap.Amps {
+		row := make([]float64, len(baseMap.Freqs))
+		for fi := range baseMap.Freqs {
+			b := baseMap.Grid[ai][fi].Gain
+			c := cmpMap.Grid[ai][fi].Gain
+			delta := 0.0
+			if b > 1e-9 {
+				delta = (c - b) / b * 100.0
+			}
+			row[fi] = delta
+			minVal = min(minVal, delta)
+			maxVal = max(maxVal, delta)
+			sum += delta
+			count++
+		}
+		rows[ai] = row
+	}
+	meanVal := 0.0
+	if count > 0 {
+		meanVal = sum / float64(count)
+	}
+	if math.IsInf(minVal, 1) {
+		minVal, maxVal = 0, 0
+	}
+	return SweepDiffAxis{
+		Axis:         axis,
+		DeltaGainPct: rows,
+		MinDeltaPct:  minVal,
+		MaxDeltaPct:  maxVal,
+		MeanDeltaPct: meanVal,
+	}
+}
+
+// RunSweepDiff computes per-axis Gain suppression percentage maps comparing compareCond against baseCond.
+func RunSweepDiff(volumeML float64, baseCond, compareCond string, adult bool, axes []string, freqs, amps []float64) (*SweepDiffMap, error) {
+	if !adult {
+		return nil, ErrNotAdult
+	}
+	normBase, err := NormalizeCondition(baseCond)
+	if err != nil {
+		return nil, err
+	}
+	normCmp, err := NormalizeCondition(compareCond)
+	if err != nil {
+		return nil, err
+	}
+	normVol, err := ValidateVolume(volumeML)
+	if err != nil {
+		return nil, err
+	}
+	normAxes, err := validateSweepAxes(axes)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSweepInputs(freqs, amps); err != nil {
+		return nil, err
+	}
+
+	diffAxes := make([]SweepDiffAxis, len(normAxes))
+	for i, ax := range normAxes {
+		baseMap, err := RunSweepMap(normVol, normBase, adult, ax, freqs, amps)
+		if err != nil {
+			return nil, err
+		}
+		cmpMap, err := RunSweepMap(normVol, normCmp, adult, ax, freqs, amps)
+		if err != nil {
+			return nil, err
+		}
+		diffAxes[i] = diffSweepMaps(ax, baseMap, cmpMap)
+	}
+
+	return &SweepDiffMap{
+		VolumeML:    normVol,
+		BaseCond:    normBase,
+		CompareCond: normCmp,
+		Freqs:       slices.Clone(freqs),
+		Amps:        slices.Clone(amps),
+		Axes:        diffAxes,
 	}, nil
 }

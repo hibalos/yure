@@ -8,15 +8,16 @@
 - **Pure Go 移植 & 数値検証済み**：NatuPy `validation/results.csv` 全 52 ケースを `0.0011 mm` 以内で再現（`go test ./internal/physics`）。
 - **部品を外して解剖する（Ablation）**：12 本の片方向ストラップを両方向線形バネ（Linear Twin）に差し替えたり、二次項・速度項・外力項・履歴補正をリアルタイムに ON/OFF して、FEM との RMSE 差を mm 単位で観測可能。
 - **2D TUI ならではの科学可視化**：
-  - `yure fig`：FEM 正解 / NatuPy / 線形双子の 3 列 Braille 比較（mm/dot 固定・1:1 縦横比）＋上位アクティブストラップ張力帯
+  - `yure fig`：FEM 正解 / NatuPy / 線形双子の 3 列 Braille 比較（mm/dot 固定・1:1 縦横比）＋`PtP` / `vs FEM %` 差分＋上位アクティブストラップ張力帯
+    - `--lens ablation|garment|fps|physbone`：アブレーション比較（デフォルト）、`NONE|BRA|SPORTS` 横並び比較、`Native|60|30 fps` 縮小比較、`PhysBone` 振幅一致 vs 位相一致比較
     - デフォルト `--view profile`：横から見た実寸断面プロファイル（胸壁 `| → +Z 前方, +Y 上`）。静止断面ゴースト・上死点 MAX・下死点 MIN をストロボ重ね描き
     - `--view mesh`：2-5-5-5-2 の 19 点正面サーフェス格子（X-Y）
     - `--view orbit --plane front|side|phase`：先端 N3 の軌道ループ / 位相図
-  - `yure lab`：30fps 同期再生・コマ送り・部品 ON/OFF・`Tab` による 5 ビュー切替（`SIDE PROFILE (Z-Y)` → `FRONT MESH (X-Y)` → `ORBIT FRONT (X-Y)` → `ORBIT SIDE (Z-Y)` → `PHASE (Y-Vy)`）・19 点マップ・ピン比較・`experiment.toml` & Markdown 出力・`:` 自然言語コマンドバー＆OpenOPPAI 生き字引パネル
+  - `yure lab`：30fps 同期再生・コマ送り・部品 ON/OFF・`Tab` による 5 ビュー切替（`SIDE PROFILE (Z-Y)` → `FRONT MESH (X-Y)` → `ORBIT FRONT (X-Y)` → `ORBIT SIDE (Z-Y)` → `PHASE (Y-Vy)`）・`l` による 4 レンズ切替・19 点マップ・ピン比較・`experiment.toml` & Markdown 出力・`:` 自然言語コマンドバー＆26枚アトミックカード生き字引パネル
   - `yure fold`：上下半周期の反転重ね合わせ図 & 上下非対称指数 $AI = (U-D)/(U+D)$
-  - `yure sweep`：周波数 × 加振強度 × 軸の 2D 非線形共振マップ
-  - `yure doctor`：モーション CSV の軸・重力（`-9.80665`）・cm/m 混同・fps 不足チェック
-  - `yure ask`：ローカル `llama-server`（極小 `edama` 等）＋ GBNF 文法制約＋ OpenOPPAI RAG による実測連動解説
+  - `yure sweep`：周波数 × 加振強度 × 軸の 2D 非線形共振マップ（`Hz / BPM` 二段軸・`RUN 162–180 BPM (★168)` 帯・静止固有振動数 `f₁` マーカー）。`--compare bra --axes x,y,z` で軸別抑制率ヒートマップ（`ΔGain %`）を描画
+  - `yure doctor`：モーション CSV の軸・重力（`-9.80665`）・cm/m 混同・fps 不足・角速度ゼロ（映像追跡の並進のみ入力）チェック
+  - `yure ask`：ローカル `llama-server`（極小 `edama` 等）＋ GBNF 文法制約＋ 26 枚アトミックカード RAG（同姓同名分離・カード単位パッキング）による実測連動解説
 
 ## ビルドと実行
 
@@ -37,8 +38,14 @@ go build -o yure ./cmd/yure
 # 3) 上下反転重ね合わせ & 非対称指数 AI
 ./yure fold --adult --volume 400 --condition none --freq 2.7 --amp 20
 
-# 4) 周波数 × 加振強度の 2D 非線形共振マップ
+# 4) 周波数 × 加振強度の 2D 非線形共振マップ（Hz/BPM + RUN 162–180 BPM + f₁）＆軸別ブラ比較
 ./yure sweep --adult --volume 743.54 --condition none --axis y
+./yure sweep --adult --volume 743.54 --condition none --compare bra --axes x,y,z
+
+# Compare3 レンズ（FPS / PhysBone / Garment）
+./yure fig --adult --volume 743.54 --condition none --motion run_fitted --lens fps
+./yure fig --adult --volume 743.54 --condition none --motion run_fitted --lens physbone
+./yure fig --adult --volume 743.54 --motion run_fitted --lens garment
 
 # 5) ローカル国産 LLM（llama-server）連携
 llama-server -m /path/to/edama-petit-mobile-m29-bal-v2.gguf --port 8080
@@ -50,6 +57,7 @@ llama-server -m /path/to/edama-petit-mobile-m29-bal-v2.gguf --port 8080
 `yure lab` 実行中に `:` を押すと、アニメーションを止めずに入力バー（`: > ...█`）が開きます。日本語／英語で直接 TUI を操作したり、現在の実測フレームに連動した解説を呼べます（`Esc` でキャンセル、`x` で解説パネルを閉じる、`Ctrl+C` で終了）。
 
 - **TUI 操作のみ**：`:743.54mLの線形バネに変えて側面表示で下死点に止めて`
+- **レンズ切替＋実測解説**：`:30fpsと60fpsを比較して` / `:PhysBoneの硬さを見せて` / `:ブラあり・なし・スポブラを並べて` / `:スポブラ走行の-39%を見せて`
 - **解説・質問のみ**：`:非線形共振とは？` / `:NatuRustとyureの違いを教えて`
 - **操作＋解説**：`:400mLのビキニにして、なぜ沈みにくいのか教えて`
 - **オフライン動作**：`llama-server` 未起動時は 2 秒以内にフォールバックし、日本語／英語ルールによるコマンド抽出＋埋め込み RAG 要約＋現在フレーム実測値を即座に表示します。

@@ -9,17 +9,71 @@ import (
 	"github.com/hibalos/yure/internal/physics"
 )
 
+const (
+	runBandLowHz  = 2.70
+	runBandHighHz = 3.00
+	runTargetHz   = 2.80
+	labelNA       = "n/a"
+)
+
+// TraceColumn describes one panel inside a 3-column Compare3 scientific figure.
+type TraceColumn struct {
+	Label    string
+	Trace    *physics.Trace
+	UseFEM   bool
+	Color    ColorCode
+	PtPText  string // optional override for the PtP metric row
+	StatText string // optional override for the 3rd metric row (RMSE/AI/lag)
+}
+
 // FigureOptions configures a 3-column scientific comparison figure.
 type FigureOptions struct {
-	View     ViewSpec
-	Cursor   int  // < 0 for static strobe/full-cycle; >= 0 for live frame
-	ColW     int  // character columns per panel (defaults to 24)
-	ColH     int  // character rows per panel (defaults to 12)
-	MaxWidth int  // optional max display width for header/subtitle lines (0 = unlimited)
-	UseColor bool // emit ANSI 256-color escapes
+	View         ViewSpec
+	Cursor       int    // < 0 for static strobe/full-cycle; >= 0 for live frame
+	ColW         int    // character columns per panel (defaults to 24)
+	ColH         int    // character rows per panel (defaults to 12)
+	MaxWidth     int    // optional max display width for header/subtitle lines (0 = unlimited)
+	UseColor     bool   // emit ANSI 256-color escapes
+	Title        string // optional custom title override
+	LensLabel    string // optional lens badge text
+	PrimaryIndex int    // index (0..2) used for timing cursor, header metadata, and strap strips
+	StatRowLabel string // label for the 3rd metric row (defaults to "RMSE")
+}
+
+func cursorForColumn(col TraceColumn, primary *physics.Trace, cursor int) int {
+	if cursor < 0 || col.Trace == nil {
+		return cursor
+	}
+	n := len(col.Trace.Frames)
+	if col.UseFEM {
+		n = len(col.Trace.FEMMM)
+	}
+	if n == 0 {
+		return -1
+	}
+	if primary == nil || cursor >= len(primary.Frames) || (len(primary.Frames) == n && col.Trace.DT == primary.DT) {
+		return cursor % n
+	}
+	targetT := primary.Frames[cursor].TimeSec
+	if col.UseFEM {
+		idx := int(math.Round(targetT / max(col.Trace.DT, 1e-9)))
+		return min(max(idx, 0), n-1)
+	}
+	bestIdx := 0
+	bestDiff := math.Inf(1)
+	for i, fr := range col.Trace.Frames {
+		if d := math.Abs(fr.TimeSec - targetT); d < bestDiff {
+			bestDiff = d
+			bestIdx = i
+		}
+	}
+	return bestIdx
 }
 
 func extractOrbitSeries(tr *physics.Trace, plane ViewPlane, useFEM bool) [][2]float64 {
+	if tr == nil {
+		return nil
+	}
 	if useFEM {
 		if len(tr.FEMMM) == 0 {
 			return nil
@@ -57,25 +111,23 @@ func extractOrbitSeries(tr *physics.Trace, plane ViewPlane, useFEM bool) [][2]fl
 	return out
 }
 
-func orbitCanvases(active, twin *physics.Trace, opts FigureOptions) (cvFEM, cvAct, cvTwin *BrailleCanvas, vp Viewport) {
-	femPts := extractOrbitSeries(active, opts.View.Plane, true)
-	actPts := extractOrbitSeries(active, opts.View.Plane, false)
-	twinPts := extractOrbitSeries(twin, opts.View.Plane, false)
-
-	vp = FitUniformViewport(opts.ColW, opts.ColH, femPts, actPts, twinPts)
-	cvFEM = NewBrailleCanvas(opts.ColW, opts.ColH)
-	cvAct = NewBrailleCanvas(opts.ColW, opts.ColH)
-	cvTwin = NewBrailleCanvas(opts.ColW, opts.ColH)
-	vp.DrawAxes(cvFEM)
-	vp.DrawAxes(cvAct)
-	vp.DrawAxes(cvTwin)
-	cyclic := isCyclicMotion(active.Motion)
-	if len(femPts) > 0 {
-		vp.DrawTrajectoryCycle(cvFEM, femPts, ColorGreen, opts.Cursor, cyclic)
+func orbitCanvases3(cols [3]TraceColumn, opts FigureOptions) (cvs [3]*BrailleCanvas, vp Viewport) {
+	var series [3][][2]float64
+	for i, col := range cols {
+		series[i] = extractOrbitSeries(col.Trace, opts.View.Plane, col.UseFEM)
 	}
-	vp.DrawTrajectoryCycle(cvAct, actPts, ColorCyan, opts.Cursor, cyclic)
-	vp.DrawTrajectoryCycle(cvTwin, twinPts, ColorAmber, opts.Cursor, cyclic)
-	return cvFEM, cvAct, cvTwin, vp
+	vp = FitUniformViewport(opts.ColW, opts.ColH, series[0], series[1], series[2])
+	primary := cols[opts.PrimaryIndex].Trace
+	for i, col := range cols {
+		cv := NewBrailleCanvas(opts.ColW, opts.ColH)
+		vp.DrawAxes(cv)
+		if len(series[i]) > 0 && col.Trace != nil {
+			cur := cursorForColumn(col, primary, opts.Cursor)
+			vp.DrawTrajectoryCycle(cv, series[i], col.Color, cur, isCyclicMotion(col.Trace.Motion))
+		}
+		cvs[i] = cv
+	}
+	return cvs, vp
 }
 
 func evidenceBadge(ev physics.EvidenceLevel, useColor bool) string {
@@ -106,48 +158,187 @@ func normalizeFigureOptions(opts FigureOptions) FigureOptions {
 	if opts.View.Mode == ViewOrbit && opts.View.Plane == "" {
 		opts.View.Plane = PlaneFront
 	}
+	if opts.PrimaryIndex < 0 || opts.PrimaryIndex > 2 {
+		opts.PrimaryIndex = 0
+	}
+	if opts.StatRowLabel == "" {
+		opts.StatRowLabel = "RMSE"
+	}
 	return opts
 }
 
-// Figure renders the 3-column comparison: FEM reference | Active Model | Linear Twin
-// with fixed mm/dot 1:1 scale, N3 y waveform, and top active strap tension strips.
-func Figure(active, twin *physics.Trace, opts FigureOptions) string {
+func padMetricCell(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) > width {
+		return string(r[:width])
+	}
+	return s + strings.Repeat(" ", width-len(r))
+}
+
+// Compare3 renders a generic 3-column Braille comparison with shared 1:1 mm/dot scale,
+// N3 y range, PtP with vs-FEM % delta, RMSE/stat row, sparkline, and top strap strips.
+func Compare3(cols [3]TraceColumn, opts FigureOptions) string {
 	opts = normalizeFigureOptions(opts)
 
-	var cvFEM, cvAct, cvTwin *BrailleCanvas
+	var cvs [3]*BrailleCanvas
 	var vp Viewport
 	switch opts.View.Mode {
 	case ViewMesh:
-		cvFEM, cvAct, cvTwin, vp = meshCanvases(active, twin, opts)
+		cvs, vp = meshCanvases3(cols, opts)
 	case ViewOrbit:
-		cvFEM, cvAct, cvTwin, vp = orbitCanvases(active, twin, opts)
+		cvs, vp = orbitCanvases3(cols, opts)
 	case ViewProfile:
-		cvFEM, cvAct, cvTwin, vp = profileCanvases(active, twin, opts)
+		cvs, vp = profileCanvases3(cols, opts)
 	default:
-		cvFEM, cvAct, cvTwin, vp = profileCanvases(active, twin, opts)
+		cvs, vp = profileCanvases3(cols, opts)
 	}
 
-	lFEM := cvFEM.RenderLines(opts.UseColor)
-	lAct := cvAct.RenderLines(opts.UseColor)
-	lTwin := cvTwin.RenderLines(opts.UseColor)
+	var lines [3][]string
+	for i := range 3 {
+		lines[i] = cvs[i].RenderLines(opts.UseColor)
+	}
 
+	primary := cols[opts.PrimaryIndex].Trace
 	var sb strings.Builder
 	sep := strings.Repeat("─", opts.ColW*3+6)
-	writeFigureHeader(&sb, active, opts, vp.MMPerDot, sep)
+	writeCompareHeader(&sb, primary, opts, vp.MMPerDot, sep)
 
-	h1 := "FEM REFERENCE"
-	if len(active.FEMMM) == 0 {
-		h1 = "FEM (n/a for combo)"
-	}
-	fmt.Fprintf(&sb, "%-*s   %-*s   %-*s\n", opts.ColW, h1, opts.ColW, "NATUPY (ACTIVE)", opts.ColW, "STRAP LINEARIZED")
+	fmt.Fprintf(&sb, "%s   %s   %s\n",
+		padMetricCell(cols[0].Label, opts.ColW),
+		padMetricCell(cols[1].Label, opts.ColW),
+		padMetricCell(cols[2].Label, opts.ColW),
+	)
 
 	for r := range opts.ColH {
-		fmt.Fprintf(&sb, "%s   %s   %s\n", lFEM[r], lAct[r], lTwin[r])
+		fmt.Fprintf(&sb, "%s   %s   %s\n", lines[0][r], lines[1][r], lines[2][r])
 	}
 
-	writeFigureMetrics(&sb, active, twin, opts.ColW, sep)
-	writeStrapStrips(&sb, active, opts.ColW*3-2, opts.Cursor, opts.UseColor)
+	writeCompareMetrics(&sb, cols, opts.ColW, opts.StatRowLabel, sep)
+	if primary != nil {
+		writeStrapStrips(&sb, primary, opts.ColW*3-2, opts.Cursor, opts.UseColor)
+	}
 	return sb.String()
+}
+
+// Figure renders the 3-column comparison: FEM reference | Active Model | Linear Twin.
+func Figure(active, twin *physics.Trace, opts FigureOptions) string {
+	h1 := "FEM REFERENCE"
+	if active == nil || len(active.FEMMM) == 0 {
+		h1 = "FEM (n/a for combo)"
+	}
+	opts.PrimaryIndex = 1
+	opts.StatRowLabel = "RMSE"
+	cols := [3]TraceColumn{
+		{Label: h1, Trace: active, UseFEM: true, Color: ColorGreen},
+		{Label: "NATUPY (ACTIVE)", Trace: active, Color: ColorCyan},
+		{Label: "STRAP LINEARIZED", Trace: twin, Color: ColorAmber},
+	}
+	return Compare3(cols, opts)
+}
+
+func formatGarmentColumn(label string, tr *physics.Trace, basePtP float64, showDelta bool, col ColorCode) TraceColumn {
+	_, _, ptp := tr.TipRangeMM()
+	ptpText := fmt.Sprintf("%.1f mm (ref)", ptp)
+	if showDelta && basePtP > 1e-9 {
+		delta := (ptp - basePtP) / basePtP * 100.0
+		ptpText = fmt.Sprintf("%.1f mm (%+.1f%%)", ptp, delta)
+	}
+	maxY, minY, _ := tr.TipRangeMM()
+	statText := fmt.Sprintf("AI %+.2f [%s]", physics.AsymmetryIndex(maxY, minY), tr.Evidence)
+	if tr.Evidence == physics.EvidenceDoubtful {
+		statText = fmt.Sprintf("AI %+.2f [DOUBT]", physics.AsymmetryIndex(maxY, minY))
+	}
+	return TraceColumn{
+		Label:    label,
+		Trace:    tr,
+		Color:    col,
+		PtPText:  ptpText,
+		StatText: statText,
+	}
+}
+
+// FigureGarment renders the 3-column NONE | BRA | SPORTS garment comparison lens.
+func FigureGarment(res *physics.GarmentComparisonResult, opts FigureOptions) string {
+	opts.PrimaryIndex = 0
+	opts.LensLabel = "GARMENT"
+	opts.StatRowLabel = "STAT"
+	opts.Title = fmt.Sprintf("yure  GARMENT  %s mL / %s  (NONE vs BRA vs SPORTS)",
+		physics.FormatVolume(res.VolumeML), res.Motion)
+	cols := [3]TraceColumn{
+		formatGarmentColumn("NONE", res.None, res.NonePtPMM, false, ColorCyan),
+		formatGarmentColumn("BRA", res.Bra, res.NonePtPMM, true, ColorGreen),
+		formatGarmentColumn("SPORTS", res.Sports, res.NonePtPMM, true, ColorAmber),
+	}
+	return Compare3(cols, opts)
+}
+
+func formatFPSColumn(label string, tr *physics.Trace, deltaPct float64, isRef bool, col ColorCode) TraceColumn {
+	maxY, minY, ptp := tr.TipRangeMM()
+	ptpText := fmt.Sprintf("%.1f mm (ref)", ptp)
+	if !isRef {
+		ptpText = fmt.Sprintf("%.1f mm (%+.1f%%)", ptp, deltaPct)
+	}
+	return TraceColumn{
+		Label:    label,
+		Trace:    tr,
+		Color:    col,
+		PtPText:  ptpText,
+		StatText: fmt.Sprintf("AI %+.3f", physics.AsymmetryIndex(maxY, minY)),
+	}
+}
+
+// FigureFPS renders the 3-column NATIVE | 60 FPS | 30 FPS input-resampling lens.
+func FigureFPS(res *physics.FPSComparisonResult, opts FigureOptions) string {
+	opts.PrimaryIndex = 0
+	opts.LensLabel = "FPS"
+	opts.StatRowLabel = "STAT"
+	opts.Title = fmt.Sprintf("yure  FPS  %s mL / %s / %s  (%.0f vs 60 vs 30 fps)",
+		physics.FormatVolume(res.VolumeML), res.Condition, res.Motion, res.NativeFPS)
+	cols := [3]TraceColumn{
+		formatFPSColumn(fmt.Sprintf("NATIVE (%.0ffps)", res.NativeFPS), res.Native, 0, true, ColorGreen),
+		formatFPSColumn("60 FPS", res.FPS60, res.Delta60Pct, false, ColorCyan),
+		formatFPSColumn("30 FPS", res.FPS30, res.Delta30Pct, false, ColorAmber),
+	}
+	return Compare3(cols, opts)
+}
+
+// FigurePhysBone renders the 3-column NatuPy vs amplitude-matched & phase-matched linear spring lens.
+func FigurePhysBone(res *physics.PhysBoneComparisonResult, opts FigureOptions) string {
+	opts.PrimaryIndex = 0
+	opts.LensLabel = "PHYSBONE"
+	opts.StatRowLabel = "TIMG"
+	opts.Title = fmt.Sprintf("yure  PHYSBONE  %s mL / %s / %s  (AMP vs PHASE)",
+		physics.FormatVolume(res.VolumeML), res.Condition, res.Motion)
+	nMax, nMin, nPtP := res.NatuPy.TipRangeMM()
+	_, _, aPtP := res.AmpMatched.TipRangeMM()
+	_, _, pPtP := res.PhaseMatched.TipRangeMM()
+	cols := [3]TraceColumn{
+		{
+			Label:    "NATUPY (ONE-SIDED)",
+			Trace:    res.NatuPy,
+			Color:    ColorGreen,
+			PtPText:  fmt.Sprintf("%.1f mm (ref)", nPtP),
+			StatText: fmt.Sprintf("AI %+.3f", physics.AsymmetryIndex(nMax, nMin)),
+		},
+		{
+			Label:    fmt.Sprintf("PB AMP (k=%.1fx)", res.AmpKScale),
+			Trace:    res.AmpMatched,
+			Color:    ColorCyan,
+			PtPText:  fmt.Sprintf("%.1f mm (%.0f%%)", aPtP, res.AmpPtPRatio*100.0),
+			StatText: fmt.Sprintf("lag %+.0fms", res.AmpLagMS),
+		},
+		{
+			Label:    fmt.Sprintf("PB PHASE (k=%.1fx)", res.PhaseKScale),
+			Trace:    res.PhaseMatched,
+			Color:    ColorAmber,
+			PtPText:  fmt.Sprintf("%.1f mm (%.0f%%)", pPtP, res.PhasePtPRatio*100.0),
+			StatText: fmt.Sprintf("lag %+.0fms", res.PhaseLagMS),
+		},
+	}
+	return Compare3(cols, opts)
 }
 
 func visibleLen(s string) int {
@@ -176,23 +367,48 @@ func truncatePlain(s string, maxW int) string {
 	return string([]rune(s)[:maxW])
 }
 
-func writeFigureHeader(sb *strings.Builder, active *physics.Trace, opts FigureOptions, mmPerDot float64, sep string) {
-	tStr := "full-cycle"
-	shortTStr := "cycle"
+func formatHeaderTime(primary *physics.Trace, opts FigureOptions) (tStr, shortTStr string) {
 	if opts.Cursor < 0 && (opts.View.Mode == ViewProfile || opts.View.Mode == ViewMesh) {
-		tStr = "strobe MAX/MIN"
-		shortTStr = "strobe"
-	} else if opts.Cursor >= 0 && opts.Cursor < len(active.Frames) {
-		tStr = fmt.Sprintf("t=%.3fs (%d/%d)", active.Frames[opts.Cursor].TimeSec, opts.Cursor+1, len(active.Frames))
-		shortTStr = fmt.Sprintf("%d/%d", opts.Cursor+1, len(active.Frames))
+		return "strobe MAX/MIN", "strobe"
 	}
-	badge := evidenceBadge(active.Evidence, opts.UseColor)
+	if primary != nil && opts.Cursor >= 0 && opts.Cursor < len(primary.Frames) {
+		return fmt.Sprintf("t=%.3fs (%d/%d)", primary.Frames[opts.Cursor].TimeSec, opts.Cursor+1, len(primary.Frames)),
+			fmt.Sprintf("%d/%d", opts.Cursor+1, len(primary.Frames))
+	}
+	return "full-cycle", "cycle"
+}
+
+func formatHeaderTitle(primary *physics.Trace, opts FigureOptions, tStr, shortTStr string) string {
+	badge := ""
+	if primary != nil {
+		badge = evidenceBadge(primary.Evidence, opts.UseColor)
+	}
+	if opts.Title != "" {
+		full := opts.Title
+		if badge != "" {
+			full += "  " + badge
+		}
+		full += "  " + tStr
+		if opts.MaxWidth > 0 && visibleLen(full) > opts.MaxWidth {
+			return truncatePlain(opts.Title+" "+shortTStr, opts.MaxWidth)
+		}
+		return full
+	}
+	if primary == nil {
+		return ""
+	}
 	title := fmt.Sprintf("yure  LAB  %s mL / %s / %s  %s  %s",
-		physics.FormatVolume(active.VolumeML), active.Condition, active.Motion, badge, tStr)
+		physics.FormatVolume(primary.VolumeML), primary.Condition, primary.Motion, badge, tStr)
 	if opts.MaxWidth > 0 && visibleLen(title) > opts.MaxWidth {
-		title = fmt.Sprintf("yure LAB %smL/%s/%s %s %s",
-			physics.FormatVolume(active.VolumeML), active.Condition, active.Motion, badge, shortTStr)
+		return fmt.Sprintf("yure LAB %smL/%s/%s %s %s",
+			physics.FormatVolume(primary.VolumeML), primary.Condition, primary.Motion, badge, shortTStr)
 	}
+	return title
+}
+
+func writeCompareHeader(sb *strings.Builder, primary *physics.Trace, opts FigureOptions, mmPerDot float64, sep string) {
+	tStr, shortTStr := formatHeaderTime(primary, opts)
+	title := formatHeaderTitle(primary, opts, tStr, shortTStr)
 	scaleStr := fmt.Sprintf("scale: %.2f mm/dot (1:1 fixed)", mmPerDot)
 	if opts.View.Mode == ViewOrbit && opts.View.Plane == PlanePhase {
 		scaleStr = fmt.Sprintf("scale: y=%.2f mm/dot, vy=%.1f cm/s/dot", mmPerDot, mmPerDot)
@@ -206,30 +422,87 @@ func writeFigureHeader(sb *strings.Builder, active *physics.Trace, opts FigureOp
 	sb.WriteString(sep + "\n")
 }
 
-func writeFigureMetrics(sb *strings.Builder, active, twin *physics.Trace, colW int, sep string) {
-	fMax, fMin, _, hasFEM := active.FEMTipRangeMM()
-	aMax, aMin, _ := active.TipRangeMM()
-	tMax, tMin, _ := twin.TipRangeMM()
-	aRMSE, hasARMSE := active.RMSE19MM()
-	tRMSE, hasTRMSE := twin.RMSE19MM()
+func formatPtPCell(col TraceColumn, colW int) string {
+	if col.PtPText != "" {
+		return col.PtPText
+	}
+	if col.Trace == nil {
+		return labelNA
+	}
+	if col.UseFEM {
+		_, _, fPtP, hasFEM := col.Trace.FEMTipRangeMM()
+		if !hasFEM {
+			return labelNA
+		}
+		return fmt.Sprintf("%.1f mm (ref)", fPtP)
+	}
+	_, _, ptp := col.Trace.TipRangeMM()
+	_, _, fPtP, hasFEM := col.Trace.FEMTipRangeMM()
+	if !hasFEM || fPtP <= 1e-9 {
+		return fmt.Sprintf("%.1f mm", ptp)
+	}
+	delta := (ptp - fPtP) / fPtP * 100.0
+	long := fmt.Sprintf("%.1f mm (vs FEM %+.1f%%)", ptp, delta)
+	if len([]rune(long)) <= colW {
+		return long
+	}
+	return fmt.Sprintf("%.1fmm (FEM %+.1f%%)", ptp, delta)
+}
 
-	m1, r1 := "n/a", "n/a"
-	if hasFEM {
-		m1 = fmt.Sprintf("%+.0f / %+.0f mm", fMax, fMin)
-		r1 = "reference"
+func formatStatCell(col TraceColumn) string {
+	if col.StatText != "" {
+		return col.StatText
 	}
-	m2 := fmt.Sprintf("%+.0f / %+.0f mm", aMax, aMin)
-	r2 := fmt.Sprintf("AI %+.3f", physics.AsymmetryIndex(aMax, aMin))
-	if hasARMSE {
-		r2 = fmt.Sprintf("%.2f mm (AI %+.2f)", aRMSE, physics.AsymmetryIndex(aMax, aMin))
+	if col.Trace == nil {
+		return labelNA
 	}
-	m3 := fmt.Sprintf("%+.0f / %+.0f mm", tMax, tMin)
-	r3 := fmt.Sprintf("AI %+.3f", physics.AsymmetryIndex(tMax, tMin))
-	if hasTRMSE {
-		r3 = fmt.Sprintf("%.2f mm (AI %+.2f)", tRMSE, physics.AsymmetryIndex(tMax, tMin))
+	if col.UseFEM {
+		if len(col.Trace.FEMMM) == 0 {
+			return labelNA
+		}
+		return "reference"
 	}
-	fmt.Fprintf(sb, "N3 y   %-*s   %-*s   %-*s\n", colW-7, m1, colW, m2, colW, m3)
-	fmt.Fprintf(sb, "RMSE   %-*s   %-*s   %-*s\n", colW-7, r1, colW, r2, colW, r3)
+	maxY, minY, _ := col.Trace.TipRangeMM()
+	aiVal := physics.AsymmetryIndex(maxY, minY)
+	if rmse, hasFEM := col.Trace.RMSE19MM(); hasFEM {
+		return fmt.Sprintf("%.2f mm (AI %+.2f)", rmse, aiVal)
+	}
+	return fmt.Sprintf("AI %+.3f", aiVal)
+}
+
+func formatRangeCell(col TraceColumn) string {
+	if col.Trace == nil {
+		return labelNA
+	}
+	if col.UseFEM {
+		fMax, fMin, _, hasFEM := col.Trace.FEMTipRangeMM()
+		if !hasFEM {
+			return labelNA
+		}
+		return fmt.Sprintf("%+.0f / %+.0f mm", fMax, fMin)
+	}
+	mx, mn, _ := col.Trace.TipRangeMM()
+	return fmt.Sprintf("%+.0f / %+.0f mm", mx, mn)
+}
+
+func writeCompareMetrics(sb *strings.Builder, cols [3]TraceColumn, colW int, statLabel, sep string) {
+	firstW := max(1, colW-7)
+	fmt.Fprintf(sb, "N3 y   %s   %s   %s\n",
+		padMetricCell(formatRangeCell(cols[0]), firstW),
+		padMetricCell(formatRangeCell(cols[1]), colW),
+		padMetricCell(formatRangeCell(cols[2]), colW),
+	)
+	fmt.Fprintf(sb, "PtP    %s   %s   %s\n",
+		padMetricCell(formatPtPCell(cols[0], firstW), firstW),
+		padMetricCell(formatPtPCell(cols[1], colW), colW),
+		padMetricCell(formatPtPCell(cols[2], colW), colW),
+	)
+	fmt.Fprintf(sb, "%-4s   %s   %s   %s\n",
+		statLabel,
+		padMetricCell(formatStatCell(cols[0]), firstW),
+		padMetricCell(formatStatCell(cols[1]), colW),
+		padMetricCell(formatStatCell(cols[2]), colW),
+	)
 	sb.WriteString(sep + "\n")
 }
 
@@ -355,7 +628,63 @@ func sweepCellText(norm float64, isRidge, useColor bool) string {
 	}
 }
 
-// Sweep renders the 2D (amplitude x frequency) nonlinear resonance heatmap with peak ridge markers.
+func closestFreqIdx(freqs []float64, target float64) int {
+	if len(freqs) == 0 {
+		return -1
+	}
+	bestIdx := 0
+	bestDiff := math.Abs(freqs[0] - target)
+	for i := 1; i < len(freqs); i++ {
+		if d := math.Abs(freqs[i] - target); d < bestDiff {
+			bestDiff = d
+			bestIdx = i
+		}
+	}
+	return bestIdx
+}
+
+func writeSweepAxis(sb *strings.Builder, freqs []float64, f1Hz float64, hasF1, useColor bool) {
+	sb.WriteString("           └" + strings.Repeat("─", len(freqs)*2+1) + "\n")
+	sb.WriteString("       Hz    ")
+	for fi, f := range freqs {
+		if fi%4 == 0 {
+			fmt.Fprintf(sb, "%-8s", fmt.Sprintf("%.1fHz", f))
+		}
+	}
+	sb.WriteString("\n      BPM    ")
+	for fi, f := range freqs {
+		if fi%4 == 0 {
+			fmt.Fprintf(sb, "%-8s", fmt.Sprintf("%.0f", physics.HzToBPM(f)))
+		}
+	}
+	sb.WriteString("\n     BAND    ")
+	f1Idx := -1
+	if hasF1 {
+		f1Idx = closestFreqIdx(freqs, f1Hz)
+	}
+	targetIdx := closestFreqIdx(freqs, runTargetHz)
+	for fi, f := range freqs {
+		inBand := f >= runBandLowHz-1e-9 && f <= runBandHighHz+1e-9
+		isF1 := fi == f1Idx
+		isTarget := fi == targetIdx
+		switch {
+		case isF1 && isTarget:
+			sb.WriteString(colorWrap(ColorRed, "▲★", useColor))
+		case isF1:
+			sb.WriteString(colorWrap(ColorCyan, "▲ ", useColor))
+		case isTarget && inBand:
+			sb.WriteString(colorWrap(ColorAmber, "★═", useColor))
+		case inBand:
+			sb.WriteString(colorWrap(ColorGreen, "══", useColor))
+		default:
+			sb.WriteString("  ")
+		}
+	}
+	sb.WriteString("  (══ RUN 162–180 BPM, ★168, ▲f₁)\n")
+}
+
+// Sweep renders the 2D (amplitude x frequency) nonlinear resonance heatmap with Hz/BPM axis,
+// RUN 162-180 BPM (★168) band, and rest eigenfrequency f₁ marker.
 func Sweep(sm *physics.SweepMap, useColor bool) string {
 	maxGain := 0.0
 	for _, row := range sm.Grid {
@@ -367,11 +696,22 @@ func Sweep(sm *physics.SweepMap, useColor bool) string {
 		maxGain = 1.0
 	}
 
+	natFreqs, nfErr := physics.NaturalFrequencies(sm.VolumeML, sm.Condition)
+	hasF1 := nfErr == nil && len(natFreqs) > 0
+	f1Hz := 0.0
+	if hasF1 {
+		f1Hz = natFreqs[0]
+	}
+
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "yure  SWEEP (Nonlinear Resonance Map)  %s mL / %s / axis=%s  %s\n",
 		physics.FormatVolume(sm.VolumeML), sm.Condition, sm.Axis, evidenceBadge(physics.EvidenceModel, useColor))
 	fmt.Fprintf(&sb, "Color/density = Gain [mm / (m/s²)]   %s = peak frequency ridge per amplitude\n",
 		colorWrap(ColorWhite, "★", useColor))
+	if hasF1 && len(natFreqs) >= 2 {
+		fmt.Fprintf(&sb, "Natural modes (K_rest): f₁ = %.2f Hz (%.0f BPM), f₂ = %.2f Hz (%.0f BPM)  |  RUN 162–180 BPM (★168)\n",
+			natFreqs[0], physics.HzToBPM(natFreqs[0]), natFreqs[1], physics.HzToBPM(natFreqs[1]))
+	}
 	sb.WriteString(strings.Repeat("─", len(sm.Freqs)*2+28) + "\n")
 
 	for ai, amp := range slices.Backward(sm.Amps) {
@@ -383,14 +723,64 @@ func Sweep(sm *physics.SweepMap, useColor bool) string {
 		peak := sm.Grid[ai][ridgeFi]
 		fmt.Fprintf(&sb, " │ peak %4.2fHz  gain %5.1f  AI %+.2f\n", peak.FreqHz, peak.Gain, peak.AI)
 	}
-	sb.WriteString("           └" + strings.Repeat("─", len(sm.Freqs)*2+1) + "\n")
-	sb.WriteString("             ")
-	for fi, f := range sm.Freqs {
-		if fi%4 == 0 {
-			fmt.Fprintf(&sb, "%-8s", fmt.Sprintf("%.1fHz", f))
+	writeSweepAxis(&sb, sm.Freqs, f1Hz, hasF1, useColor)
+	return sb.String()
+}
+
+func sweepDiffCell(deltaPct float64, useColor bool) string {
+	switch {
+	case deltaPct <= -50:
+		return colorWrap(ColorGreen, "==", useColor)
+	case deltaPct <= -25:
+		return colorWrap(ColorCyan, "--", useColor)
+	case deltaPct <= -5:
+		return colorWrap(ColorBlue, "- ", useColor)
+	case deltaPct < 5:
+		return colorWrap(ColorDim, ". ", useColor)
+	case deltaPct < 25:
+		return colorWrap(ColorAmber, "+ ", useColor)
+	default:
+		return colorWrap(ColorRed, "++", useColor)
+	}
+}
+
+// SweepDiff renders multi-axis garment suppression heatmaps (ΔGain % = compare vs base).
+func SweepDiff(sd *physics.SweepDiffMap, useColor bool) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "yure  SWEEP DIFF (Garment Axis Suppression)  %s mL  %s vs %s  %s\n",
+		physics.FormatVolume(sd.VolumeML), sd.CompareCond, sd.BaseCond, evidenceBadge(physics.EvidenceModel, useColor))
+	sb.WriteString("ΔGain% = (compare - base) / base × 100  |  == ≤-50%  -- ≤-25%  - ≤-5%  . ±5%  + <+25%  ++ ≥+25%\n")
+
+	baseNF, bErr := physics.NaturalFrequencies(sd.VolumeML, sd.BaseCond)
+	cmpNF, cErr := physics.NaturalFrequencies(sd.VolumeML, sd.CompareCond)
+	if bErr == nil && cErr == nil && len(baseNF) > 0 && len(cmpNF) > 0 {
+		fmt.Fprintf(&sb, "Natural f₁ shift: %s %.2f Hz (%.0f BPM) → %s %.2f Hz (%.0f BPM)\n",
+			sd.BaseCond, baseNF[0], physics.HzToBPM(baseNF[0]),
+			sd.CompareCond, cmpNF[0], physics.HzToBPM(cmpNF[0]))
+	}
+	sep := strings.Repeat("─", len(sd.Freqs)*2+30)
+
+	for _, ax := range sd.Axes {
+		sb.WriteString(sep + "\n")
+		fmt.Fprintf(&sb, "AXIS %s  (min %+.1f%%, mean %+.1f%%, max %+.1f%%)\n",
+			strings.ToUpper(ax.Axis), ax.MinDeltaPct, ax.MeanDeltaPct, ax.MaxDeltaPct)
+		for ai, amp := range slices.Backward(sd.Amps) {
+			row := ax.DeltaGainPct[ai]
+			rMin := slices.Min(row)
+			rMax := slices.Max(row)
+			fmt.Fprintf(&sb, "%5.1f m/s² │ ", amp)
+			for _, d := range row {
+				sb.WriteString(sweepDiffCell(d, useColor))
+			}
+			fmt.Fprintf(&sb, " │ %+5.0f%%..%+5.0f%%\n", rMin, rMax)
 		}
 	}
-	sb.WriteString("\n")
+	hasCmpF1 := cErr == nil && len(cmpNF) > 0
+	cmpF1 := 0.0
+	if hasCmpF1 {
+		cmpF1 = cmpNF[0]
+	}
+	writeSweepAxis(&sb, sd.Freqs, cmpF1, hasCmpF1, useColor)
 	return sb.String()
 }
 

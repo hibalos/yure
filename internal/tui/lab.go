@@ -46,6 +46,7 @@ type LabModel struct {
 	condIdx     int
 	motionIdx   int
 	viewIdx     int
+	lensIdx     int
 	speedIdx    int
 	parts       physics.PartsConfig
 	softness    float64
@@ -57,6 +58,9 @@ type LabModel struct {
 	showPtMap   bool
 	active      *physics.Trace
 	twin        *physics.Trace
+	garmentRes  *physics.GarmentComparisonResult
+	fpsRes      *physics.FPSComparisonResult
+	physboneRes *physics.PhysBoneComparisonResult
 	pinned      *pinnedSnapshot
 	statusMsg   string
 	llm         *ai.Client
@@ -81,6 +85,7 @@ var (
 		physics.MotionSineY,
 	}
 	labViews  = render.LabViews()
+	labLenses = render.LabLenses()
 	labSpeeds = []float64{0.1, 0.25, 0.5, 1.0}
 )
 
@@ -131,6 +136,11 @@ func (m *LabModel) ActiveView() render.ViewSpec {
 	return labViews[m.viewIdx]
 }
 
+// ActiveLens returns the currently selected comparison lens.
+func (m *LabModel) ActiveLens() render.LensMode {
+	return labLenses[m.lensIdx]
+}
+
 func (m *LabModel) recompute() error {
 	vol := physics.VolumesML[m.volIdx]
 	cond := physics.Conditions[m.condIdx]
@@ -163,13 +173,42 @@ func (m *LabModel) recompute() error {
 
 	m.active = act
 	m.twin = tw
-	if len(act.Frames) > 0 && act.DT > 0 {
-		duration := float64(len(act.Frames)) * act.DT
+	m.garmentRes = nil
+	m.fpsRes = nil
+	m.physboneRes = nil
+
+	switch labLenses[m.lensIdx] {
+	case render.LensGarment:
+		res, err := physics.SimulateGarmentComparison(vol, motion, true)
+		if err != nil {
+			return err
+		}
+		m.garmentRes = res
+		m.active = res.None
+	case render.LensFPS:
+		res, err := physics.SimulateFPSComparison(vol, cond, motion, true)
+		if err != nil {
+			return err
+		}
+		m.fpsRes = res
+		m.active = res.Native
+	case render.LensPhysBone:
+		res, err := physics.SimulatePhysBoneComparison(vol, cond, motion, true)
+		if err != nil {
+			return err
+		}
+		m.physboneRes = res
+		m.active = res.NatuPy
+	case render.LensAblation:
+	}
+
+	if len(m.active.Frames) > 0 && m.active.DT > 0 {
+		duration := float64(len(m.active.Frames)) * m.active.DT
 		m.simTime = math.Mod(m.simTime, duration)
 		if m.simTime < 0 {
 			m.simTime += duration
 		}
-		m.cursor %= len(act.Frames)
+		m.cursor %= len(m.active.Frames)
 	} else {
 		m.cursor = 0
 		m.simTime = 0
@@ -499,29 +538,49 @@ func (m *LabModel) applyLabMotion(motion string) (label string, changed bool) {
 	return "motion=" + motion, changed
 }
 
+func (m *LabModel) applyLabLens(lens string) (applied, changed bool) {
+	parsed, err := render.ParseLens(lens)
+	if err != nil {
+		return false, false
+	}
+	idx := slices.Index(labLenses, parsed)
+	if idx < 0 {
+		return false, false
+	}
+	changed = idx != m.lensIdx
+	m.lensIdx = idx
+	return true, changed
+}
+
+func appendChange(changes []string, need *bool, label string, changed bool) []string {
+	if label == "" {
+		return changes
+	}
+	*need = *need || changed
+	return append(changes, label)
+}
+
 func (m *LabModel) applyLabCommand(cmd ai.LabCommand) string {
 	var changes []string
 	needRecompute := false
 
-	if label, changed := m.applyLabVolume(cmd.VolumeML); label != "" {
-		changes = append(changes, label)
-		needRecompute = needRecompute || changed
+	if cmd.Lens != "" {
+		if ok, changed := m.applyLabLens(cmd.Lens); ok {
+			changes = appendChange(changes, &needRecompute, "lens="+cmd.Lens, changed)
+		}
 	}
-	if label, changed := m.applyLabCondition(cmd.Condition); label != "" {
-		changes = append(changes, label)
-		needRecompute = needRecompute || changed
-	}
-	if label, changed := m.applyLabMotion(cmd.Motion); label != "" {
-		changes = append(changes, label)
-		needRecompute = needRecompute || changed
-	}
+	label, changed := m.applyLabVolume(cmd.VolumeML)
+	changes = appendChange(changes, &needRecompute, label, changed)
+	label, changed = m.applyLabCondition(cmd.Condition)
+	changes = appendChange(changes, &needRecompute, label, changed)
+	label, changed = m.applyLabMotion(cmd.Motion)
+	changes = appendChange(changes, &needRecompute, label, changed)
 	if cmd.View != "" && m.applyLabView(cmd.View) {
 		changes = append(changes, "view="+cmd.View)
 	}
 	if cmd.Strap != "" {
-		if ok, changed := m.applyLabStrap(cmd.Strap); ok {
-			changes = append(changes, "strap="+cmd.Strap)
-			needRecompute = needRecompute || changed
+		if ok, ch := m.applyLabStrap(cmd.Strap); ok {
+			changes = appendChange(changes, &needRecompute, "strap="+cmd.Strap, ch)
 		}
 	}
 	if needRecompute {
@@ -533,20 +592,48 @@ func (m *LabModel) applyLabCommand(cmd ai.LabCommand) string {
 	return strings.Join(changes, " ")
 }
 
+func (m *LabModel) activeLensSummary() string {
+	switch labLenses[m.lensIdx] {
+	case render.LensGarment:
+		if m.garmentRes != nil {
+			return fmt.Sprintf("GARMENT: NONE=%.1fmm BRA=%.1fmm(%+.1f%%) SPORTS=%.1fmm(%+.1f%%)",
+				m.garmentRes.NonePtPMM, m.garmentRes.BraPtPMM, m.garmentRes.BraDeltaPct,
+				m.garmentRes.SportsPtPMM, m.garmentRes.SportsDeltaPct)
+		}
+	case render.LensFPS:
+		if m.fpsRes != nil {
+			return fmt.Sprintf("FPS: Native(%.0ffps)=%.1fmm 60fps=%.1fmm(%+.1f%%) 30fps=%.1fmm(%+.1f%%)",
+				m.fpsRes.NativeFPS, m.fpsRes.NativePtPMM, m.fpsRes.FPS60PtPMM, m.fpsRes.Delta60Pct,
+				m.fpsRes.FPS30PtPMM, m.fpsRes.Delta30Pct)
+		}
+	case render.LensPhysBone:
+		if m.physboneRes != nil {
+			return fmt.Sprintf("PHYSBONE: AMP k=%.1fx lag=%+.0fms PtP=%.0f%% | PHASE k=%.1fx lag=%+.0fms PtP=%.0f%%",
+				m.physboneRes.AmpKScale, m.physboneRes.AmpLagMS, m.physboneRes.AmpPtPRatio*100.0,
+				m.physboneRes.PhaseKScale, m.physboneRes.PhaseLagMS, m.physboneRes.PhasePtPRatio*100.0)
+		}
+	case render.LensAblation:
+	}
+	return ""
+}
+
 func (m *LabModel) buildLabSnapshot() ai.LabSnapshot {
 	snap := ai.LabSnapshot{
-		VolumeML:  physics.VolumesML[m.volIdx],
-		Condition: physics.Conditions[m.condIdx],
-		Motion:    string(labMotions[m.motionIdx]),
-		View:      labViewKey(labViews[m.viewIdx]),
-		Parts:     m.parts,
-		Playing:   m.playing,
+		VolumeML:    physics.VolumesML[m.volIdx],
+		Condition:   physics.Conditions[m.condIdx],
+		Motion:      string(labMotions[m.motionIdx]),
+		View:        labViewKey(labViews[m.viewIdx]),
+		Lens:        string(labLenses[m.lensIdx]),
+		Parts:       m.parts,
+		Playing:     m.playing,
+		LensSummary: m.activeLensSummary(),
 	}
 	if m.active == nil {
 		return snap
 	}
-	aMax, aMin, _ := m.active.TipRangeMM()
+	aMax, aMin, aPtP := m.active.TipRangeMM()
 	aRMSE, hasFEM := m.active.RMSE19MM()
+	_, _, fPtP, hasFEMRange := m.active.FEMTipRangeMM()
 	topS, _ := m.active.TopActiveStraps(3)
 	strapNames := make([]string, len(topS))
 	for i, idx := range topS {
@@ -560,6 +647,11 @@ func (m *LabModel) buildLabSnapshot() ai.LabSnapshot {
 	snap.AI = physics.AsymmetryIndex(aMax, aMin)
 	snap.RMSEMM = aRMSE
 	snap.HasFEM = hasFEM
+	if hasFEMRange && fPtP > 1e-9 {
+		snap.FEMPtPMM = fPtP
+		snap.ModelPtPMM = aPtP
+		snap.DeltaPtPPct = (aPtP - fPtP) / fPtP * 100.0
+	}
 	snap.TopStraps = strapNames
 	snap.FrameIndex = m.cursor
 	snap.TotalFrames = len(m.active.Frames)
@@ -588,7 +680,7 @@ func (m *LabModel) handlePlaybackKey(key string) bool {
 			m.cursor = (m.cursor - 1 + n) % n
 			m.simTime = float64(m.cursor) * m.active.DT
 		}
-	case ".", "right", "l":
+	case ".", "right":
 		m.playing = false
 		if n := len(m.active.Frames); n > 0 {
 			m.cursor = (m.cursor + 1) % n
@@ -608,8 +700,18 @@ func (m *LabModel) handlePlaybackKey(key string) bool {
 	return true
 }
 
+func (m *LabModel) switchToAblationForParts() {
+	if m.lensIdx != 0 {
+		m.lensIdx = 0
+		m.statusMsg = "Switched to ABLATION lens for part toggle."
+	}
+}
+
 func (m *LabModel) handleModelKey(key string) bool {
 	switch key {
+	case "l":
+		m.lensIdx = (m.lensIdx + 1) % len(labLenses)
+		m.statusMsg = "Lens: " + labLenses[m.lensIdx].Label()
 	case "v":
 		m.volIdx = (m.volIdx + 1) % len(physics.VolumesML)
 	case "V":
@@ -621,24 +723,30 @@ func (m *LabModel) handleModelKey(key string) bool {
 		m.cursor = 0
 		m.simTime = 0
 	case "1":
+		m.switchToAblationForParts()
 		m.parts.Strap = (m.parts.Strap + 1) % 3
 	case "2":
+		m.switchToAblationForParts()
 		m.parts.Quad = !m.parts.Quad
 	case "3":
 		if physics.VolumesML[m.volIdx] == physics.ReferenceVolumeML {
 			m.statusMsg = "Velocity/Force terms are n/a for 743.54 mL."
 			return true
 		}
+		m.switchToAblationForParts()
 		m.parts.Velocity = !m.parts.Velocity
 	case "4":
 		if physics.VolumesML[m.volIdx] == physics.ReferenceVolumeML {
 			m.statusMsg = "Velocity/Force terms are n/a for 743.54 mL."
 			return true
 		}
+		m.switchToAblationForParts()
 		m.parts.Force = !m.parts.Force
 	case "5":
+		m.switchToAblationForParts()
 		m.parts.History = !m.parts.History
 	case "0":
+		m.switchToAblationForParts()
 		m.parts = physics.DefaultParts()
 	default:
 		return false
@@ -792,7 +900,7 @@ func (m *LabModel) panelLayout() (colW, colH int, aiLines []string) {
 	colW = min(34, max(16, (m.width-6)/3))
 	topStraps, _ := m.active.TopActiveStraps(4)
 	strapLines := max(1, len(topStraps))
-	nonAIOverhead := 8 + strapLines + 2 // figure non-canvas + PARTS + help
+	nonAIOverhead := 9 + strapLines + 2 // figure non-canvas (incl. PtP row) + PARTS + help
 	if m.height > 26 {
 		nonAIOverhead++
 	}
@@ -847,15 +955,39 @@ func (m *LabModel) View() string {
 	}
 
 	colW, colH, aiLines := m.panelLayout()
-	var sb strings.Builder
-	sb.WriteString(render.Figure(m.active, m.twin, render.FigureOptions{
+	opts := render.FigureOptions{
 		View:     labViews[m.viewIdx],
 		Cursor:   m.cursor,
 		ColW:     colW,
 		ColH:     colH,
 		MaxWidth: m.width,
 		UseColor: m.useColor,
-	}))
+	}
+	var fig string
+	switch labLenses[m.lensIdx] {
+	case render.LensGarment:
+		if m.garmentRes != nil {
+			fig = render.FigureGarment(m.garmentRes, opts)
+		} else {
+			fig = render.Figure(m.active, m.twin, opts)
+		}
+	case render.LensFPS:
+		if m.fpsRes != nil {
+			fig = render.FigureFPS(m.fpsRes, opts)
+		} else {
+			fig = render.Figure(m.active, m.twin, opts)
+		}
+	case render.LensPhysBone:
+		if m.physboneRes != nil {
+			fig = render.FigurePhysBone(m.physboneRes, opts)
+		} else {
+			fig = render.Figure(m.active, m.twin, opts)
+		}
+	case render.LensAblation:
+		fig = render.Figure(m.active, m.twin, opts)
+	}
+	var sb strings.Builder
+	sb.WriteString(fig)
 
 	if m.showPtMap && m.cursor < len(m.active.Frames) {
 		sb.WriteString("\n")
@@ -905,13 +1037,13 @@ func (m *LabModel) writeFooter(sb *strings.Builder, aiLines []string) {
 		sb.WriteString("\n")
 	}
 
-	partsLine := fmt.Sprintf("PARTS  [1]strap:%s  [2]quad:%s  [3]vel:%s  [4]force:%s  [5]hist:%s  [0]reset  |  %s x%.2f  |  %s",
+	partsLine := fmt.Sprintf("PARTS  [1]strap:%s  [2]quad:%s  [3]vel:%s  [4]force:%s  [5]hist:%s  [0]reset  |  %s x%.2f  |  %s  |  %s",
 		m.parts.Strap.String(), boolTag(m.parts.Quad), velStr, forceStr, boolTag(m.parts.History),
-		playState, labSpeeds[m.speedIdx], labViews[m.viewIdx].ShortLabel())
+		playState, labSpeeds[m.speedIdx], labLenses[m.lensIdx].Label(), labViews[m.viewIdx].ShortLabel())
 	if m.width > 0 && m.width < 110 {
-		partsLine = fmt.Sprintf("PARTS 1:%s 2:%s 3:%s 4:%s 5:%s | %s x%.2f | %s",
+		partsLine = fmt.Sprintf("1:%s 2:%s 3:%s 4:%s 5:%s | %s x%.2f | %s | %s",
 			m.parts.Strap.String(), boolTag(m.parts.Quad), velStr, forceStr, boolTag(m.parts.History),
-			playState, labSpeeds[m.speedIdx], labViews[m.viewIdx].ShortLabel())
+			playState, labSpeeds[m.speedIdx], strings.ToUpper(string(labLenses[m.lensIdx])), labViews[m.viewIdx].ShortLabel())
 	}
 	sb.WriteString(truncateLine(partsLine, m.width) + "\n")
 
@@ -930,9 +1062,9 @@ func (m *LabModel) writeFooter(sb *strings.Builder, aiLines []string) {
 	m.writeAIPanelLines(sb, aiLines)
 	m.writeCmdOrLoadingBar(sb)
 
-	help := "[Space] play  [,/.] step  [[/]] speed  [Tab] view  [g] 19pt-map  [v] vol  [c] cond  [m] motion  [p] pin  [e] export  [:] AI cmd  [x] close AI  [q] quit"
+	help := "[Space] play  [,/.] step  [[/]] speed  [Tab] view  [l] lens  [g] 19pt-map  [v] vol  [c] cond  [m] motion  [p] pin  [e] export  [:] AI cmd  [x] close AI  [q] quit"
 	if m.width > 0 && m.width < 150 {
-		help = "[Spc]play [,/.]step [Tab]view [g]map [v/c/m] [p]pin [:]AI [x]cls [q]quit"
+		help = "[Spc]play [,/.]step [Tab]view [l]lens [g]map [v/c/m] [p]pin [:]AI [x]cls [q]quit"
 	}
 	sb.WriteString(m.styleLine("244", truncateLine(help, m.width)) + "\n")
 	if m.statusMsg != "" {

@@ -24,19 +24,20 @@ import (
 func usage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `yure — 2D TUI biomechanics workbench for soft-tissue motion physics (NatuPy Go port)
 
-Usage:
-  yure fig    --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase]
+	Usage:
+  yure fig    --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--lens ablation|garment|fps|physbone]
   yure lab    --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--llm-url http://127.0.0.1:8080]
   yure fold   --adult [--volume 400] [--condition none] [--axis y] [--freq 2.7] [--amp 20]
-  yure sweep  --adult [--volume 743.54] [--condition none] [--axis y] [--freqs 1:5.5:0.25] [--amps 1,5,10,20]
+  yure sweep  --adult [--volume 743.54] [--condition none] [--axis y] [--compare bra|sports|bikini] [--axes x,y,z] [--freqs 1:5.5:0.25] [--amps 1,5,10,20]
   yure doctor  <motion.csv>
-  yure ask     --adult [--llm-url http://127.0.0.1:8080] "<question>"
+  yure ask     --adult [--lens ablation|garment|fps|physbone] [--llm-url http://127.0.0.1:8080] "<question>"
   yure dataset --adult [-o train/data] [--seed 42]
 
 Notes:
   • Volumes (mL, one side, discrete 9 values): 100, 200, 300, 400, 534.21, 635.07, 743.54, 859.93, 984.55
   • Conditions: none, bra, bikini, sports (sports is UNVERIFIED in NatuPy v0.1.0)
   • Views: profile (default, side cross-section Z-Y), mesh (front 19-pt lattice X-Y), orbit (N3 trace/phase)
+  • Lenses: ablation (default), garment (NONE|BRA|SPORTS), fps (Native|60|30), physbone (Amp vs Phase)
   • --adult is required to confirm adult-body scope, matching upstream NatuPy.
 `)
 }
@@ -102,6 +103,7 @@ func runFig(args []string, stdout, stderr io.Writer, useColor bool) error {
 	motionFlag := fs.String("motion", string(physics.MotionRunFitted), "motion preset (run_fitted|run_unseen|dance|sine_y)")
 	viewFlag := fs.String("view", string(render.ViewProfile), "view mode (profile|mesh|orbit)")
 	planeFlag := fs.String("plane", "", "projection plane (side|front|phase)")
+	lensFlag := fs.String("lens", string(render.LensAblation), "comparison lens (ablation|garment|fps|physbone)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -114,37 +116,71 @@ func runFig(args []string, stdout, stderr io.Writer, useColor bool) error {
 	if err != nil {
 		return err
 	}
+	lens, err := render.ParseLens(*lensFlag)
+	if err != nil {
+		return err
+	}
 	motion, err := physics.ValidateMotionPreset(*motionFlag)
 	if err != nil {
 		return err
 	}
-
-	act, err := physics.SimulatePreset(physics.Options{
-		VolumeML:  *vol,
-		Condition: *cond,
-		Adult:     *adult,
-	}, motion)
-	if err != nil {
-		return err
-	}
-	tw, err := physics.SimulatePreset(physics.Options{
-		VolumeML:  *vol,
-		Condition: *cond,
-		Adult:     *adult,
-		Parts:     new(physics.LinearTwinParts()),
-	}, motion)
-	if err != nil {
-		return err
-	}
-
-	_, err = fmt.Fprint(stdout, render.Figure(act, tw, render.FigureOptions{
+	opts := render.FigureOptions{
 		View:     spec,
 		Cursor:   -1,
 		ColW:     24,
 		ColH:     12,
 		UseColor: useColor,
-	}))
+	}
+	out, err := renderFigLens(*vol, *cond, motion, *adult, lens, opts)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprint(stdout, out)
 	return err
+}
+
+func renderFigLens(vol float64, cond string, motion physics.MotionPreset, adult bool, lens render.LensMode, opts render.FigureOptions) (string, error) {
+	switch lens {
+	case render.LensGarment:
+		res, err := physics.SimulateGarmentComparison(vol, motion, adult)
+		if err != nil {
+			return "", err
+		}
+		return render.FigureGarment(res, opts), nil
+	case render.LensFPS:
+		res, err := physics.SimulateFPSComparison(vol, cond, motion, adult)
+		if err != nil {
+			return "", err
+		}
+		return render.FigureFPS(res, opts), nil
+	case render.LensPhysBone:
+		res, err := physics.SimulatePhysBoneComparison(vol, cond, motion, adult)
+		if err != nil {
+			return "", err
+		}
+		return render.FigurePhysBone(res, opts), nil
+	case render.LensAblation:
+		act, err := physics.SimulatePreset(physics.Options{
+			VolumeML:  vol,
+			Condition: cond,
+			Adult:     adult,
+		}, motion)
+		if err != nil {
+			return "", err
+		}
+		tw, err := physics.SimulatePreset(physics.Options{
+			VolumeML:  vol,
+			Condition: cond,
+			Adult:     adult,
+			Parts:     new(physics.LinearTwinParts()),
+		}, motion)
+		if err != nil {
+			return "", err
+		}
+		return render.Figure(act, tw, opts), nil
+	default:
+		return "", fmt.Errorf("invalid --lens %q", lens)
+	}
 }
 
 func runLab(args []string, stderr io.Writer) error {
@@ -263,6 +299,31 @@ func parseRange(spec string) ([]float64, error) {
 	return out, nil
 }
 
+func parseAxesList(spec string) ([]string, error) {
+	var out []string
+	for raw := range strings.SplitSeq(spec, ",") {
+		ax, err := physics.ValidateAxis(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ax)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("axes list must not be empty")
+	}
+	return out, nil
+}
+
+func resolveDiffAxes(axis, axesSpec string, axisSet bool) ([]string, error) {
+	if strings.TrimSpace(axesSpec) != "" {
+		return parseAxesList(axesSpec)
+	}
+	if axisSet {
+		return []string{axis}, nil
+	}
+	return []string{"x", "y", "z"}, nil
+}
+
 func runSweep(args []string, stdout, stderr io.Writer, useColor bool) error {
 	fs := flag.NewFlagSet("sweep", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -270,6 +331,8 @@ func runSweep(args []string, stdout, stderr io.Writer, useColor bool) error {
 	vol := fs.Float64("volume", 743.54, "volume in mL")
 	cond := fs.String("condition", physics.CondNone, "support condition")
 	axis := fs.String("axis", "y", "excitation axis (x|y|z)")
+	compareCond := fs.String("compare", "", "compare condition (none|bra|bikini|sports) for axis suppression heatmap")
+	axesSpec := fs.String("axes", "", "comma-separated axes for --compare (e.g. x,y,z)")
 	freqSpec := fs.String("freqs", "1.0:5.5:0.25", "frequencies start:end:step or comma list")
 	ampSpec := fs.String("amps", "1,5,10,15,20", "amplitudes m/s^2 comma list or start:end:step")
 	if err := fs.Parse(args); err != nil {
@@ -278,12 +341,30 @@ func runSweep(args []string, stdout, stderr io.Writer, useColor bool) error {
 		}
 		return err
 	}
+	axisSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "axis" {
+			axisSet = true
+		}
+	})
 	freqs, err := parseRange(*freqSpec)
 	if err != nil {
 		return err
 	}
 	amps, err := parseRange(*ampSpec)
 	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*compareCond) != "" {
+		axes, err := resolveDiffAxes(*axis, *axesSpec, axisSet)
+		if err != nil {
+			return err
+		}
+		sd, err := physics.RunSweepDiff(*vol, *cond, *compareCond, *adult, axes, freqs, amps)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprint(stdout, render.SweepDiff(sd, useColor))
 		return err
 	}
 	sm, err := physics.RunSweepMap(*vol, *cond, *adult, *axis, freqs, amps)
@@ -332,7 +413,7 @@ func reorderAskArgs(args []string) []string {
 		}
 		if strings.HasPrefix(arg, "-") && arg != "-" {
 			flags = append(flags, arg)
-			if (arg == "-llm-url" || arg == "--llm-url") && i+1 < len(args) {
+			if (arg == "-llm-url" || arg == "--llm-url" || arg == "-lens" || arg == "--lens") && i+1 < len(args) {
 				i++
 				flags = append(flags, args[i])
 			}
@@ -347,6 +428,7 @@ func runAsk(ctx context.Context, args []string, stdout, stderr io.Writer, useCol
 	fs := flag.NewFlagSet("ask", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
+	lens := fs.String("lens", "", "optional Compare3 lens override (ablation|garment|fps|physbone)")
 	llmURL := fs.String("llm-url", "", "local llama-server base URL (default http://127.0.0.1:8080)")
 	if err := fs.Parse(reorderAskArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -359,7 +441,7 @@ func runAsk(ctx context.Context, args []string, stdout, stderr io.Writer, useCol
 		return errors.New("usage: yure ask --adult \"<question>\"")
 	}
 	client := ai.NewClient(*llmURL)
-	out, err := client.Ask(ctx, query, *adult, useColor)
+	out, err := client.AskWithLens(ctx, query, *lens, *adult, useColor)
 	if err != nil {
 		return err
 	}

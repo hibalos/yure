@@ -117,8 +117,19 @@ func TestFoldSweepPointMap(t *testing.T) {
 		t.Fatal(err)
 	}
 	sweepOut := Sweep(sm, false)
-	if !strings.Contains(sweepOut, "SWEEP (Nonlinear Resonance Map)") {
+	if !strings.Contains(sweepOut, "SWEEP (Nonlinear Resonance Map)") || !strings.Contains(sweepOut, "BPM") || !strings.Contains(sweepOut, "★168") || !strings.Contains(sweepOut, "f₁") {
 		t.Fatalf("unexpected sweep output:\n%s", sweepOut)
+	}
+
+	sd, err := physics.RunSweepDiff(743.54, physics.CondNone, physics.CondBra, true, []string{"x", "y", "z"}, []float64{2.0, 3.0}, []float64{1.0, 10.0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffOut := SweepDiff(sd, false)
+	for _, want := range []string{"SWEEP DIFF", "AXIS X", "AXIS Y", "AXIS Z", "BPM"} {
+		if !strings.Contains(diffOut, want) {
+			t.Fatalf("SweepDiff missing %q:\n%s", want, diffOut)
+		}
 	}
 
 	var fr physics.FrameData
@@ -126,5 +137,54 @@ func TestFoldSweepPointMap(t *testing.T) {
 	pmOut := PointMap19(fr, false)
 	if !strings.Contains(pmOut, "+25.0") {
 		t.Fatalf("unexpected point map output:\n%s", pmOut)
+	}
+}
+
+func TestCompare3LensesAndFEMDelta(t *testing.T) {
+	t.Parallel()
+	act, err := physics.SimulatePreset(physics.Options{VolumeML: 400, Condition: physics.CondSports, Adult: true}, physics.MotionRunUnseen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw, err := physics.SimulatePreset(physics.Options{VolumeML: 400, Condition: physics.CondSports, Adult: true, Parts: new(physics.LinearTwinParts())}, physics.MotionRunUnseen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sportsOut := Figure(act, tw, FigureOptions{View: DefaultView(), Cursor: -1})
+	if !strings.Contains(sportsOut, "-38.7%") || !strings.Contains(sportsOut, "[DOUBTFUL]") {
+		t.Fatalf("expected -38.7%% and [DOUBTFUL] in sports run_unseen figure:\n%s", sportsOut)
+	}
+
+	gRes, err := physics.SimulateGarmentComparison(743.54, physics.MotionRunFitted, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gOut := FigureGarment(gRes, FigureOptions{View: DefaultView(), Cursor: -1})
+	for _, want := range []string{"GARMENT", "NONE", "BRA", "SPORTS"} {
+		if !strings.Contains(gOut, want) {
+			t.Fatalf("FigureGarment missing %q:\n%s", want, gOut)
+		}
+	}
+
+	fRes, err := physics.SimulateFPSComparison(743.54, physics.CondNone, physics.MotionRunFitted, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fOut := FigureFPS(fRes, FigureOptions{View: DefaultView(), Cursor: -1})
+	for _, want := range []string{"NATIVE", "60 FPS", "30 FPS"} {
+		if !strings.Contains(fOut, want) {
+			t.Fatalf("FigureFPS missing %q:\n%s", want, fOut)
+		}
+	}
+
+	pRes, err := physics.SimulatePhysBoneComparison(743.54, physics.CondNone, physics.MotionRunFitted, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pOut := FigurePhysBone(pRes, FigureOptions{View: DefaultView(), Cursor: -1})
+	for _, want := range []string{"NATUPY (ONE-SIDED)", "PB AMP", "PB PHASE", "lag"} {
+		if !strings.Contains(pOut, want) {
+			t.Fatalf("FigurePhysBone missing %q:\n%s", want, pOut)
+		}
 	}
 }

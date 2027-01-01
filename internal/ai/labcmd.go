@@ -48,6 +48,15 @@ const (
 	// LabSeekMin pauses at the simulated N3.y minimum (bottom dead center).
 	LabSeekMin = "min"
 
+	// LabLensAblation selects the FEM vs NatuPy vs Linear Twin lens.
+	LabLensAblation = "ablation"
+	// LabLensGarment selects the NONE vs BRA vs SPORTS comparison lens.
+	LabLensGarment = "garment"
+	// LabLensFPS selects the Native vs 60 fps vs 30 fps comparison lens.
+	LabLensFPS = "fps"
+	// LabLensPhysBone selects the NatuPy vs PhysBone (amp vs phase) comparison lens.
+	LabLensPhysBone = "physbone"
+
 	labCmdMaxTokens     = 160
 	labExplainMaxTokens = 200
 	offlineRAGMaxLines  = 3
@@ -82,13 +91,14 @@ const LabExplainSystemPrompt = "あなたは yure lab の OpenOPPAI 生き字引
 
 // LabCommand is the official target schema for direct yure lab TUI control and explanation routing.
 type LabCommand struct {
-	Intent    string  `json:"intent"`    // "control" | "explain" | "both"
-	VolumeML  float64 `json:"volume_ml"` // 0 (unchanged) or one of the 9 discrete volumes
-	Condition string  `json:"condition"` // "" (unchanged) | "none" | "bra" | "bikini" | "sports"
-	Motion    string  `json:"motion"`    // "" (unchanged) | "run_fitted" | "run_unseen" | "dance" | "sine_y"
-	View      string  `json:"view"`      // "" (unchanged) | "profile" | "mesh" | "orbit_front" | "orbit_side" | "phase"
-	Strap     string  `json:"strap"`     // "" (unchanged) | "on" | "linear" | "off"
-	Seek      string  `json:"seek"`      // "" (unchanged) | "play" | "pause" | "max" | "min"
+	Intent    string  `json:"intent"`         // "control" | "explain" | "both"
+	VolumeML  float64 `json:"volume_ml"`      // 0 (unchanged) or one of the 9 discrete volumes
+	Condition string  `json:"condition"`      // "" (unchanged) | "none" | "bra" | "bikini" | "sports"
+	Motion    string  `json:"motion"`         // "" (unchanged) | "run_fitted" | "run_unseen" | "dance" | "sine_y"
+	View      string  `json:"view"`           // "" (unchanged) | "profile" | "mesh" | "orbit_front" | "orbit_side" | "phase"
+	Strap     string  `json:"strap"`          // "" (unchanged) | "on" | "linear" | "off"
+	Seek      string  `json:"seek"`           // "" (unchanged) | "play" | "pause" | "max" | "min"
+	Lens      string  `json:"lens,omitempty"` // "" (unchanged) | "ablation" | "garment" | "fps" | "physbone"
 }
 
 // HasControl reports whether the command changes at least one lab parameter or playback state.
@@ -98,7 +108,8 @@ func (c LabCommand) HasControl() bool {
 		c.Motion != "" ||
 		c.View != "" ||
 		c.Strap != "" ||
-		c.Seek != ""
+		c.Seek != "" ||
+		c.Lens != ""
 }
 
 // NeedsExplain reports whether the command requests an AI/RAG explanation panel update.
@@ -157,6 +168,9 @@ func (c LabCommand) Validate() error {
 	if err := validateOptionalEnum("seek", c.Seek, LabSeekPlay, LabSeekPause, LabSeekMax, LabSeekMin); err != nil {
 		return err
 	}
+	if err := validateOptionalEnum("lens", c.Lens, LabLensAblation, LabLensGarment, LabLensFPS, LabLensPhysBone); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -173,6 +187,7 @@ type LabSnapshot struct {
 	Condition      string
 	Motion         string
 	View           string
+	Lens           string
 	Parts          physics.PartsConfig
 	Evidence       physics.EvidenceLevel
 	FEMQuality     string
@@ -186,6 +201,10 @@ type LabSnapshot struct {
 	RMSEMM         float64
 	HasFEM         bool
 	LinearRMSEMM   float64
+	FEMPtPMM       float64
+	ModelPtPMM     float64
+	DeltaPtPPct    float64
+	LensSummary    string
 	TopStraps      []string
 	FrameIndex     int
 	TotalFrames    int
@@ -204,11 +223,16 @@ func round3(v float64) float64 {
 
 // CompactJSON encodes the snapshot as compact JSON suitable for small local LLM prompts.
 func (s LabSnapshot) CompactJSON() string {
+	lens := s.Lens
+	if lens == "" {
+		lens = LabLensAblation
+	}
 	m := map[string]any{
 		keyVolumeML:  s.VolumeML,
 		keyCondition: s.Condition,
-		"motion":     s.Motion,
+		keyMotion:    s.Motion,
 		"view":       s.View,
+		"lens":       lens,
 		"parts": map[string]any{
 			"strap":   s.Parts.Strap.String(),
 			"quad":    s.Parts.Quad,
@@ -228,6 +252,14 @@ func (s LabSnapshot) CompactJSON() string {
 	if s.HasFEM {
 		m["rmse_mm"] = round2(s.RMSEMM)
 		m["linear_rmse_mm"] = round2(s.LinearRMSEMM)
+	}
+	if s.HasFEM && s.FEMPtPMM > 0 {
+		m["fem_ptp_mm"] = round2(s.FEMPtPMM)
+		m["model_ptp_mm"] = round2(s.ModelPtPMM)
+		m["delta_ptp_pct"] = round2(s.DeltaPtPPct)
+	}
+	if s.LensSummary != "" {
+		m["lens_summary"] = s.LensSummary
 	}
 	if len(s.TopStraps) > 0 {
 		m["top_straps"] = s.TopStraps
@@ -254,6 +286,8 @@ var (
 		"ストラップをなし", "",
 		"no strap", "",
 		"strap none", "",
+		"evolved-bra", "",
+		"evolved_bra", "",
 		"evolved bra", "",
 	)
 	nonlinearStripper = strings.NewReplacer(
@@ -416,6 +450,36 @@ func hasExplainCue(q string) bool {
 		hasAnyASCIIWord(q, "why", "how", "what", "explain", "compare")
 }
 
+func parseLabLensAndPreset(q string, cmd *LabCommand) (forceBoth bool) {
+	if containsAny(q, "-39%", "39%", "-38.7%", "38.7%") &&
+		containsAny(q, "スポ", "sport") &&
+		containsAny(q, "見せて", "表示", "確認", "出し") {
+		cmd.Lens = LabLensAblation
+		cmd.VolumeML = 400
+		cmd.Condition = physics.CondSports
+		cmd.Motion = string(physics.MotionRunUnseen)
+		return true
+	}
+	if containsAny(q, "30fps", "60fps", "fps比較", "fpsレンズ") &&
+		containsAny(q, "比較", "見せて", "レンズ", "切替", "にして", "並べ", "縮小") {
+		cmd.Lens = LabLensFPS
+		return hasExplainCue(q) || containsAny(q, "縮小", "見せて")
+	}
+	if containsAny(q, "physbone", "springbone") &&
+		containsAny(q, "硬さ", "硬く", "見せて", "比較", "レンズ", "切替", "にして", "再現") {
+		cmd.Lens = LabLensPhysBone
+		cmd.Strap = ""
+		return hasExplainCue(q) || containsAny(q, "硬さ", "見せて")
+	}
+	if containsAny(q, "ブラあり", "着衣比較", "ブラ比較", "garment") ||
+		(containsAny(q, "ブラ") && containsAny(q, "スポ") && containsAny(q, "並べ", "比較", "見せて", "一覧")) {
+		cmd.Lens = LabLensGarment
+		cmd.Condition = ""
+		return hasExplainCue(q) || containsAny(q, "並べ", "見せて")
+	}
+	return false
+}
+
 // ParseLabCommandFallback extracts a valid LabCommand using deterministic JP/EN rules
 // when llama-server is offline or returns invalid output.
 func ParseLabCommandFallback(query string) LabCommand {
@@ -429,9 +493,10 @@ func ParseLabCommandFallback(query string) LabCommand {
 	cmd.View = parseLabView(q)
 	cmd.Strap = parseLabStrap(q)
 	cmd.Seek = parseLabSeek(q)
+	forceBoth := parseLabLensAndPreset(q, &cmd)
 
 	switch {
-	case cmd.HasControl() && hasExplainCue(q):
+	case cmd.HasControl() && (forceBoth || hasExplainCue(q)):
 		cmd.Intent = IntentBoth
 	case cmd.HasControl():
 		cmd.Intent = IntentControl
@@ -484,7 +549,38 @@ func (c *Client) ResolveLabCommand(ctx context.Context, query string) LabCommand
 			FallbackReason: fmt.Sprintf("invalid command output: %v", err),
 		}
 	}
+	enrichLabCommandLens(query, &cmd)
 	return LabCommandResult{Command: cmd, FromLLM: true}
+}
+
+func enrichLabCommandLens(query string, cmd *LabCommand) {
+	if cmd.Lens != "" {
+		return
+	}
+	q := strings.ToLower(norm.NFC.String(strings.TrimSpace(query)))
+	var enriched LabCommand
+	matched := parseLabLensAndPreset(q, &enriched)
+	if !matched && enriched.Lens == "" {
+		return
+	}
+	cmd.Lens = enriched.Lens
+	if enriched.VolumeML != 0 {
+		cmd.VolumeML = enriched.VolumeML
+	}
+	if enriched.Condition != "" {
+		cmd.Condition = enriched.Condition
+	} else if enriched.Lens == LabLensGarment {
+		cmd.Condition = ""
+	}
+	if enriched.Motion != "" {
+		cmd.Motion = enriched.Motion
+	}
+	if enriched.Lens == LabLensPhysBone {
+		cmd.Strap = ""
+	}
+	if cmd.Intent == IntentExplain {
+		cmd.Intent = IntentBoth
+	}
 }
 
 func formatOfflineExplain(snapshot LabSnapshot, chunks []Chunk) string {
@@ -502,9 +598,15 @@ func formatOfflineExplain(snapshot LabSnapshot, chunks []Chunk) string {
 	if snapshot.HasFEM {
 		summary += fmt.Sprintf(" RMSE=%.2fmm", snapshot.RMSEMM)
 	}
+	if snapshot.HasFEM && snapshot.FEMPtPMM > 0 {
+		summary += fmt.Sprintf(" vsFEM=%+.1f%%", snapshot.DeltaPtPPct)
+	}
 	summary += fmt.Sprintf(" (t=%.3fs, y=%+.1fmm)", snapshot.TimeSec, snapshot.CurrentN3YMM)
 	if len(snapshot.TopStraps) > 0 {
 		summary += " straps=" + strings.Join(snapshot.TopStraps, ",")
+	}
+	if snapshot.LensSummary != "" {
+		summary += "\n" + snapshot.LensSummary
 	}
 
 	var out strings.Builder
@@ -542,7 +644,16 @@ func IsKnowledgeQuery(query string) bool {
 	}
 	return containsAny(q,
 		"naturust", "form-softbody", "softbody", "openoppai", "symplect3d", "comfyui",
-		"evolved bra", "tawawa", "scurr", "zhou", "論文", "エコシステム", "ライセンス",
+		"evolved bra", "evolved-bra", "evolved_bra", "tawawa", "scurr", "zhou",
+		"nedo", "mengyizhang", "nyxyujin", "gmstudent", "yu_muimi", "hspeeddigital",
+		"tuzuminami", "皆実", "honsunrise", "wasm", "webassembly", "yuyexili",
+		"pyrin3", "rtx 5080", "5080", "cuda", "haribote", "plotphysics", "vrchat",
+		"nexrush", "natupy-motion", "kumi0708", "three.js", "towa_aidev", "スカート",
+		"gf_t97", "腰布", "momophys", "myriad_games", "お尻", "太もも",
+		"physbone", "clip_out", "springbone", "mechamacha", "silk motion",
+		"paipiange", "襟元", "映像追跡", "bpm", "168", "2.8hz", "30fps", "60fps",
+		"弱点", "38.7", "休止", "条件未公開", "未検証", "関連実装",
+		"論文", "エコシステム", "ライセンス",
 		"関連", "oss", "プロジェクト", "とは", "違い", "特徴", "使い分け", "まとめ",
 	)
 }
@@ -578,7 +689,7 @@ func formatOfflineKnowledge(chunks []Chunk) string {
 // ExplainKnowledge answers pure OpenOPPAI encyclopedia questions using only RAG chunks
 // (matching the openoppai_encyclopedia training format without injecting unrelated frame metrics).
 func (c *Client) ExplainKnowledge(ctx context.Context, query string) LabExplainResult {
-	chunks := RetrieveTopK(query, 2)
+	chunks := RetrieveTopK(query, encyclopediaTopK(query))
 	titles := make([]string, len(chunks))
 	for i, ch := range chunks {
 		titles[i] = ch.Title
@@ -601,11 +712,11 @@ func (c *Client) ExplainKnowledge(ctx context.Context, query string) LabExplainR
 
 	userPrompt := FormatAskExplainPrompt(query, "", chunks)
 	ans, err := c.complete(ctx, []chatMsg{
-		{Role: roleSystem, Content: AskExplainSystemPrompt},
+		{Role: roleSystem, Content: EncyclopediaSystemPrompt},
 		{Role: roleUser, Content: userPrompt},
 	}, completeOpts{
-		temperature:   0.3,
-		maxTokens:     labExplainMaxTokens,
+		temperature:   encyclopediaTemp,
+		maxTokens:     encyclopediaMaxTokens,
 		minP:          0.06,
 		dryMultiplier: 0.8,
 	})

@@ -186,6 +186,14 @@ func TestInspectReaderAxesAndArm(t *testing.T) {
 			wantSeverity: SeverityError,
 		},
 		{
+			name: "zero_rotation_warn",
+			csv: header +
+				"0.000,0,-9.81,0,0,0,0,0,0,0\n" +
+				"0.016,0,-9.81,0,0,0,0,0,0,0\n",
+			wantCheck:    "zero_rotation",
+			wantSeverity: SeverityWarn,
+		},
+		{
 			name: "omega_deg_per_s",
 			csv: header +
 				"0.000,0,-9.81,0,90,0,0,0,0,0\n" +

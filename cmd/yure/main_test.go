@@ -75,6 +75,8 @@ func TestRunSubcommands(t *testing.T) {
 		cmdDoctor  = "doctor"
 		flagAdult  = "--adult"
 		flagVolume = "--volume"
+		flagLens   = "--lens"
+		volRef     = "743.54"
 	)
 
 	tests := []struct {
@@ -88,6 +90,11 @@ func TestRunSubcommands(t *testing.T) {
 		{name: "unknown", args: []string{"bogus"}, wantErr: true},
 		{name: "fig_missing_adult", args: []string{cmdFig}, wantErr: true},
 		{name: "fig_default_profile", args: []string{cmdFig, flagAdult, flagVolume, "400"}, wantOut: "SIDE PROFILE (Z-Y projected, virtual chest wall)"},
+		{name: "fig_lens_garment", args: []string{cmdFig, flagAdult, flagVolume, volRef, flagLens, "garment"}, wantOut: "GARMENT"},
+		{name: "fig_lens_fps", args: []string{cmdFig, flagAdult, flagVolume, volRef, flagLens, "fps"}, wantOut: "30 FPS"},
+		{name: "fig_lens_physbone", args: []string{cmdFig, flagAdult, flagVolume, volRef, flagLens, "physbone"}, wantOut: "PB PHASE"},
+		{name: "fig_invalid_lens", args: []string{cmdFig, flagAdult, flagLens, "bogus"}, wantErr: true},
+		{name: "sweep_compare_axes", args: []string{"sweep", flagAdult, flagVolume, volRef, "--condition", "none", "--compare", "bra", "--axes", "x,y", "--freqs", "2,3", "--amps", "5"}, wantOut: "SWEEP DIFF"},
 		{name: "fig_mesh", args: []string{cmdFig, flagAdult, flagVolume, "400", "--view", "mesh"}, wantOut: "FRONT MESH (X-Y)"},
 		{name: "fig_orbit_front", args: []string{cmdFig, flagAdult, flagVolume, "400", "--view", "orbit", "--plane", "front"}, wantOut: "ORBIT FRONT (X-Y)"},
 		{name: "fig_plane_phase", args: []string{cmdFig, flagAdult, flagVolume, "400", "--plane", "phase"}, wantOut: "PHASE (Y-Vy)"},

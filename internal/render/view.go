@@ -175,3 +175,53 @@ func resolveExplicitView(mode ViewMode, plane ViewPlane, planeSet bool) (ViewSpe
 		return DefaultView(), nil
 	}
 }
+
+// LensMode selects the 3-column comparison lens rendered by Compare3 and yure lab.
+type LensMode string
+
+const (
+	// LensAblation compares FEM reference, active NatuPy, and linear twin.
+	LensAblation LensMode = "ablation"
+	// LensGarment compares NONE, BRA, and SPORTS at the same volume and motion.
+	LensGarment LensMode = "garment"
+	// LensFPS compares native rate, 60 fps, and 30 fps drive resampling.
+	LensFPS LensMode = "fps"
+	// LensPhysBone compares one-sided NatuPy against amplitude- and phase-matched linear springs.
+	LensPhysBone LensMode = "physbone"
+)
+
+// LabLenses returns the ordered list of comparison lenses cycled by [l] in yure lab.
+func LabLenses() []LensMode {
+	return []LensMode{
+		LensAblation,
+		LensGarment,
+		LensFPS,
+		LensPhysBone,
+	}
+}
+
+// Label returns the human-readable title of the comparison lens.
+func (l LensMode) Label() string {
+	switch l {
+	case LensGarment:
+		return "GARMENT (NONE|BRA|SPORTS)"
+	case LensFPS:
+		return "FPS (NATIVE|60|30)"
+	case LensPhysBone:
+		return "PHYSBONE (AMP vs PHASE)"
+	case LensAblation:
+		return "ABLATION"
+	default:
+		return "ABLATION"
+	}
+}
+
+// ParseLens validates a lens name flag value.
+func ParseLens(s string) (LensMode, error) {
+	switch LensMode(s) {
+	case LensAblation, LensGarment, LensFPS, LensPhysBone:
+		return LensMode(s), nil
+	default:
+		return "", fmt.Errorf("invalid --lens %q (expected ablation|garment|fps|physbone)", s)
+	}
+}

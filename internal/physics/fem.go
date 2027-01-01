@@ -599,54 +599,11 @@ func validateSineParams(axis string, ampMS2, freqHz, sampleHz float64, warmupCyc
 
 // SimulateSine runs a steady-state sinusoidal excitation experiment with cycle-synchronized even sampling.
 func SimulateSine(opts Options, axis string, ampMS2, freqHz, sampleHz float64, warmupCycles, recordCycles int) (*Trace, error) {
-	ax, stepsPerCycle, err := validateSineParams(axis, ampMS2, freqHz, sampleHz, warmupCycles, recordCycles)
-	if err != nil {
-		return nil, err
-	}
 	m, err := NewSwayModel(opts)
 	if err != nil {
 		return nil, err
 	}
-	dt := 1.0 / (freqHz * float64(stepsPerCycle))
-	totalSteps := (warmupCycles + recordCycles) * stepsPerCycle
-	recordStart := warmupCycles * stepsPerCycle
-
-	frames := make([]FrameData, 0, recordCycles*stepsPerCycle)
-	for i := range totalSteps {
-		t := float64(i) * dt
-		ramp := min(1.0, float64(i)/float64(stepsPerCycle))
-		ramp = ramp * ramp * (3.0 - 2.0*ramp)
-		dr, err := SineDrive(ax, ampMS2*ramp, freqHz, t)
-		if err != nil {
-			return nil, err
-		}
-		disp, err := m.Step(dt, dr, 0.0)
-		if err != nil {
-			return nil, err
-		}
-		if i >= recordStart {
-			frames = append(frames, FrameData{
-				TimeSec: float64(i-recordStart) * dt,
-				Drive:   dr,
-				DispMM:  dispToMM(disp),
-				StateZ:  m.StateZ(),
-				StateV:  m.StateV(),
-				Straps:  m.StrapTensions(),
-			})
-		}
-	}
-	fillTipVelocity(frames, dt)
-	return &Trace{
-		VolumeML:  m.VolumeML,
-		Condition: m.Condition,
-		Motion:    MotionSineY,
-		Side:      m.Side,
-		Parts:     m.Parts,
-		Evidence:  EvidenceModel,
-		DT:        dt,
-		RestMM:    restMillimeters(m),
-		Frames:    frames,
-	}, nil
+	return simulateSineWithModel(m, axis, ampMS2, freqHz, sampleHz, warmupCycles, recordCycles)
 }
 
 func fillTipVelocity(frames []FrameData, dt float64) {

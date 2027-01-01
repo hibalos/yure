@@ -264,6 +264,11 @@ func TestParseLabCommandFallback_Boundaries(t *testing.T) {
 		{name: "bra_none_sets_cond_none_not_bra", query: "ブラなしにして", want: LabCommand{Intent: IntentControl, Condition: physics.CondNone}},
 		{name: "strap_on_restore", query: "ストラップを元に戻して", want: LabCommand{Intent: IntentControl, Strap: LabStrapOn}},
 		{name: "evolved_bra_is_not_condition", query: "Evolved Bra とは？", want: LabCommand{Intent: IntentExplain}},
+		{name: "evolved_bra_hyphen_is_not_condition", query: "evolved-bra とは？", want: LabCommand{Intent: IntentExplain}},
+		{name: "lens_fps", query: "30fpsと60fpsを比較して", want: LabCommand{Intent: IntentBoth, Lens: LabLensFPS}},
+		{name: "lens_physbone", query: "PhysBoneの硬さを見せて", want: LabCommand{Intent: IntentBoth, Lens: LabLensPhysBone}},
+		{name: "lens_garment", query: "ブラあり・なし・スポブラを並べて", want: LabCommand{Intent: IntentBoth, Lens: LabLensGarment}},
+		{name: "preset_sports_weakness", query: "スポブラ走行の-39%を見せて", want: LabCommand{Intent: IntentBoth, VolumeML: 400, Condition: physics.CondSports, Motion: string(physics.MotionRunUnseen), Lens: LabLensAblation}},
 		{name: "display_offset_nonlinear_no_false_control", query: "explain display offset nonlinear response", want: LabCommand{Intent: IntentExplain}},
 	})
 }
@@ -275,6 +280,7 @@ func TestLabSnapshot_CompactJSON(t *testing.T) {
 		Condition:    physics.CondNone,
 		Motion:       string(physics.MotionRunFitted),
 		View:         LabViewProfile,
+		Lens:         LabLensAblation,
 		Parts:        physics.DefaultParts(),
 		Evidence:     physics.EvidenceFEM,
 		FEMQuality:   "ok",
@@ -284,6 +290,9 @@ func TestLabSnapshot_CompactJSON(t *testing.T) {
 		RMSEMM:       0.846,
 		HasFEM:       true,
 		LinearRMSEMM: 9.123,
+		FEMPtPMM:     30.206,
+		ModelPtPMM:   18.515,
+		DeltaPtPPct:  -38.70,
 		TopStraps:    []string{"S03", "S07"},
 		TimeSec:      0.2414,
 		CurrentN3YMM: -12.144,
@@ -293,7 +302,7 @@ func TestLabSnapshot_CompactJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
 		t.Fatalf("CompactJSON invalid JSON %q: %v", raw, err)
 	}
-	for _, key := range []string{"volume_ml", "condition", "motion", "view", "parts", "evidence", "fem_quality", "n3_y_mm", "ai", "rmse_mm", "linear_rmse_mm", "top_straps", "t_sec", "current_n3_y_mm"} {
+	for _, key := range []string{"volume_ml", "condition", "motion", "view", "lens", "parts", "evidence", "fem_quality", "n3_y_mm", "ai", "rmse_mm", "linear_rmse_mm", "fem_ptp_mm", "model_ptp_mm", "delta_ptp_pct", "top_straps", "t_sec", "current_n3_y_mm"} {
 		if _, ok := decoded[key]; !ok {
 			t.Fatalf("CompactJSON missing key %q in %s", key, raw)
 		}
