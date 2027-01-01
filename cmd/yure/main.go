@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -54,17 +55,17 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer, useColor 
 
 	switch cmd {
 	case "fig":
-		return runFig(args, stdout, useColor)
+		return runFig(args, stdout, stderr, useColor)
 	case "lab":
-		return runLab(args)
+		return runLab(args, stderr)
 	case "fold":
-		return runFold(args, stdout, useColor)
+		return runFold(args, stdout, stderr, useColor)
 	case "sweep":
-		return runSweep(args, stdout, useColor)
+		return runSweep(args, stdout, stderr, useColor)
 	case "doctor":
-		return runDoctor(args, stdout)
+		return runDoctor(args, stdout, stderr)
 	case "ask":
-		return runAsk(ctx, args, stdout, useColor)
+		return runAsk(ctx, args, stdout, stderr, useColor)
 	case "-h", "--help", "help":
 		usage(stdout)
 		return nil
@@ -87,15 +88,19 @@ func visitedFlags(fs *flag.FlagSet) (viewSet, planeSet bool) {
 	return viewSet, planeSet
 }
 
-func runFig(args []string, stdout io.Writer, useColor bool) error {
+func runFig(args []string, stdout, stderr io.Writer, useColor bool) error {
 	fs := flag.NewFlagSet("fig", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
 	vol := fs.Float64("volume", 743.54, "volume in mL")
 	cond := fs.String("condition", physics.CondNone, "support condition (none|bra|bikini|sports)")
-	motion := fs.String("motion", string(physics.MotionRunFitted), "motion preset (run_fitted|run_unseen|dance|sine_y)")
+	motionFlag := fs.String("motion", string(physics.MotionRunFitted), "motion preset (run_fitted|run_unseen|dance|sine_y)")
 	viewFlag := fs.String("view", string(render.ViewProfile), "view mode (profile|mesh|orbit)")
 	planeFlag := fs.String("plane", "", "projection plane (side|front|phase)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 
@@ -104,12 +109,16 @@ func runFig(args []string, stdout io.Writer, useColor bool) error {
 	if err != nil {
 		return err
 	}
+	motion, err := physics.ValidateMotionPreset(*motionFlag)
+	if err != nil {
+		return err
+	}
 
 	act, err := physics.SimulatePreset(physics.Options{
 		VolumeML:  *vol,
 		Condition: *cond,
 		Adult:     *adult,
-	}, physics.MotionPreset(*motion))
+	}, motion)
 	if err != nil {
 		return err
 	}
@@ -118,7 +127,7 @@ func runFig(args []string, stdout io.Writer, useColor bool) error {
 		Condition: *cond,
 		Adult:     *adult,
 		Parts:     new(physics.LinearTwinParts()),
-	}, physics.MotionPreset(*motion))
+	}, motion)
 	if err != nil {
 		return err
 	}
@@ -133,15 +142,19 @@ func runFig(args []string, stdout io.Writer, useColor bool) error {
 	return err
 }
 
-func runLab(args []string) error {
+func runLab(args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("lab", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
 	vol := fs.Float64("volume", 743.54, "volume in mL")
 	cond := fs.String("condition", physics.CondNone, "support condition")
-	motion := fs.String("motion", string(physics.MotionRunFitted), "motion preset")
+	motionFlag := fs.String("motion", string(physics.MotionRunFitted), "motion preset")
 	viewFlag := fs.String("view", string(render.ViewProfile), "view mode (profile|mesh|orbit)")
 	planeFlag := fs.String("plane", "", "projection plane (side|front|phase)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if !*adult {
@@ -160,11 +173,16 @@ func runLab(args []string) error {
 	if err != nil {
 		return err
 	}
-	return tui.RunLab(v, c, physics.MotionPreset(*motion), spec)
+	motion, err := physics.ValidateMotionPreset(*motionFlag)
+	if err != nil {
+		return err
+	}
+	return tui.RunLab(v, c, motion, spec)
 }
 
-func runFold(args []string, stdout io.Writer, useColor bool) error {
+func runFold(args []string, stdout, stderr io.Writer, useColor bool) error {
 	fs := flag.NewFlagSet("fold", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
 	vol := fs.Float64("volume", 400.0, "volume in mL")
 	cond := fs.String("condition", physics.CondNone, "support condition")
@@ -172,6 +190,9 @@ func runFold(args []string, stdout io.Writer, useColor bool) error {
 	freq := fs.Float64("freq", 2.7, "sine frequency in Hz")
 	amp := fs.Float64("amp", 20.0, "acceleration amplitude in m/s^2")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	res, err := physics.RunFoldExperiment(*vol, *cond, *adult, *axis, *amp, *freq)
@@ -182,34 +203,63 @@ func runFold(args []string, stdout io.Writer, useColor bool) error {
 	return err
 }
 
-func parseRange(spec string) ([]float64, error) {
-	parts := strings.Split(spec, ":")
-	if len(parts) == 3 {
-		start, err1 := strconv.ParseFloat(parts[0], 64)
-		end, err2 := strconv.ParseFloat(parts[1], 64)
-		step, err3 := strconv.ParseFloat(parts[2], 64)
-		if err1 != nil || err2 != nil || err3 != nil || step <= 0 || end < start {
-			return nil, fmt.Errorf("invalid range %q (expected start:end:step)", spec)
-		}
-		var out []float64
-		for v := start; v <= end+1e-9; v += step {
-			out = append(out, v)
-		}
-		return out, nil
+const maxRangePoints = 200
+
+func parseFiniteFloat(s string) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("invalid finite float %q", s)
 	}
-	var out []float64
-	for s := range strings.SplitSeq(spec, ",") {
-		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-		if err != nil {
-			return nil, fmt.Errorf("invalid float %q: %w", s, err)
-		}
-		out = append(out, v)
+	return v, nil
+}
+
+func parseColonRange(spec string, parts []string) ([]float64, error) {
+	start, err1 := parseFiniteFloat(parts[0])
+	end, err2 := parseFiniteFloat(parts[1])
+	step, err3 := parseFiniteFloat(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil || step <= 0 || end < start {
+		return nil, fmt.Errorf("invalid range %q (expected finite start:end:step with step > 0)", spec)
+	}
+	span := (end - start) / step
+	if math.IsNaN(span) || math.IsInf(span, 0) || span > float64(maxRangePoints) {
+		return nil, fmt.Errorf("range %q exceeds maximum %d points", spec, maxRangePoints)
+	}
+	count := int(math.Floor(span+1e-9)) + 1
+	if count <= 0 || count > maxRangePoints {
+		return nil, fmt.Errorf("range %q exceeds maximum %d points", spec, maxRangePoints)
+	}
+	out := make([]float64, count)
+	for i := range count {
+		out[i] = start + float64(i)*step
 	}
 	return out, nil
 }
 
-func runSweep(args []string, stdout io.Writer, useColor bool) error {
+func parseRange(spec string) ([]float64, error) {
+	if strings.TrimSpace(spec) == "" {
+		return nil, errors.New("range specification must not be empty")
+	}
+	parts := strings.Split(spec, ":")
+	if len(parts) == 3 {
+		return parseColonRange(spec, parts)
+	}
+	var out []float64
+	for s := range strings.SplitSeq(spec, ",") {
+		v, err := parseFiniteFloat(s)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+		if len(out) > maxRangePoints {
+			return nil, fmt.Errorf("list exceeds maximum %d points", maxRangePoints)
+		}
+	}
+	return out, nil
+}
+
+func runSweep(args []string, stdout, stderr io.Writer, useColor bool) error {
 	fs := flag.NewFlagSet("sweep", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
 	vol := fs.Float64("volume", 743.54, "volume in mL")
 	cond := fs.String("condition", physics.CondNone, "support condition")
@@ -217,6 +267,9 @@ func runSweep(args []string, stdout io.Writer, useColor bool) error {
 	freqSpec := fs.String("freqs", "1.0:5.5:0.25", "frequencies start:end:step or comma list")
 	ampSpec := fs.String("amps", "1,5,10,15,20", "amplitudes m/s^2 comma list or start:end:step")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	freqs, err := parseRange(*freqSpec)
@@ -235,23 +288,64 @@ func runSweep(args []string, stdout io.Writer, useColor bool) error {
 	return err
 }
 
-func runDoctor(args []string, stdout io.Writer) error {
-	if len(args) < 1 {
+func runDoctor(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stderr, "Usage: yure doctor <motion.csv>")
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 1 {
 		return errors.New("usage: yure doctor <motion.csv>")
 	}
-	rep, err := doctor.InspectCSV(args[0])
+	rep, err := doctor.InspectCSV(fs.Arg(0))
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprint(stdout, rep.Format())
-	return err
+	if _, err := fmt.Fprint(stdout, rep.Format()); err != nil {
+		return err
+	}
+	if rep.HasErrors() {
+		return errors.New("doctor reported one or more errors")
+	}
+	return nil
 }
 
-func runAsk(ctx context.Context, args []string, stdout io.Writer, useColor bool) error {
+func reorderAskArgs(args []string) []string {
+	var flags, positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			if (arg == "-llm-url" || arg == "--llm-url") && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		positional = append(positional, arg)
+	}
+	return append(flags, positional...)
+}
+
+func runAsk(ctx context.Context, args []string, stdout, stderr io.Writer, useColor bool) error {
 	fs := flag.NewFlagSet("ask", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
 	llmURL := fs.String("llm-url", "", "local llama-server base URL (default http://127.0.0.1:8080)")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderAskArgs(args)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))

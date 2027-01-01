@@ -15,6 +15,7 @@ type FigureOptions struct {
 	Cursor   int  // < 0 for static strobe/full-cycle; >= 0 for live frame
 	ColW     int  // character columns per panel (defaults to 24)
 	ColH     int  // character rows per panel (defaults to 12)
+	MaxWidth int  // optional max display width for header/subtitle lines (0 = unlimited)
 	UseColor bool // emit ANSI 256-color escapes
 }
 
@@ -68,11 +69,12 @@ func orbitCanvases(active, twin *physics.Trace, opts FigureOptions) (cvFEM, cvAc
 	vp.DrawAxes(cvFEM)
 	vp.DrawAxes(cvAct)
 	vp.DrawAxes(cvTwin)
+	cyclic := isCyclicMotion(active.Motion)
 	if len(femPts) > 0 {
-		vp.DrawTrajectory(cvFEM, femPts, ColorGreen, opts.Cursor)
+		vp.DrawTrajectoryCycle(cvFEM, femPts, ColorGreen, opts.Cursor, cyclic)
 	}
-	vp.DrawTrajectory(cvAct, actPts, ColorCyan, opts.Cursor)
-	vp.DrawTrajectory(cvTwin, twinPts, ColorAmber, opts.Cursor)
+	vp.DrawTrajectoryCycle(cvAct, actPts, ColorCyan, opts.Cursor, cyclic)
+	vp.DrawTrajectoryCycle(cvTwin, twinPts, ColorAmber, opts.Cursor, cyclic)
 	return cvFEM, cvAct, cvTwin, vp
 }
 
@@ -82,6 +84,8 @@ func evidenceBadge(ev physics.EvidenceLevel, useColor bool) string {
 		return colorWrap(ColorGreen, "[FEM]", useColor)
 	case physics.EvidenceDoubtful:
 		return colorWrap(ColorRed, "[DOUBTFUL]", useColor)
+	case physics.EvidenceDoubtfulModel:
+		return colorWrap(ColorRed, "[DOUBTFUL FEM + MODEL]", useColor)
 	case physics.EvidenceModel:
 		return colorWrap(ColorAmber, "[MODEL]", useColor)
 	default:
@@ -135,7 +139,7 @@ func Figure(active, twin *physics.Trace, opts FigureOptions) string {
 	if len(active.FEMMM) == 0 {
 		h1 = "FEM (n/a for combo)"
 	}
-	fmt.Fprintf(&sb, "%-*s   %-*s   %-*s\n", opts.ColW, h1, opts.ColW, "NATUPY (ACTIVE)", opts.ColW, "LINEAR TWIN (NO STRAP)")
+	fmt.Fprintf(&sb, "%-*s   %-*s   %-*s\n", opts.ColW, h1, opts.ColW, "NATUPY (ACTIVE)", opts.ColW, "STRAP LINEARIZED")
 
 	for r := range opts.ColH {
 		fmt.Fprintf(&sb, "%s   %s   %s\n", lFEM[r], lAct[r], lTwin[r])
@@ -146,17 +150,59 @@ func Figure(active, twin *physics.Trace, opts FigureOptions) string {
 	return sb.String()
 }
 
+func visibleLen(s string) int {
+	n := 0
+	inEsc := false
+	for _, r := range s {
+		if inEsc {
+			if r == 'm' {
+				inEsc = false
+			}
+			continue
+		}
+		if r == '\x1b' {
+			inEsc = true
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+func truncatePlain(s string, maxW int) string {
+	if maxW <= 0 || len([]rune(s)) <= maxW {
+		return s
+	}
+	return string([]rune(s)[:maxW])
+}
+
 func writeFigureHeader(sb *strings.Builder, active *physics.Trace, opts FigureOptions, mmPerDot float64, sep string) {
 	tStr := "full-cycle"
+	shortTStr := "cycle"
 	if opts.Cursor < 0 && (opts.View.Mode == ViewProfile || opts.View.Mode == ViewMesh) {
 		tStr = "strobe MAX/MIN"
+		shortTStr = "strobe"
 	} else if opts.Cursor >= 0 && opts.Cursor < len(active.Frames) {
 		tStr = fmt.Sprintf("t=%.3fs (%d/%d)", active.Frames[opts.Cursor].TimeSec, opts.Cursor+1, len(active.Frames))
+		shortTStr = fmt.Sprintf("%d/%d", opts.Cursor+1, len(active.Frames))
 	}
-	fmt.Fprintf(sb, "yure  LAB  %s mL / %s / %s  %s  %s\n",
-		physics.FormatVolume(active.VolumeML), active.Condition, active.Motion,
-		evidenceBadge(active.Evidence, opts.UseColor), tStr)
-	fmt.Fprintf(sb, "%s  |  scale: %.2f mm/dot (1:1 fixed)\n", opts.View.Subtitle(opts.Cursor < 0), mmPerDot)
+	badge := evidenceBadge(active.Evidence, opts.UseColor)
+	title := fmt.Sprintf("yure  LAB  %s mL / %s / %s  %s  %s",
+		physics.FormatVolume(active.VolumeML), active.Condition, active.Motion, badge, tStr)
+	if opts.MaxWidth > 0 && visibleLen(title) > opts.MaxWidth {
+		title = fmt.Sprintf("yure LAB %smL/%s/%s %s %s",
+			physics.FormatVolume(active.VolumeML), active.Condition, active.Motion, badge, shortTStr)
+	}
+	scaleStr := fmt.Sprintf("scale: %.2f mm/dot (1:1 fixed)", mmPerDot)
+	if opts.View.Mode == ViewOrbit && opts.View.Plane == PlanePhase {
+		scaleStr = fmt.Sprintf("scale: y=%.2f mm/dot, vy=%.1f cm/s/dot", mmPerDot, mmPerDot)
+	}
+	sub := fmt.Sprintf("%s  |  %s", opts.View.Subtitle(opts.Cursor < 0), scaleStr)
+	if opts.MaxWidth > 0 && visibleLen(sub) > opts.MaxWidth {
+		sub = truncatePlain(fmt.Sprintf("%s | %s", opts.View.ShortLabel(), scaleStr), opts.MaxWidth)
+	}
+	sb.WriteString(title + "\n")
+	sb.WriteString(sub + "\n")
 	sb.WriteString(sep + "\n")
 }
 
@@ -217,18 +263,29 @@ func Fold(res *physics.FoldResult, cols, rows int, useColor bool) string {
 	if rows <= 0 {
 		rows = 12
 	}
-	maxVal := 1.0
+	minVal, maxVal := 0.0, 0.0
 	for i := range res.UpMM {
-		maxVal = max(maxVal, math.Abs(res.UpMM[i]), math.Abs(res.DownMirror[i]))
+		minVal = min(minVal, res.UpMM[i], res.DownMirror[i])
+		maxVal = max(maxVal, res.UpMM[i], res.DownMirror[i])
 	}
-	maxVal *= 1.1
+	if maxVal-minVal < 1.0 {
+		maxVal = max(maxVal, 1.0)
+	}
+	pad := 0.1 * (maxVal - minVal)
+	if maxVal > 0 {
+		maxVal += pad
+	}
+	if minVal < 0 {
+		minVal -= pad
+	}
+	span := maxVal - minVal
 
 	cv := NewBrailleCanvas(cols, rows)
 	wDots := float64(cv.WidthDots() - 2)
 	hDots := float64(cv.HeightDots() - 2)
 	toXY := func(deg, mm float64) (int, int) {
 		x := int(math.Round(1 + (deg/180.0)*wDots))
-		y := int(math.Round(1 + (1.0-mm/maxVal)*hDots))
+		y := int(math.Round(1 + ((maxVal-mm)/span)*hDots))
 		return x, y
 	}
 	_, y0 := toXY(0, 0)
@@ -251,19 +308,27 @@ func Fold(res *physics.FoldResult, cols, rows int, useColor bool) string {
 		evidenceBadge(physics.EvidenceModel, useColor))
 	fmt.Fprintf(&sb, "%s upward (+0..180 deg)   %s mirrored downward (-180..360 deg)\n",
 		colorWrap(ColorCyan, "━━", useColor), colorWrap(ColorAmber, "━━", useColor))
-	sb.WriteString(strings.Repeat("─", cols+10) + "\n")
+	sb.WriteString(strings.Repeat("─", cols+11) + "\n")
 
+	zeroRow := min(rows-1, max(0, y0/4))
 	lines := cv.RenderLines(useColor)
 	for r, line := range lines {
-		val := maxVal * (1.0 - float64(r)/float64(rows-1))
-		if r == 0 || r == rows/2 || r == rows-1 {
-			fmt.Fprintf(&sb, "%5.1f │ %s\n", val, line)
-		} else {
-			fmt.Fprintf(&sb, "      │ %s\n", line)
+		switch {
+		case r == 0:
+			fmt.Fprintf(&sb, "%6.1f │ %s\n", maxVal, line)
+		case r == rows-1:
+			fmt.Fprintf(&sb, "%6.1f │ %s\n", minVal, line)
+		case r == zeroRow:
+			fmt.Fprintf(&sb, "%6.1f │ %s\n", 0.0, line)
+		case zeroRow == rows-1 && r == rows/2:
+			val := maxVal - span*float64(r)/float64(rows-1)
+			fmt.Fprintf(&sb, "%6.1f │ %s\n", val, line)
+		default:
+			fmt.Fprintf(&sb, "       │ %s\n", line)
 		}
 	}
-	sb.WriteString("      └" + strings.Repeat("─", cols) + "\n")
-	fmt.Fprintf(&sb, "        0 deg%*s90 deg%*s180 deg\n\n", cols/2-10, "", cols/2-11, "")
+	sb.WriteString("       └" + strings.Repeat("─", cols) + "\n")
+	fmt.Fprintf(&sb, "         0 deg%*s90 deg%*s180 deg\n\n", cols/2-10, "", cols/2-11, "")
 	sb.WriteString("  Model        Upper [mm]   Lower [mm]   AI = (U-D)/(U+D)   Mean Gap\n")
 	fmt.Fprintf(&sb, "  NatuPy       %+8.2f     %+8.2f     %+8.3f           %.2f mm\n",
 		res.MaxUpMM, -res.MaxDownMM, res.AI, res.MeanGapMM)

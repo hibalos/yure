@@ -87,6 +87,29 @@ func TestSparklineAndTensionStrip(t *testing.T) {
 	if !strings.Contains(ts, "│") {
 		t.Fatalf("expected cursor marker in tension strip, got %q", ts)
 	}
+
+	// Single peak inside a wide bin must still render at peak density ('@').
+	vals := make([]float64, 40)
+	vals[15] = 1.0
+	binMax := TensionStrip(vals, 1.0, 4, -1, false)
+	if !strings.Contains(binMax, "@") {
+		t.Fatalf("expected bin-max peak '@' in tension strip, got %q", binMax)
+	}
+}
+
+func TestDrawTrajectoryCycleNonCyclic(t *testing.T) {
+	t.Parallel()
+	pts := [][2]float64{{0, 0}, {10, 0}, {20, 0}, {30, 0}, {40, 0}}
+	vp := FitUniformViewport(12, 4, pts)
+
+	cv := NewBrailleCanvas(12, 4)
+	vp.DrawTrajectoryCycle(cv, pts, ColorCyan, 1, false)
+	// Tail segment (30,0)->(40,0) is after cursor=1, so non-cyclic mode must dim it, not wrap-highlight it.
+	tx, ty := vp.ToDot(35, 0)
+	cellIdx := (ty/4)*cv.Cols + (tx / 2)
+	if cv.colors[cellIdx] != ColorDim {
+		t.Fatalf("expected tail cell color ColorDim (%d), got %d", ColorDim, cv.colors[cellIdx])
+	}
 }
 
 func TestNoColorEnv(t *testing.T) {

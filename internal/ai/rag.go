@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/hibalos/yure/internal/physics"
+	"golang.org/x/text/unicode/norm"
 )
 
 //go:embed knowledge/*.md
@@ -62,38 +63,65 @@ func LoadChunks() []Chunk {
 	return loadChunksOnce()
 }
 
+func isCJKOrKana(r rune) bool {
+	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana)
+}
+
+func flushJP(out map[string]struct{}, jp []rune) {
+	switch len(jp) {
+	case 0:
+		return
+	case 1:
+		out[string(jp)] = struct{}{}
+	default:
+		for i := range len(jp) - 1 {
+			out[string(jp[i:i+2])] = struct{}{}
+		}
+	}
+}
+
 func tokenize(s string) map[string]struct{} {
-	s = strings.ToLower(s)
+	s = strings.ToLower(norm.NFC.String(s))
 	out := map[string]struct{}{}
-	var cur strings.Builder
-	var runes []rune
+	var ascii strings.Builder
+	var jp []rune
+
+	flushASCII := func() {
+		if ascii.Len() > 0 {
+			out[ascii.String()] = struct{}{}
+			ascii.Reset()
+		}
+	}
+
 	for _, r := range s {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			runes = append(runes, r)
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.':
+			flushJP(out, jp)
+			jp = jp[:0]
+			ascii.WriteRune(r)
+		case isCJKOrKana(r):
+			flushASCII()
+			jp = append(jp, r)
+		default:
+			flushASCII()
+			flushJP(out, jp)
+			jp = jp[:0]
 		}
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.' {
-			cur.WriteRune(r)
-		} else if cur.Len() > 0 {
-			out[cur.String()] = struct{}{}
-			cur.Reset()
-		}
 	}
-	if cur.Len() > 0 {
-		out[cur.String()] = struct{}{}
-	}
-	for i := range len(runes) - 1 {
-		out[string(runes[i:i+2])] = struct{}{}
-	}
+	flushASCII()
+	flushJP(out, jp)
 	return out
 }
 
 // RetrieveTopK returns the top-k most relevant knowledge chunks for a Japanese/English query.
+// Chunks with zero token overlap are excluded; if none match, an empty slice is returned.
 func RetrieveTopK(query string, k int) []Chunk {
 	chunks := LoadChunks()
 	if len(chunks) == 0 || k <= 0 {
 		return nil
 	}
-	qTok := tokenize(query)
+	normQuery := norm.NFC.String(query)
+	qTok := tokenize(normQuery)
 
 	bridges := [][2]string{
 		{"ストラップ", "strap"},
@@ -115,10 +143,12 @@ func RetrieveTopK(query string, k int) []Chunk {
 		{"fem", "fem"},
 		{"体積", "volume"},
 	}
-	qLow := strings.ToLower(query)
+	qLow := strings.ToLower(normQuery)
 	for _, b := range bridges {
 		if strings.Contains(qLow, b[0]) {
-			qTok[b[1]] = struct{}{}
+			for tok := range tokenize(b[1]) {
+				qTok[tok] = struct{}{}
+			}
 		}
 	}
 
@@ -135,7 +165,12 @@ func RetrieveTopK(query string, k int) []Chunk {
 				sc++
 			}
 		}
-		list = append(list, scored{chunk: ch, score: sc})
+		if sc > 0 {
+			list = append(list, scored{chunk: ch, score: sc})
+		}
+	}
+	if len(list) == 0 {
+		return []Chunk{}
 	}
 	slices.SortStableFunc(list, func(a, b scored) int {
 		return cmp.Compare(b.score, a.score)

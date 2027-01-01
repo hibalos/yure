@@ -11,6 +11,7 @@ import (
 
 func TestParseRange(t *testing.T) {
 	t.Parallel()
+	tooMany := strings.TrimSuffix(strings.Repeat("1,", 201), ",")
 	tests := []struct {
 		name    string
 		spec    string
@@ -20,6 +21,12 @@ func TestParseRange(t *testing.T) {
 		{name: "colon_range", spec: "1.0:2.0:0.5", want: []float64{1.0, 1.5, 2.0}},
 		{name: "comma_list", spec: "1, 5, 10", want: []float64{1, 5, 10}},
 		{name: "invalid_step", spec: "1:2:0", wantErr: true},
+		{name: "end_lt_start", spec: "2:1:0.5", wantErr: true},
+		{name: "nan_range", spec: "NaN:2:0.5", wantErr: true},
+		{name: "inf_range", spec: "1:Inf:0.5", wantErr: true},
+		{name: "too_many_colon", spec: "0:1000:1", wantErr: true},
+		{name: "too_many_comma", spec: tooMany, wantErr: true},
+		{name: "empty", spec: "  ", wantErr: true},
 		{name: "invalid_float", spec: "1,abc", wantErr: true},
 	}
 	for _, tt := range tests {
@@ -55,28 +62,42 @@ func TestRunSubcommands(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	badCSVPath := filepath.Join(t.TempDir(), "bad_drive.csv")
+	badCSVData := "t,fx,fy,fz,wx,wy,wz,ax,ay,az\n" +
+		"0.000,0,0,-9.81,0,0,0,0,0,0\n" +
+		"0.016,0,0,-9.81,0,0,0,0,0,0\n"
+	if err := os.WriteFile(badCSVPath, []byte(badCSVData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	const (
 		cmdFig     = "fig"
+		cmdDoctor  = "doctor"
 		flagAdult  = "--adult"
 		flagVolume = "--volume"
 	)
 
 	tests := []struct {
-		name    string
-		args    []string
-		wantOut string
-		wantErr bool
+		name       string
+		args       []string
+		wantOut    string
+		wantStderr string
+		wantErr    bool
 	}{
 		{name: "help", args: []string{"help"}, wantOut: "--view profile|mesh|orbit"},
 		{name: "unknown", args: []string{"bogus"}, wantErr: true},
 		{name: "fig_missing_adult", args: []string{cmdFig}, wantErr: true},
-		{name: "fig_default_profile", args: []string{cmdFig, flagAdult, flagVolume, "400"}, wantOut: "SIDE PROFILE (Z-Y)"},
+		{name: "fig_default_profile", args: []string{cmdFig, flagAdult, flagVolume, "400"}, wantOut: "SIDE PROFILE (Z-Y projected, virtual chest wall)"},
 		{name: "fig_mesh", args: []string{cmdFig, flagAdult, flagVolume, "400", "--view", "mesh"}, wantOut: "FRONT MESH (X-Y)"},
 		{name: "fig_orbit_front", args: []string{cmdFig, flagAdult, flagVolume, "400", "--view", "orbit", "--plane", "front"}, wantOut: "ORBIT FRONT (X-Y)"},
 		{name: "fig_plane_phase", args: []string{cmdFig, flagAdult, flagVolume, "400", "--plane", "phase"}, wantOut: "PHASE (Y-Vy)"},
 		{name: "fig_invalid_view", args: []string{cmdFig, flagAdult, "--view", "bad"}, wantErr: true},
+		{name: "lab_invalid_motion", args: []string{"lab", flagAdult, "--motion", "jump"}, wantErr: true},
 		{name: "fold", args: []string{"fold", flagAdult, flagVolume, "400"}, wantOut: "FOLD (Half-Cycle Overlay)"},
-		{name: "doctor", args: []string{"doctor", csvPath}, wantOut: "yure doctor"},
+		{name: cmdDoctor, args: []string{cmdDoctor, csvPath}, wantOut: "yure doctor"},
+		{name: "doctor_error_exit", args: []string{cmdDoctor, badCSVPath}, wantOut: "[ERROR]", wantErr: true},
+		{name: "doctor_help", args: []string{cmdDoctor, "--help"}, wantStderr: "Usage: yure doctor"},
+		{name: "ask_flag_after_positional", args: []string{"ask", "400mL ストラップ", flagAdult, "--llm-url", "http://127.0.0.1:1"}, wantOut: "PLAN: FALLBACK"},
 	}
 
 	for _, tt := range tests {
@@ -89,6 +110,9 @@ func TestRunSubcommands(t *testing.T) {
 			}
 			if tt.wantOut != "" && !strings.Contains(stdout.String(), tt.wantOut) {
 				t.Fatalf("run(%v) output missing %q:\n%s", tt.args, tt.wantOut, stdout.String())
+			}
+			if tt.wantStderr != "" && !strings.Contains(stderr.String(), tt.wantStderr) {
+				t.Fatalf("run(%v) stderr missing %q:\n%s", tt.args, tt.wantStderr, stderr.String())
 			}
 		})
 	}

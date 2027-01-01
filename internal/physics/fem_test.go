@@ -107,11 +107,14 @@ func TestClassifyEvidence(t *testing.T) {
 	}{
 		{name: "fem_743_run_fitted", vol: 743.54, cond: CondNone, motion: MotionRunFitted, softness: 1, damping: 1, parts: def, want: EvidenceFEM},
 		{name: "doubtful_sports_run", vol: 400, cond: CondSports, motion: MotionRunFitted, softness: 1, damping: 1, parts: def, want: EvidenceDoubtful},
+		{name: "doubtful_sports_run_linear", vol: 400, cond: CondSports, motion: MotionRunFitted, softness: 1, damping: 1, parts: lin, want: EvidenceDoubtfulModel},
 		{name: "doubtful_743_unseen_none", vol: 743.54, cond: CondNone, motion: MotionRunUnseen, softness: 1, damping: 1, parts: def, want: EvidenceDoubtful},
 		{name: "model_300_run", vol: 300, cond: CondNone, motion: MotionRunFitted, softness: 1, damping: 1, parts: def, want: EvidenceModel},
+		{name: "model_300_sports_run", vol: 300, cond: CondSports, motion: MotionRunFitted, softness: 1, damping: 1, parts: def, want: EvidenceModel},
 		{name: "model_linear_parts", vol: 743.54, cond: CondNone, motion: MotionRunFitted, softness: 1, damping: 1, parts: lin, want: EvidenceModel},
 		{name: "model_sine", vol: 743.54, cond: CondNone, motion: MotionSineY, softness: 1, damping: 1, parts: def, want: EvidenceModel},
 		{name: "fem_dance_400_none", vol: 400, cond: CondNone, motion: MotionDance, softness: 1, damping: 1, parts: def, want: EvidenceFEM},
+		{name: "fem_dance_400_sports", vol: 400, cond: CondSports, motion: MotionDance, softness: 1, damping: 1, parts: def, want: EvidenceFEM},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -119,6 +122,130 @@ func TestClassifyEvidence(t *testing.T) {
 			got := ClassifyEvidence(tt.vol, tt.cond, tt.motion, tt.softness, tt.damping, tt.parts)
 			if got != tt.want {
 				t.Fatalf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestValidateMotionPreset(t *testing.T) {
+	t.Parallel()
+	for _, valid := range []MotionPreset{MotionRunFitted, MotionRunUnseen, MotionDance, MotionSineY} {
+		got, err := ValidateMotionPreset(string(valid))
+		if err != nil || got != valid {
+			t.Fatalf("ValidateMotionPreset(%q) = (%q, %v)", valid, got, err)
+		}
+	}
+	if _, err := ValidateMotionPreset("jump"); err == nil {
+		t.Fatal("expected error for invalid motion preset")
+	}
+}
+
+func TestSimulateSineValidationAndSync(t *testing.T) {
+	t.Parallel()
+	opts := Options{VolumeML: 400, Condition: CondNone, Adult: true}
+	tests := []struct {
+		name   string
+		axis   string
+		amp    float64
+		freq   float64
+		sample float64
+		warmup int
+		record int
+	}{
+		{name: "bad_axis", axis: "w", amp: 10, freq: 2.0, sample: 120, warmup: 1, record: 1},
+		{name: "freq_low", axis: "y", amp: 10, freq: 0.1, sample: 120, warmup: 1, record: 1},
+		{name: "freq_high", axis: "y", amp: 10, freq: 25.0, sample: 120, warmup: 1, record: 1},
+		{name: "freq_nan", axis: "y", amp: 10, freq: math.NaN(), sample: 120, warmup: 1, record: 1},
+		{name: "amp_zero", axis: "y", amp: 0, freq: 2.0, sample: 120, warmup: 1, record: 1},
+		{name: "amp_high", axis: "y", amp: 150, freq: 2.0, sample: 120, warmup: 1, record: 1},
+		{name: "neg_warmup", axis: "y", amp: 10, freq: 2.0, sample: 120, warmup: -1, record: 1},
+		{name: "zero_record", axis: "y", amp: 10, freq: 2.0, sample: 120, warmup: 1, record: 0},
+		{name: "inf_sample", axis: "y", amp: 10, freq: 2.0, sample: math.Inf(1), warmup: 1, record: 1},
+		{name: "exceed_step_cap", axis: "y", amp: 10, freq: 0.2, sample: 1200, warmup: 100, record: 100},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := SimulateSine(opts, tt.axis, tt.amp, tt.freq, tt.sample, tt.warmup, tt.record); err == nil {
+				t.Fatalf("expected error for %s", tt.name)
+			}
+		})
+	}
+
+	tr, err := SimulateSine(opts, "Y", 10.0, 2.7, 180.0, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepsPerCycle := len(tr.Frames) / 2
+	if stepsPerCycle%2 != 0 || stepsPerCycle < minStepsPerCycle || stepsPerCycle > maxStepsPerCycle {
+		t.Fatalf("expected even stepsPerCycle in [%d,%d], got %d", minStepsPerCycle, maxStepsPerCycle, stepsPerCycle)
+	}
+	wantDT := 1.0 / (2.7 * float64(stepsPerCycle))
+	if math.Abs(tr.DT-wantDT) > 1e-12 {
+		t.Fatalf("tr.DT = %.15g, want %.15g", tr.DT, wantDT)
+	}
+}
+
+func TestTraceMetadataAndRightSide(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		opts     Options
+		motion   MotionPreset
+		wantEv   EvidenceLevel
+		wantQual string
+		wantRole string
+		wantFEM  bool
+	}{
+		{
+			name:     "left_743_run_fitted",
+			opts:     Options{VolumeML: 743.54, Condition: CondNone, Adult: true, Side: "L"},
+			motion:   MotionRunFitted,
+			wantEv:   EvidenceFEM,
+			wantQual: femQualityOK,
+			wantRole: "fitted",
+			wantFEM:  true,
+		},
+		{
+			name:     "right_743_run_fitted_no_fem",
+			opts:     Options{VolumeML: 743.54, Condition: CondNone, Adult: true, Side: "R"},
+			motion:   MotionRunFitted,
+			wantEv:   EvidenceModel,
+			wantQual: "",
+			wantRole: "",
+			wantFEM:  false,
+		},
+		{
+			name:     "sports_400_dance_ok",
+			opts:     Options{VolumeML: 400, Condition: CondSports, Adult: true},
+			motion:   MotionDance,
+			wantEv:   EvidenceFEM,
+			wantQual: femQualityOK,
+			wantRole: "fitted",
+			wantFEM:  true,
+		},
+		{
+			name:     "sports_300_run_model",
+			opts:     Options{VolumeML: 300, Condition: CondSports, Adult: true},
+			motion:   MotionRunFitted,
+			wantEv:   EvidenceModel,
+			wantQual: "",
+			wantRole: "",
+			wantFEM:  false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tr, err := SimulatePreset(tt.opts, tt.motion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasFEM := len(tr.FEMMM) > 0
+			if tr.Evidence != tt.wantEv || tr.FEMQuality != tt.wantQual || tr.ValidationRole != tt.wantRole || hasFEM != tt.wantFEM {
+				t.Fatalf("got ev=%q qual=%q role=%q hasFEM=%t; want ev=%q qual=%q role=%q hasFEM=%t",
+					tr.Evidence, tr.FEMQuality, tr.ValidationRole, hasFEM,
+					tt.wantEv, tt.wantQual, tt.wantRole, tt.wantFEM)
 			}
 		})
 	}

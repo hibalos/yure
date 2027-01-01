@@ -3,6 +3,7 @@ package tui
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -37,6 +38,8 @@ type LabModel struct {
 	damping   float64
 	playing   bool
 	cursor    int
+	simTime   float64
+	lastTick  time.Time
 	showPtMap bool
 	active    *physics.Trace
 	twin      *physics.Trace
@@ -125,10 +128,16 @@ func (m *LabModel) recompute() error {
 
 	m.active = act
 	m.twin = tw
-	if len(act.Frames) > 0 {
+	if len(act.Frames) > 0 && act.DT > 0 {
+		duration := float64(len(act.Frames)) * act.DT
+		m.simTime = math.Mod(m.simTime, duration)
+		if m.simTime < 0 {
+			m.simTime += duration
+		}
 		m.cursor %= len(act.Frames)
 	} else {
 		m.cursor = 0
+		m.simTime = 0
 	}
 	return nil
 }
@@ -158,9 +167,19 @@ func (m *LabModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		return m, nil
 	case tickMsg:
-		if m.playing && m.active != nil && len(m.active.Frames) > 0 {
-			step := max(1, int(0.033*labSpeeds[m.speedIdx]/m.active.DT))
-			m.cursor = (m.cursor + step) % len(m.active.Frames)
+		now := time.Time(msg)
+		elapsed := 0.033
+		if !m.lastTick.IsZero() {
+			elapsed = min(0.25, max(0.0, now.Sub(m.lastTick).Seconds()))
+		}
+		m.lastTick = now
+		if m.playing && m.active != nil && len(m.active.Frames) > 0 && m.active.DT > 0 {
+			duration := float64(len(m.active.Frames)) * m.active.DT
+			m.simTime = math.Mod(m.simTime+elapsed*labSpeeds[m.speedIdx], duration)
+			if m.simTime < 0 {
+				m.simTime += duration
+			}
+			m.cursor = int(m.simTime/m.active.DT) % len(m.active.Frames)
 		}
 		return m, m.tickCmd()
 	case tea.KeyMsg:
@@ -196,11 +215,13 @@ func (m *LabModel) handlePlaybackKey(key string) bool {
 		m.playing = false
 		if n := len(m.active.Frames); n > 0 {
 			m.cursor = (m.cursor - 1 + n) % n
+			m.simTime = float64(m.cursor) * m.active.DT
 		}
 	case ".", "right", "l":
 		m.playing = false
 		if n := len(m.active.Frames); n > 0 {
 			m.cursor = (m.cursor + 1) % n
+			m.simTime = float64(m.cursor) * m.active.DT
 		}
 	case "[":
 		m.speedIdx = max(0, m.speedIdx-1)
@@ -227,13 +248,22 @@ func (m *LabModel) handleModelKey(key string) bool {
 	case "m":
 		m.motionIdx = (m.motionIdx + 1) % len(labMotions)
 		m.cursor = 0
+		m.simTime = 0
 	case "1":
 		m.parts.Strap = (m.parts.Strap + 1) % 3
 	case "2":
 		m.parts.Quad = !m.parts.Quad
 	case "3":
+		if physics.VolumesML[m.volIdx] == physics.ReferenceVolumeML {
+			m.statusMsg = "Velocity/Force terms are n/a for 743.54 mL."
+			return true
+		}
 		m.parts.Velocity = !m.parts.Velocity
 	case "4":
+		if physics.VolumesML[m.volIdx] == physics.ReferenceVolumeML {
+			m.statusMsg = "Velocity/Force terms are n/a for 743.54 mL."
+			return true
+		}
 		m.parts.Force = !m.parts.Force
 	case "5":
 		m.parts.History = !m.parts.History
@@ -290,25 +320,52 @@ func boolTag(b bool) string {
 	return "OFF"
 }
 
+func truncateLine(s string, maxW int) string {
+	if maxW <= 0 || lipgloss.Width(s) <= maxW {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) > maxW {
+		return string(runes[:maxW])
+	}
+	return s
+}
+
+func (m *LabModel) panelDimensions() (colW, colH int) {
+	colW = min(34, max(16, (m.width-6)/3))
+	topStraps, _ := m.active.TopActiveStraps(4)
+	strapLines := max(1, len(topStraps))
+	overhead := 8 + strapLines + 2 // figure non-canvas + PARTS + help
+	if m.height > 26 {
+		overhead++
+	}
+	if m.pinned != nil {
+		overhead++
+	}
+	if m.statusMsg != "" {
+		overhead++
+	}
+	if m.showPtMap {
+		overhead += 7
+	}
+	colH = min(16, max(6, m.height-overhead))
+	return colW, colH
+}
+
 // View renders the interactive workbench frame.
 func (m *LabModel) View() string {
 	if m.active == nil {
 		return "loading..."
 	}
 
-	colW := min(34, max(20, (m.width-8)/3))
-	colH := m.height - 16
-	if m.showPtMap {
-		colH -= 7
-	}
-	colH = min(16, max(8, colH))
-
+	colW, colH := m.panelDimensions()
 	var sb strings.Builder
 	sb.WriteString(render.Figure(m.active, m.twin, render.FigureOptions{
 		View:     labViews[m.viewIdx],
 		Cursor:   m.cursor,
 		ColW:     colW,
 		ColH:     colH,
+		MaxWidth: m.width,
 		UseColor: m.useColor,
 	}))
 
@@ -323,7 +380,7 @@ func (m *LabModel) View() string {
 
 func (m *LabModel) writeFooter(sb *strings.Builder) {
 	velStr, forceStr := "n/a", "n/a"
-	if m.active.VolumeML != 743.54 {
+	if m.active.VolumeML != physics.ReferenceVolumeML {
 		velStr = boolTag(m.parts.Velocity)
 		forceStr = boolTag(m.parts.Force)
 	}
@@ -331,9 +388,19 @@ func (m *LabModel) writeFooter(sb *strings.Builder) {
 	if !m.playing {
 		playState = "PAUSED"
 	}
-	fmt.Fprintf(sb, "\nPARTS  [1]strap:%s  [2]quad:%s  [3]vel:%s  [4]force:%s  [5]hist:%s  [0]reset  |  %s x%.2f  |  %s\n",
+	if m.height > 26 {
+		sb.WriteString("\n")
+	}
+
+	partsLine := fmt.Sprintf("PARTS  [1]strap:%s  [2]quad:%s  [3]vel:%s  [4]force:%s  [5]hist:%s  [0]reset  |  %s x%.2f  |  %s",
 		m.parts.Strap.String(), boolTag(m.parts.Quad), velStr, forceStr, boolTag(m.parts.History),
 		playState, labSpeeds[m.speedIdx], labViews[m.viewIdx].ShortLabel())
+	if m.width > 0 && m.width < 110 {
+		partsLine = fmt.Sprintf("PARTS 1:%s 2:%s 3:%s 4:%s 5:%s | %s x%.2f | %s",
+			m.parts.Strap.String(), boolTag(m.parts.Quad), velStr, forceStr, boolTag(m.parts.History),
+			playState, labSpeeds[m.speedIdx], labViews[m.viewIdx].ShortLabel())
+	}
+	sb.WriteString(truncateLine(partsLine, m.width) + "\n")
 
 	if m.pinned != nil {
 		aMax, aMin, _ := m.active.TipRangeMM()
@@ -344,13 +411,16 @@ func (m *LabModel) writeFooter(sb *strings.Builder) {
 		if hasFEM && m.pinned.HasFEM {
 			deltaLine += fmt.Sprintf("  ΔRMSE=%+.2fmm", aRMSE-m.pinned.RMSE)
 		}
-		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(deltaLine) + "\n")
+		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(truncateLine(deltaLine, m.width)) + "\n")
 	}
 
 	help := "[Space] play  [,/.] step  [[/]] speed  [Tab] view  [g] 19pt-map  [v] vol  [c] cond  [m] motion  [p] pin  [e] export  [q] quit"
-	sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Render(help) + "\n")
+	if m.width > 0 && m.width < 125 {
+		help = "[Spc]play [,/.]step [[/]]spd [Tab]view [g]map [v/c/m]cfg [p]pin [e]exp [q]quit"
+	}
+	sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Render(truncateLine(help, m.width)) + "\n")
 	if m.statusMsg != "" {
-		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("48")).Render("→ "+m.statusMsg) + "\n")
+		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("48")).Render(truncateLine("→ "+m.statusMsg, m.width)) + "\n")
 	}
 }
 

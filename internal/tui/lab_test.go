@@ -6,6 +6,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
 )
@@ -111,4 +112,70 @@ func TestLabModelControls(t *testing.T) {
 	_, _ = m.Update(keyMsg("V"))
 	_, _ = m.Update(keyMsg("c"))
 	_, _ = m.Update(keyMsg("m"))
+}
+
+func TestLabModelContinuousSpeeds(t *testing.T) {
+	t.Parallel()
+	runAtSpeed := func(speedIdx int) int {
+		m, err := NewLabModel(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView())
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.speedIdx = speedIdx
+		base := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+		m.lastTick = base
+		for i := 1; i <= 10; i++ {
+			_, _ = m.Update(tickMsg(base.Add(time.Duration(i) * 33 * time.Millisecond)))
+		}
+		return m.cursor
+	}
+	slow := runAtSpeed(0) // 0.10x
+	mid := runAtSpeed(1)  // 0.25x
+	fast := runAtSpeed(3) // 1.00x
+	if slow <= 0 || slow >= mid || mid >= fast {
+		t.Fatalf("expected strictly increasing cursor progress with speed: 0.10x=%d 0.25x=%d 1.00x=%d", slow, mid, fast)
+	}
+}
+
+func TestLabModelRefVolumeVelForceProtected(t *testing.T) {
+	t.Parallel()
+	m, err := NewLabModel(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = m.Update(keyMsg("3"))
+	if !m.parts.Velocity || m.statusMsg == "" {
+		t.Fatalf("expected key '3' on 743.54 mL to keep Velocity=true and report n/a, got vel=%t msg=%q", m.parts.Velocity, m.statusMsg)
+	}
+	m.statusMsg = ""
+	_, _ = m.Update(keyMsg("4"))
+	if !m.parts.Force || m.statusMsg == "" {
+		t.Fatalf("expected key '4' on 743.54 mL to keep Force=true and report n/a, got force=%t msg=%q", m.parts.Force, m.statusMsg)
+	}
+}
+
+func TestLabModelFits80x24(t *testing.T) {
+	t.Parallel()
+	m, err := NewLabModel(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.useColor = false
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	_, _ = m.Update(keyMsg("p"))
+	m.statusMsg = "exported sample snapshot"
+
+	out := strings.TrimSuffix(m.View(), "\n")
+	lines := strings.Split(out, "\n")
+	if len(lines) > 24 {
+		t.Fatalf("expected <= 24 lines for 80x24 terminal, got %d:\n%s", len(lines), out)
+	}
+	if !strings.HasPrefix(lines[0], "yure") {
+		t.Fatalf("expected header title on line 0, got %q", lines[0])
+	}
+	for i, line := range lines {
+		if w := lipgloss.Width(line); w > 80 {
+			t.Fatalf("line %d exceeds width 80 (width=%d): %q", i, w, line)
+		}
+	}
 }

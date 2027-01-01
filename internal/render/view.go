@@ -76,9 +76,9 @@ func (v ViewSpec) Subtitle(strobe bool) string {
 	switch v.Mode {
 	case ViewProfile:
 		if strobe {
-			return "SIDE PROFILE (Z-Y)  chest wall | -> +Z anterior, +Y up  [dotted=Rest, solid=MAX/MIN, +=N3]"
+			return "SIDE PROFILE (Z-Y projected, virtual chest wall)  | -> +Z anterior, +Y up  [dotted=Rest, solid=MAX/MIN, +=N3]"
 		}
-		return "SIDE PROFILE (Z-Y)  chest wall | -> +Z anterior, +Y up  [dotted=Rest, solid=Live, trail=N3]"
+		return "SIDE PROFILE (Z-Y projected, virtual chest wall)  | -> +Z anterior, +Y up  [dotted=Rest, solid=Live, trail=N3]"
 	case ViewMesh:
 		if strobe {
 			return "FRONT MESH (X-Y)  19-pt 2-5-5-5-2 lattice  [dotted=Rest, solid=MAX/MIN, +=N3]"

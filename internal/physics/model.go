@@ -16,6 +16,8 @@ const (
 	dof         = 5
 	maxSubstep  = 0.002 // seconds
 	referenceML = 743.54
+	// ReferenceVolumeML is the reference volume whose readout omits velocity and force terms.
+	ReferenceVolumeML = referenceML
 	// NumPoints is the number of tracked surface landmarks per side.
 	NumPoints = 19
 	// NumStraps is the number of internal one-sided straps.
@@ -124,6 +126,8 @@ const (
 	EvidenceModel EvidenceLevel = "MODEL"
 	// EvidenceDoubtful indicates a case flagged as doubtful in NatuPy validation.
 	EvidenceDoubtful EvidenceLevel = "DOUBTFUL"
+	// EvidenceDoubtfulModel indicates a modified/ablated run compared against doubtful FEM data.
+	EvidenceDoubtfulModel EvidenceLevel = "DOUBTFUL FEM + MODEL"
 )
 
 // Vec3 is a 3D vector in thorax coordinates (x = body's left, y = up, z = forward).

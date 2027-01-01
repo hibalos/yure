@@ -22,6 +22,15 @@ const (
 	profileSamplesPerSeg = 10
 )
 
+var sagittalLandmarkIndices = [10]int{
+	idxT2, idxU3, idxM3, idxN3, idxB3,
+	idxT1, idxU2, idxM2, idxN2, idxB2,
+}
+
+func isCyclicMotion(m physics.MotionPreset) bool {
+	return m != physics.MotionDance
+}
+
 // frontMeshEdges defines the 2-5-5-5-2 lattice connectivity across the 19 surface landmarks.
 var frontMeshEdges = [][2]int{
 	// Horizontal rows
@@ -127,7 +136,7 @@ func ChestWallZ(rest [physics.NumPoints]physics.Vec3) float64 {
 func SideProfileControlPoints(rest, surf [physics.NumPoints]physics.Vec3) [][2]float64 {
 	wallZ := ChestWallZ(rest)
 	topY := max(rest[idxT2][1]+16.0, surf[idxT2][1]+8.0)
-	imfY := rest[idxB3][1] - 8.0 + 0.30*(surf[idxB3][1]-rest[idxB3][1])
+	imfY := rest[idxB3][1] - 10.0
 	return [][2]float64{
 		{wallZ, topY},
 		{surf[idxT2][2], surf[idxT2][1]},
@@ -282,13 +291,13 @@ func drawProfileLive(cv *BrailleCanvas, vp Viewport, tr *physics.Trace, useFEM b
 	}
 	idx := cursor % n
 	trail := traceTip2D(tr, useFEM, 2)
-	drawDimTrail(cv, vp, trail, idx)
+	drawDimTrail(cv, vp, trail, idx, isCyclicMotion(tr.Motion))
 
 	surf, curve, ok := profileCurveForFrame(tr.RestMM, tr, useFEM, idx)
 	if !ok {
 		return
 	}
-	for p := range physics.NumPoints {
+	for _, p := range sagittalLandmarkIndices {
 		px, py := vp.ToDot(surf[p][2], surf[p][1])
 		cv.SetDot(px, py, ColorDim, 3)
 	}
@@ -299,13 +308,17 @@ func drawProfileLive(cv *BrailleCanvas, vp Viewport, tr *physics.Trace, useFEM b
 	cv.DrawCross(nx, ny, ColorWhite, 10)
 }
 
-func drawDimTrail(cv *BrailleCanvas, vp Viewport, trail [][2]float64, cursor int) {
+func drawDimTrail(cv *BrailleCanvas, vp Viewport, trail [][2]float64, cursor int, isCyclic bool) {
 	if len(trail) < 2 {
 		return
 	}
 	for i := 1; i < len(trail); i++ {
-		age := (cursor - i + len(trail)) % len(trail)
-		if age > len(trail)/2 {
+		if isCyclic {
+			age := (cursor - i + len(trail)) % len(trail)
+			if age > len(trail)/2 {
+				continue
+			}
+		} else if i > cursor || cursor-i > len(trail)/2 {
 			continue
 		}
 		x0, y0 := vp.ToDot(trail[i-1][0], trail[i-1][1])
@@ -422,7 +435,7 @@ func drawMeshColumn(cv *BrailleCanvas, vp Viewport, tr *physics.Trace, useFEM bo
 		return
 	}
 	idx := cursor % n
-	drawDimTrail(cv, vp, traceTip2D(tr, useFEM, 0), idx)
+	drawDimTrail(cv, vp, traceTip2D(tr, useFEM, 0), idx, isCyclicMotion(tr.Motion))
 	surf, ok := traceSurface(tr, useFEM, idx)
 	if !ok {
 		return

@@ -59,5 +59,33 @@ func TestChestWallZAcrossVolumes(t *testing.T) {
 		if pts[0][1] <= pts[1][1] || pts[6][1] >= pts[5][1] {
 			t.Fatalf("vol %g: expected wall anchors outside T2/B3 Y range: %v", vol, pts)
 		}
+		moved := restMM
+		moved[idxB3][1] += 25.0
+		movedPts := SideProfileControlPoints(restMM, moved)
+		if movedPts[6][1] != restMM[idxB3][1]-10.0 {
+			t.Fatalf("vol %g: expected fixed imfY=%g, got %g", vol, restMM[idxB3][1]-10.0, movedPts[6][1])
+		}
+	}
+}
+
+func TestDrawProfileLiveExcludesLateralPoints(t *testing.T) {
+	t.Parallel()
+	tr, err := physics.SimulatePreset(physics.Options{VolumeML: 743.54, Condition: physics.CondNone, Adult: true}, physics.MotionRunFitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Place lateral landmark U5 (index 6) far behind chest wall so any plotted dot is unmistakable.
+	farZ := ChestWallZ(tr.RestMM) - 60.0
+	tr.RestMM[6][2] = farZ
+	tr.Frames[0].DispMM[6] = physics.Vec3{0, 0, 0}
+
+	vp := FitBoundsViewport(24, 12, false, [][2]float64{{farZ - 10, tr.RestMM[6][1] - 20}, {tr.RestMM[idxN3][2] + 40, tr.RestMM[idxT2][1] + 20}})
+	cv := NewBrailleCanvas(24, 12)
+	drawProfileLive(cv, vp, tr, false, ColorCyan, 0)
+
+	lx, ly := vp.ToDot(farZ, tr.RestMM[6][1])
+	cellIdx := (ly/4)*cv.Cols + (lx / 2)
+	if cv.bits[cellIdx]&brailleBit[ly%4][lx%2] != 0 {
+		t.Fatalf("expected lateral landmark U5 dot to be excluded from live side profile")
 	}
 }

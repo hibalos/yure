@@ -2,7 +2,9 @@ package physics
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"strings"
 )
 
 // ArmSwingDeg is the full-scale left-right arm angle difference (degrees).
@@ -136,18 +138,40 @@ func splineSecondDerivative(y []float64, h float64) []float64 {
 	return s
 }
 
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// ValidateAxis normalizes axis to lowercase and ensures it is "x", "y", or "z".
+func ValidateAxis(axis string) (string, error) {
+	ax := strings.ToLower(strings.TrimSpace(axis))
+	switch ax {
+	case "x", "y", "z":
+		return ax, nil
+	default:
+		return "", fmt.Errorf("axis must be 'x', 'y', or 'z': %q", axis)
+	}
+}
+
 // SineDrive creates a 9-element drive vector with sinusoidal thorax acceleration along axis ("x","y","z").
 // Recall specific force f = gravity - thorax_acc, so thorax_acc = +A sin(wt) gives f = -A sin(wt).
-func SineDrive(axis string, ampMS2, freqHz, t float64) [9]float64 {
+func SineDrive(axis string, ampMS2, freqHz, t float64) ([9]float64, error) {
+	ax, err := ValidateAxis(axis)
+	if err != nil {
+		return [9]float64{}, err
+	}
+	if !isFinite(ampMS2) || !isFinite(freqHz) || !isFinite(t) {
+		return [9]float64{}, errors.New("sine drive requires finite amplitude, frequency, and time")
+	}
 	d := AtRest
 	a := ampMS2 * math.Sin(2.0*math.Pi*freqHz*t)
-	switch axis {
+	switch ax {
 	case "x":
 		d[0] -= a
+	case "y":
+		d[1] -= a
 	case "z":
 		d[2] -= a
-	default: // "y"
-		d[1] -= a
 	}
-	return d
+	return d, nil
 }

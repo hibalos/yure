@@ -3,9 +3,11 @@ package recipe
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/hibalos/yure/internal/physics"
@@ -33,10 +35,9 @@ func (e Experiment) viewSpec() render.ViewSpec {
 	}
 }
 
-// WriteTOML saves a human-readable, reproducible experiment.toml file.
-func (e Experiment) WriteTOML(path string) error {
+func (e Experiment) formatTOML() string {
 	spec := e.viewSpec()
-	content := fmt.Sprintf(`[experiment]
+	return fmt.Sprintf(`[experiment]
 name = %q
 created_at = %q
 natupy_commit = "1a670c3"
@@ -77,7 +78,51 @@ readout400 = %t
 		e.Parts.History,
 		e.Parts.Readout400,
 	)
-	return os.WriteFile(path, []byte(content), 0o600)
+}
+
+// WriteTOML saves a human-readable, reproducible experiment.toml file.
+func (e Experiment) WriteTOML(path string) error {
+	return os.WriteFile(path, []byte(e.formatTOML()), 0o600)
+}
+
+func openUniquePair(dir, base string) (tomlPath, mdPath string, tomlFile, mdFile *os.File, err error) {
+	for idx := range 1000 {
+		candidate := base
+		if idx > 0 {
+			candidate = fmt.Sprintf("%s_%d", base, idx)
+		}
+		tp := filepath.Clean(filepath.Join(dir, candidate+".toml"))
+		mp := filepath.Clean(filepath.Join(dir, candidate+".md"))
+		tf, err := os.OpenFile(tp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", "", nil, nil, err
+		}
+		mf, err := os.OpenFile(mp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			_ = tf.Close()
+			_ = os.Remove(tp)
+			continue
+		}
+		if err != nil {
+			_ = tf.Close()
+			_ = os.Remove(tp)
+			return "", "", nil, nil, err
+		}
+		return tp, mp, tf, mf, nil
+	}
+	return "", "", nil, nil, fmt.Errorf("could not allocate unique export filename for %q", base)
+}
+
+func writeAndClose(f *os.File, content string) error {
+	_, writeErr := f.WriteString(content)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
 }
 
 // ExportBundle writes both experiment.toml and a Markdown report with the monochrome ASCII figure.
@@ -85,12 +130,17 @@ func ExportBundle(dir string, exp Experiment, active, twin *physics.Trace, curso
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", "", err
 	}
-	stamp := time.Now().Format("20060102-150405")
+	stamp := strings.ReplaceAll(time.Now().Format("20060102-150405.000"), ".", "-")
 	base := fmt.Sprintf("%s_%s_%s_%s", stamp, physics.FormatVolume(exp.VolumeML), exp.Condition, exp.Motion)
-	tomlPath = filepath.Join(dir, base+".toml")
-	mdPath = filepath.Join(dir, base+".md")
+	tomlPath, mdPath, tomlFile, mdFile, err := openUniquePair(dir, base)
+	if err != nil {
+		return "", "", err
+	}
 
-	if err := exp.WriteTOML(tomlPath); err != nil {
+	if err := writeAndClose(tomlFile, exp.formatTOML()); err != nil {
+		_ = mdFile.Close()
+		_ = os.Remove(tomlPath)
+		_ = os.Remove(mdPath)
 		return "", "", err
 	}
 
@@ -128,7 +178,7 @@ func ExportBundle(dir string, exp Experiment, active, twin *physics.Trace, curso
 | Model | Upper [mm] | Lower [mm] | Peak-to-Peak [mm] | Asymmetry AI | 19-pt RMSE vs FEM |
 |---|---:|---:|---:|---:|---:|
 | Active (`+"`strap=%s`"+`) | %+.2f | %+.2f | %.2f | %+.3f | %s |
-| Linear Twin (no 1-way straps) | %+.2f | %+.2f | %.2f | %+.3f | %s |
+| Linear Twin (strap linearized) | %+.2f | %+.2f | %.2f | %+.3f | %s |
 
 ## 2D Figure Snapshot
 
@@ -143,7 +193,7 @@ func ExportBundle(dir string, exp Experiment, active, twin *physics.Trace, curso
 		fig,
 	)
 
-	if err := os.WriteFile(mdPath, []byte(md), 0o600); err != nil {
+	if err := writeAndClose(mdFile, md); err != nil {
 		return "", "", err
 	}
 	return tomlPath, mdPath, nil

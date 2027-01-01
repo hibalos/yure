@@ -24,7 +24,17 @@ func TestFallbackPlan(t *testing.T) {
 		{name: "default", query: "explain sway", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "sweep_bra_400_x", query: "400mL ブラの横揺れ共振をスイープして", wantAction: actionSweep, wantVol: 400, wantCond: physics.CondBra, wantAxis: "x"},
 		{name: "fold_sports_300", query: "300mL スポブラの非対称反転を確認", wantAction: actionFold, wantVol: 300, wantCond: physics.CondSports, wantAxis: "y"},
+		{name: "nfd_sports_300", query: "300mL スホ\u309aフ\u3099ラの非対称反転", wantAction: actionFold, wantVol: 300, wantCond: physics.CondSports, wantAxis: "y"},
 		{name: "bikini_534", query: "534.21 bikini run", wantAction: actionFig, wantVol: 534.21, wantCond: physics.CondBikini, wantAxis: "y"},
+		{name: "round_860", query: "860mL 走行", wantAction: actionFig, wantVol: 859.93, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "round_985", query: "985 mL 走行", wantAction: actionFig, wantVol: 984.55, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "round_744", query: "744mL 走行", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "round_743", query: "743mL 走行", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "round_635", query: "635mL 走行", wantAction: actionFig, wantVol: 635.07, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "round_534", query: "534mL 走行", wantAction: actionFig, wantVol: 534.21, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_percent_100", query: "100%の力で走る", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_year_2009", query: "Scurr 2009年の論文", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_hz_200", query: "200Hzの振動", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -32,6 +42,46 @@ func TestFallbackPlan(t *testing.T) {
 			got := FallbackPlan(tt.query)
 			if got.Action != tt.wantAction || got.VolumeML != tt.wantVol || got.Condition != tt.wantCond || got.Axis != tt.wantAxis {
 				t.Fatalf("FallbackPlan(%q) = %+v", tt.query, got)
+			}
+		})
+	}
+}
+
+func TestExperimentPlanValidate(t *testing.T) {
+	t.Parallel()
+	valid := ExperimentPlan{
+		Action:    actionFold,
+		VolumeML:  743.54,
+		Condition: physics.CondNone,
+		Motion:    string(physics.MotionRunFitted),
+		Axis:      "y",
+		AmpMS2:    20.0,
+		FreqHz:    2.7,
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("expected valid plan, got %v", err)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*ExperimentPlan)
+	}{
+		{name: "bad_action", mutate: func(p *ExperimentPlan) { p.Action = "bogus" }},
+		{name: "bad_volume", mutate: func(p *ExperimentPlan) { p.VolumeML = 450 }},
+		{name: "bad_cond", mutate: func(p *ExperimentPlan) { p.Condition = "corset" }},
+		{name: "bad_motion", mutate: func(p *ExperimentPlan) { p.Motion = "jump" }},
+		{name: "bad_axis", mutate: func(p *ExperimentPlan) { p.Axis = "w" }},
+		{name: "amp_low", mutate: func(p *ExperimentPlan) { p.AmpMS2 = 0 }},
+		{name: "amp_high", mutate: func(p *ExperimentPlan) { p.AmpMS2 = 60 }},
+		{name: "freq_low", mutate: func(p *ExperimentPlan) { p.FreqHz = 0.1 }},
+		{name: "freq_high", mutate: func(p *ExperimentPlan) { p.FreqHz = 15 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := valid
+			tc.mutate(&p)
+			if err := p.Validate(); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
 	}
@@ -46,10 +96,13 @@ func TestAskRequiresAdult(t *testing.T) {
 	}
 }
 
+const fallbackHeaderPrefix = "PLAN: FALLBACK (reason:"
+
 func TestAskOfflineFallback(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"Loading model"}}`))
 	}))
 	defer srv.Close()
 
@@ -58,7 +111,7 @@ func TestAskOfflineFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"FOLD (Half-Cycle Overlay)", "GROUNDED METRICS", "LOCAL RAG CONTEXT"} {
+	for _, want := range []string{fallbackHeaderPrefix, "503", "loading", "FOLD (Half-Cycle Overlay)", "GROUNDED METRICS", "LOCAL RAG CONTEXT"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected %q in offline answer:\n%s", want, out)
 		}
@@ -67,20 +120,44 @@ func TestAskOfflineFallback(t *testing.T) {
 
 func TestAskOnlineAndInvalidPlanFallback(t *testing.T) {
 	t.Parallel()
+	const profileHeader = "SIDE PROFILE (Z-Y projected, virtual chest wall)"
 	tests := []struct {
-		name     string
-		planJSON string
-		wantOut  string
+		name         string
+		planJSON     string
+		finishReason string
+		wantHeader   string
+		wantOut      string
 	}{
 		{
-			name:     "valid_fig_plan",
-			planJSON: `{"action":"fig","volume_ml":400,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`,
-			wantOut:  "SIDE PROFILE (Z-Y)",
+			name:       "valid_fig_plan",
+			planJSON:   `{"action":"fig","volume_ml":400,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`,
+			wantHeader: "PLAN: LLM",
+			wantOut:    profileHeader,
 		},
 		{
-			name:     "invalid_json_falls_back",
-			planJSON: `{not valid json`,
-			wantOut:  "SIDE PROFILE (Z-Y)",
+			name:       "strips_think_block",
+			planJSON:   `<think>internal reasoning</think>{"action":"fig","volume_ml":400,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`,
+			wantHeader: "PLAN: LLM",
+			wantOut:    profileHeader,
+		},
+		{
+			name:         "truncated_plan_falls_back",
+			planJSON:     `{"action":"fig","volume_ml":400,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`,
+			finishReason: "length",
+			wantHeader:   fallbackHeaderPrefix,
+			wantOut:      profileHeader,
+		},
+		{
+			name:       "invalid_json_falls_back",
+			planJSON:   `{not valid json`,
+			wantHeader: fallbackHeaderPrefix,
+			wantOut:    profileHeader,
+		},
+		{
+			name:       "invalid_plan_fields_falls_back",
+			planJSON:   `{"action":"fig","volume_ml":450,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`,
+			wantHeader: fallbackHeaderPrefix,
+			wantOut:    profileHeader,
 		},
 	}
 
@@ -88,19 +165,31 @@ func TestAskOnlineAndInvalidPlanFallback(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			callCount := 0
+			var captured []chatReq
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/health" {
 					w.WriteHeader(http.StatusOK)
 					return
 				}
+				var req chatReq
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				captured = append(captured, req)
+
 				callCount++
 				content := "grounded test explanation"
+				finish := "stop"
 				if callCount == 1 {
 					content = tt.planJSON
+					if tt.finishReason != "" {
+						finish = tt.finishReason
+					}
 				}
 				resp := map[string]any{
 					"choices": []map[string]any{
-						{"message": map[string]string{"content": content}},
+						{
+							"finish_reason": finish,
+							"message":       map[string]string{"content": content},
+						},
 					},
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -109,14 +198,29 @@ func TestAskOnlineAndInvalidPlanFallback(t *testing.T) {
 			defer srv.Close()
 
 			c := NewClient(srv.URL)
-			out, err := c.Ask(t.Context(), "400mL run", true, false)
+			out, err := c.Ask(t.Context(), "400mL スホ\u309aフ\u3099ラ run", true, false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, want := range []string{tt.wantOut, "yure AI (local llama-server)", "grounded test explanation"} {
+			for _, want := range []string{tt.wantHeader, tt.wantOut, "yure AI (local llama-server)", "grounded test explanation"} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("expected %q in online answer:\n%s", want, out)
 				}
+			}
+			if len(captured) < 2 {
+				t.Fatalf("expected 2 LLM requests, got %d", len(captured))
+			}
+			if captured[0].ChatTemplateKwargs["enable_thinking"] != false {
+				t.Fatalf("expected enable_thinking=false, got %#v", captured[0].ChatTemplateKwargs)
+			}
+			if len(captured[0].Stop) == 0 {
+				t.Fatalf("expected stop tokens on planner request")
+			}
+			if !strings.Contains(captured[0].Messages[1].Content, "スポブラ") {
+				t.Fatalf("expected NFC normalized user prompt, got %q", captured[0].Messages[1].Content)
+			}
+			if captured[1].MinP != 0.06 || captured[1].DryMultiplier != 0.8 {
+				t.Fatalf("unexpected explain sampling params: min_p=%g dry=%g", captured[1].MinP, captured[1].DryMultiplier)
 			}
 		})
 	}

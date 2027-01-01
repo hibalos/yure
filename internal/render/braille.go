@@ -292,8 +292,13 @@ func (vp Viewport) DrawAxes(cv *BrailleCanvas) {
 	}
 }
 
-// DrawTrajectory draws a 2D curve on the canvas, highlighting the cursor index if >= 0.
+// DrawTrajectory draws a 2D cyclic curve on the canvas, highlighting the cursor index if >= 0.
 func (vp Viewport) DrawTrajectory(cv *BrailleCanvas, pts [][2]float64, col ColorCode, cursor int) {
+	vp.DrawTrajectoryCycle(cv, pts, col, cursor, true)
+}
+
+// DrawTrajectoryCycle draws a 2D curve on the canvas, disabling wrap-around dimming when isCyclic is false.
+func (vp Viewport) DrawTrajectoryCycle(cv *BrailleCanvas, pts [][2]float64, col ColorCode, cursor int, isCyclic bool) {
 	if len(pts) == 0 {
 		return
 	}
@@ -303,8 +308,14 @@ func (vp Viewport) DrawTrajectory(cv *BrailleCanvas, pts [][2]float64, col Color
 		c := col
 		prio := uint8(3)
 		if cursor >= 0 {
-			age := (cursor - i + len(pts)) % len(pts)
-			if age > len(pts)/2 {
+			dim := false
+			if isCyclic {
+				age := (cursor - i + len(pts)) % len(pts)
+				dim = age > len(pts)/2
+			} else {
+				dim = i > cursor || cursor-i > len(pts)/2
+			}
+			if dim {
 				c = ColorDim
 				prio = 2
 			}
@@ -359,7 +370,7 @@ func Sparkline(vals []float64, width int, cursor int, useColor bool) string {
 
 var densityChars = []rune(" .:-=+*#%@")
 
-// TensionStrip renders a single strap tension timeline into width characters.
+// TensionStrip renders a single strap tension timeline into width characters using per-bin peak values.
 func TensionStrip(vals []float64, globalMax float64, width int, cursor int, useColor bool) string {
 	if len(vals) == 0 || width <= 0 {
 		return ""
@@ -370,8 +381,13 @@ func TensionStrip(vals []float64, globalMax float64, width int, cursor int, useC
 	curBin := cursorBin(cursor, len(vals), width)
 	var sb strings.Builder
 	for i := range width {
-		idx := i * len(vals) / width
-		norm := min(max(vals[idx]/globalMax, 0.0), 1.0)
+		start := i * len(vals) / width
+		end := min(len(vals), max(start+1, (i+1)*len(vals)/width))
+		binMax := vals[start]
+		for _, v := range vals[start+1 : end] {
+			binMax = max(binMax, v)
+		}
+		norm := min(max(binMax/globalMax, 0.0), 1.0)
 		ch := string(densityChars[quantizeLevel(norm, len(densityChars))])
 		switch {
 		case i == curBin:

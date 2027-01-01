@@ -99,9 +99,9 @@ func TestValidationParityAgainstResultsCSV(t *testing.T) {
 			t.Fatalf("missing RMSE for %v %s %s", row.vol, row.cond, row.preset)
 		}
 
-		if math.Abs(gotFEMRange-row.wantFEMRange) > 0.0011 ||
-			math.Abs(gotModRange-row.wantModRange) > 0.0011 ||
-			math.Abs(gotRMSE-row.wantRMSE) > 0.0011 {
+		if !(math.Abs(gotFEMRange-row.wantFEMRange) <= 0.0011) ||
+			!(math.Abs(gotModRange-row.wantModRange) <= 0.0011) ||
+			!(math.Abs(gotRMSE-row.wantRMSE) <= 0.0011) {
 			t.Errorf("%v %s %s (%s): got FEM=%.3f mod=%.3f rmse=%.3f; want FEM=%.3f mod=%.3f rmse=%.3f",
 				row.vol, row.cond, row.motionKind, row.role,
 				gotFEMRange, gotModRange, gotRMSE,
@@ -109,8 +109,8 @@ func TestValidationParityAgainstResultsCSV(t *testing.T) {
 		}
 		checked++
 	}
-	if checked < 40 {
-		t.Fatalf("expected >= 40 validation rows, checked %d", checked)
+	if checked != 52 {
+		t.Fatalf("expected exactly 52 validation rows, checked %d", checked)
 	}
 	t.Logf("verified all %d rows of NatuPy validation/results.csv within 0.0011 mm", checked)
 }
@@ -239,7 +239,10 @@ func TestSideMirroring(t *testing.T) {
 	if math.Abs(left.Rest[TipIndex][0]+right.Rest[TipIndex][0]) > 1e-12 {
 		t.Fatalf("expected mirrored rest X, got L=%g R=%g", left.Rest[TipIndex][0], right.Rest[TipIndex][0])
 	}
-	dr := SineDrive("x", 10.0, 2.5, 0.1)
+	dr, err := SineDrive("x", 10.0, 2.5, 0.1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	drMirrored := [9]float64{-dr[0], dr[1], dr[2], dr[3], -dr[4], -dr[5], dr[6], -dr[7], -dr[8]}
 	dL, err := left.Step(0.01, dr, 0.3)
 	if err != nil {

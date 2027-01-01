@@ -54,9 +54,22 @@ func TestExportBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	mdStr := string(mdBytes)
-	for _, want := range []string{"# yure Experiment Report — side-profile-check", "--view profile --plane side", "SIDE PROFILE (Z-Y)", "Linear Twin"} {
+	for _, want := range []string{"# yure Experiment Report — side-profile-check", "--view profile --plane side", "SIDE PROFILE (Z-Y projected, virtual chest wall)", "Linear Twin (strap linearized)"} {
 		if !strings.Contains(mdStr, want) {
 			t.Fatalf("missing %q in Markdown:\n%s", want, mdStr)
+		}
+	}
+
+	tomlPath2, mdPath2, err := ExportBundle(dir, exp, active, twin, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tomlPath2 == tomlPath || mdPath2 == mdPath {
+		t.Fatalf("expected unique paths on rapid consecutive export, got %q / %q", tomlPath2, mdPath2)
+	}
+	for _, p := range []string{tomlPath2, mdPath2} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected exported file %q to exist: %v", p, err)
 		}
 	}
 }

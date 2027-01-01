@@ -63,3 +63,63 @@ func TestRunSweepMap(t *testing.T) {
 		}
 	}
 }
+
+func TestFoldSingleCycleSymmetricSine(t *testing.T) {
+	t.Parallel()
+	const nCycle = 64
+	vals := make([]float64, 2*nCycle)
+	for i := range vals {
+		vals[i] = 10.0 * math.Sin(2.0*math.Pi*float64(i)/float64(nCycle)+0.7)
+	}
+	st := foldSingleCycle(vals, nCycle)
+	if st.meanGap > 1e-12 {
+		t.Fatalf("expected symmetric sine MeanGapMM ~= 0, got %g", st.meanGap)
+	}
+	if math.Abs(st.ai) > 1e-12 {
+		t.Fatalf("expected symmetric sine AI ~= 0, got %g", st.ai)
+	}
+
+	dcShifted := make([]float64, 2*nCycle)
+	for i := range dcShifted {
+		dcShifted[i] = 30.0 + 10.0*math.Sin(2.0*math.Pi*float64(i)/float64(nCycle)+1.2)
+	}
+	stDC := foldSingleCycle(dcShifted, nCycle)
+	if stDC.up[0] <= 29.0 || stDC.up[0] >= 31.0 {
+		t.Fatalf("expected DC-shifted upward fundamental crossing near 30, got %g", stDC.up[0])
+	}
+}
+
+func TestRunFoldAndSweepRejectInvalidInputs(t *testing.T) {
+	t.Parallel()
+	if _, err := RunFoldExperiment(400, CondNone, true, "bad", 20.0, 2.7); err == nil {
+		t.Fatal("expected error for invalid fold axis")
+	}
+
+	tooManyFreqs := make([]float64, 2001)
+	for i := range tooManyFreqs {
+		tooManyFreqs[i] = 2.0
+	}
+	tests := []struct {
+		name  string
+		axis  string
+		freqs []float64
+		amps  []float64
+	}{
+		{name: "bad_axis", axis: "w", freqs: []float64{2}, amps: []float64{5}},
+		{name: "empty_freqs", axis: "y", freqs: nil, amps: []float64{5}},
+		{name: "empty_amps", axis: "y", freqs: []float64{2}, amps: nil},
+		{name: "grid_too_large", axis: "y", freqs: tooManyFreqs, amps: []float64{1}},
+		{name: "freq_nan", axis: "y", freqs: []float64{math.NaN()}, amps: []float64{5}},
+		{name: "freq_low", axis: "y", freqs: []float64{0.1}, amps: []float64{5}},
+		{name: "amp_zero", axis: "y", freqs: []float64{2}, amps: []float64{0}},
+		{name: "amp_high", axis: "y", freqs: []float64{2}, amps: []float64{120}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := RunSweepMap(400, CondNone, true, tt.axis, tt.freqs, tt.amps); err == nil {
+				t.Fatalf("expected error for %s", tt.name)
+			}
+		})
+	}
+}

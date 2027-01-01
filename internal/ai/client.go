@@ -9,35 +9,61 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
-	"strconv"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
-	actionFig   = "fig"
-	actionFold  = "fold"
-	actionSweep = "sweep"
-	keyMode     = "mode"
+	actionFig       = "fig"
+	actionFold      = "fold"
+	actionSweep     = "sweep"
+	actionExplain   = "explain"
+	keyMode         = "mode"
+	maxRespBytes    = 1 << 20
+	healthTimeout   = 2 * time.Second
+	completeTimeout = 90 * time.Second
+	maxRAGRunes     = 700
+	planMinAmp      = 0.5
+	planMaxAmp      = 50.0
+	planMinFreq     = 0.5
+	planMaxFreq     = 12.0
 )
 
-// PlanGrammar is a GBNF grammar constraining tiny local models (e.g. edama micro)
-// to emit strictly valid yure experiment JSON with only legal discrete volumes & conditions.
+// PlanGrammar is a compact GBNF grammar constraining tiny local models (e.g. edama micro)
+// to emit a single-line valid yure experiment JSON without whitespace loops.
+// Optional leading newlines allow edama's post-</think> BPE newline boundary.
 const PlanGrammar = `
-root ::= "{" ws "\"action\"" ws ":" ws action "," ws "\"volume_ml\"" ws ":" ws volume "," ws "\"condition\"" ws ":" ws cond "," ws "\"motion\"" ws ":" ws motion "," ws "\"axis\"" ws ":" ws axis "," ws "\"amp_ms2\"" ws ":" ws number "," ws "\"freq_hz\"" ws ":" ws number ws "}"
+root ::= lead "{\"action\":" action ",\"volume_ml\":" volume ",\"condition\":" cond ",\"motion\":" motion ",\"axis\":" axis ",\"amp_ms2\":" ampnum ",\"freq_hz\":" freqnum "}"
+lead ::= ("\n" "\n"?)?
 action ::= "\"fig\"" | "\"fold\"" | "\"sweep\"" | "\"explain\""
 volume ::= "100" | "200" | "300" | "400" | "534.21" | "635.07" | "743.54" | "859.93" | "984.55"
 cond ::= "\"none\"" | "\"bra\"" | "\"bikini\"" | "\"sports\""
 motion ::= "\"run_fitted\"" | "\"run_unseen\"" | "\"dance\"" | "\"sine_y\""
 axis ::= "\"x\"" | "\"y\"" | "\"z\""
-number ::= [0-9]+ ("." [0-9]+)?
-ws ::= [ \t\n]*
+ampnum ::= "50" | ([1-4] [0-9] ("." [0-9])?) | ([1-9] ("." [0-9])?) | ("0." [5-9])
+freqnum ::= ("1" [0-2]) | ([1-9] ("." [0-9])?) | ("0." [5-9])
 `
+
+const plannerSystemPrompt = "yure の実験プランナーとして文法に従う JSON のみ出力してください。" +
+	"action: 比較・可視化・通常質問は fig、上下反転や非対称解析は fold、共振や周波数掃引は sweep、概念説明のみは explain。" +
+	"既定値: volume_ml=743.54, condition=none, motion=run_fitted, axis=y, amp_ms2=20, freq_hz=2.7。" +
+	"離散体積の丸め: 743/744mL->743.54, 860mL->859.93, 985mL->984.55, 635mL->635.07, 534mL->534.21。"
+
+var (
+	volNumRe        = regexp.MustCompile(`\d+(?:\.\d+)?`)
+	thinkBlockRe    = regexp.MustCompile(`(?s)<think>.*?</think>`)
+	thinkUnclosedRe = regexp.MustCompile(`(?s)<think>.*$`)
+	stopTokens      = []string{"<|im_end|>", "<|im_start|>"}
+)
 
 // ExperimentPlan is the structured tool-call output produced by the local LLM.
 type ExperimentPlan struct {
@@ -50,33 +76,83 @@ type ExperimentPlan struct {
 	FreqHz    float64 `json:"freq_hz"`
 }
 
+// Validate checks that every field in the plan matches supported yure parameters and ranges.
+func (p ExperimentPlan) Validate() error {
+	switch p.Action {
+	case actionFig, actionFold, actionSweep, actionExplain:
+	default:
+		return fmt.Errorf("invalid action %q", p.Action)
+	}
+	if _, err := physics.ValidateVolume(p.VolumeML); err != nil {
+		return err
+	}
+	if _, err := physics.NormalizeCondition(p.Condition); err != nil {
+		return err
+	}
+	if _, err := physics.ValidateMotionPreset(p.Motion); err != nil {
+		return err
+	}
+	if _, err := physics.ValidateAxis(p.Axis); err != nil {
+		return err
+	}
+	if math.IsNaN(p.AmpMS2) || math.IsInf(p.AmpMS2, 0) || p.AmpMS2 < planMinAmp || p.AmpMS2 > planMaxAmp {
+		return fmt.Errorf("amp_ms2 must be finite and in [%.1f, %.1f]: %g", planMinAmp, planMaxAmp, p.AmpMS2)
+	}
+	if math.IsNaN(p.FreqHz) || math.IsInf(p.FreqHz, 0) || p.FreqHz < planMinFreq || p.FreqHz > planMaxFreq {
+		return fmt.Errorf("freq_hz must be finite and in [%.1f, %.1f]: %g", planMinFreq, planMaxFreq, p.FreqHz)
+	}
+	return nil
+}
+
 // Client talks to a local llama-server instance (e.g. edama-petit micro GGUF).
 type Client struct {
-	BaseURL string
-	HTTP    *http.Client
+	BaseURL    string
+	HTTP       *http.Client
+	HealthHTTP *http.Client
 }
 
 // NewClient constructs a Client using baseURL, YURE_LLM_URL, or localhost:8080.
 func NewClient(baseURL string) *Client {
 	url := cmp.Or(baseURL, os.Getenv("YURE_LLM_URL"), "http://127.0.0.1:8080")
 	return &Client{
-		BaseURL: strings.TrimRight(url, "/"),
-		HTTP:    &http.Client{Timeout: 60 * time.Second},
+		BaseURL:    strings.TrimRight(url, "/"),
+		HTTP:       &http.Client{Timeout: completeTimeout},
+		HealthHTTP: &http.Client{Timeout: healthTimeout},
+	}
+}
+
+func (c *Client) healthStatus(ctx context.Context) (online bool, reason string) {
+	hc := c.HealthHTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: healthTimeout}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/health", nil)
+	if err != nil {
+		return false, fmt.Sprintf("health request failed: %v", err)
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return false, fmt.Sprintf("llama-server offline: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return true, ""
+	case http.StatusServiceUnavailable:
+		if strings.Contains(strings.ToLower(string(body)), "loading") {
+			return false, "llama-server loading model (HTTP 503)"
+		}
+		return false, "llama-server unavailable/loading (HTTP 503)"
+	default:
+		return false, fmt.Sprintf("llama-server HTTP %d", resp.StatusCode)
 	}
 }
 
 // Healthy reports whether the configured llama-server responds with HTTP 200 on /health.
 func (c *Client) Healthy(ctx context.Context) bool {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/health", nil)
-	if err != nil {
-		return false
-	}
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = resp.Body.Close() }()
-	return resp.StatusCode == http.StatusOK
+	online, _ := c.healthStatus(ctx)
+	return online
 }
 
 type chatMsg struct {
@@ -85,26 +161,53 @@ type chatMsg struct {
 }
 
 type chatReq struct {
-	Messages    []chatMsg `json:"messages"`
-	Temperature float64   `json:"temperature"`
-	MaxTokens   int       `json:"max_tokens"`
-	Grammar     string    `json:"grammar,omitempty"`
+	Messages           []chatMsg      `json:"messages"`
+	Temperature        float64        `json:"temperature"`
+	MaxTokens          int            `json:"max_tokens"`
+	Grammar            string         `json:"grammar,omitempty"`
+	Stop               []string       `json:"stop,omitempty"`
+	MinP               float64        `json:"min_p,omitempty"`
+	DryMultiplier      float64        `json:"dry_multiplier,omitempty"`
+	ChatTemplateKwargs map[string]any `json:"chat_template_kwargs,omitempty"`
 }
 
 type chatResp struct {
 	Choices []struct {
-		Message struct {
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
 			Content string `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
 }
 
-func (c *Client) complete(ctx context.Context, messages []chatMsg, temp float64, maxTok int, grammar string) (string, error) {
+type completeOpts struct {
+	temperature   float64
+	maxTokens     int
+	grammar       string
+	minP          float64
+	dryMultiplier float64
+}
+
+func stripThinkTags(s string) string {
+	s = thinkBlockRe.ReplaceAllString(s, "")
+	s = thinkUnclosedRe.ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
+}
+
+func (c *Client) complete(ctx context.Context, messages []chatMsg, opts completeOpts) (string, error) {
+	normMsgs := make([]chatMsg, len(messages))
+	for i, m := range messages {
+		normMsgs[i] = chatMsg{Role: m.Role, Content: norm.NFC.String(m.Content)}
+	}
 	body, err := json.Marshal(chatReq{
-		Messages:    messages,
-		Temperature: temp,
-		MaxTokens:   maxTok,
-		Grammar:     grammar,
+		Messages:           normMsgs,
+		Temperature:        opts.temperature,
+		MaxTokens:          opts.maxTokens,
+		Grammar:            opts.grammar,
+		Stop:               stopTokens,
+		MinP:               opts.minP,
+		DryMultiplier:      opts.dryMultiplier,
+		ChatTemplateKwargs: map[string]any{"enable_thinking": false},
 	})
 	if err != nil {
 		return "", err
@@ -119,9 +222,12 @@ func (c *Client) complete(ctx context.Context, messages []chatMsg, temp float64,
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if len(raw) > maxRespBytes {
+		return "", fmt.Errorf("llama-server response exceeded %d bytes", maxRespBytes)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("llama-server HTTP %d: %s", resp.StatusCode, string(raw))
@@ -133,7 +239,15 @@ func (c *Client) complete(ctx context.Context, messages []chatMsg, temp float64,
 	if len(parsed.Choices) == 0 {
 		return "", errors.New("llama-server returned no choices")
 	}
-	return strings.TrimSpace(parsed.Choices[0].Message.Content), nil
+	choice := parsed.Choices[0]
+	if choice.FinishReason == "length" {
+		return "", errors.New("llama-server response truncated (finish_reason=length)")
+	}
+	content := stripThinkTags(choice.Message.Content)
+	if content == "" {
+		return "", errors.New("llama-server returned empty content")
+	}
+	return content, nil
 }
 
 type keywordRule struct {
@@ -152,23 +266,107 @@ func matchRule(q string, rules []keywordRule, fallback string) string {
 	return fallback
 }
 
+func isASCIIAlphaNum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+}
+
+func isASCIIAlpha(r rune) bool {
+	return r >= 'a' && r <= 'z'
+}
+
+func hasVolumeUnitPrefix(afterTrim string) bool {
+	for _, unit := range []string{"ml", "cc"} {
+		if rest, ok := strings.CutPrefix(afterTrim, unit); ok {
+			if rest == "" {
+				return true
+			}
+			r, _ := utf8.DecodeRuneInString(rest)
+			if !isASCIIAlphaNum(r) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasDisallowedUnitSuffix(afterRaw, afterTrim string) bool {
+	if afterRaw != "" {
+		r, _ := utf8.DecodeRuneInString(afterRaw)
+		if isASCIIAlpha(r) || strings.ContainsRune("%年月日 時分秒回倍点本人°度円", r) && r != ' ' {
+			return true
+		}
+	}
+	for _, bad := range []string{"%", "hz", "fps", "mm", "cm", "m/s", "ms", "deg", "rad", "年", "秒", "回", "倍"} {
+		if strings.HasPrefix(afterTrim, bad) {
+			return true
+		}
+	}
+	return false
+}
+
+func snapDiscreteVolume(v float64) (float64, bool) {
+	bestVol := 0.0
+	bestDiff := 1.0 + 1e-9
+	matched := false
+	for _, allowed := range physics.VolumesML {
+		diff := math.Abs(v - allowed)
+		if diff <= 1.0 && diff < bestDiff {
+			bestDiff = diff
+			bestVol = allowed
+			matched = true
+		}
+	}
+	return bestVol, matched
+}
+
+func extractVolumeML(q string) (float64, bool) {
+	matches := volNumRe.FindAllStringIndex(q, -1)
+	bareCandidate := 0.0
+	hasBare := false
+
+	for _, loc := range matches {
+		start, end := loc[0], loc[1]
+		if start > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(q[:start])
+			if prev == '.' || isASCIIAlpha(prev) {
+				continue
+			}
+		}
+		var v float64
+		if _, err := fmt.Sscanf(q[start:end], "%f", &v); err != nil {
+			continue
+		}
+		vol, ok := snapDiscreteVolume(v)
+		if !ok {
+			continue
+		}
+		afterRaw := q[end:]
+		afterTrim := strings.TrimSpace(afterRaw)
+		if hasVolumeUnitPrefix(afterTrim) {
+			return vol, true
+		}
+		if !hasBare && !hasDisallowedUnitSuffix(afterRaw, afterTrim) {
+			bareCandidate = vol
+			hasBare = true
+		}
+	}
+	return bareCandidate, hasBare
+}
+
 // FallbackPlan heuristically maps a query to a valid experiment plan when llama-server is offline.
 func FallbackPlan(query string) ExperimentPlan {
-	q := strings.ToLower(query)
+	q := strings.ToLower(norm.NFC.String(query))
 	plan := ExperimentPlan{
 		Action:    actionFig,
-		VolumeML:  743.54,
+		VolumeML:  physics.ReferenceVolumeML,
 		Condition: physics.CondNone,
 		Motion:    string(physics.MotionRunFitted),
 		Axis:      "y",
 		AmpMS2:    20.0,
 		FreqHz:    2.7,
 	}
-	for _, v := range physics.VolumesML {
-		if strings.Contains(q, physics.FormatVolume(v)) || strings.Contains(q, strconv.Itoa(int(v))) {
-			plan.VolumeML = v
-			break
-		}
+	if vol, ok := extractVolumeML(q); ok {
+		plan.VolumeML = vol
 	}
 	plan.Condition = matchRule(q, []keywordRule{
 		{terms: []string{"スポ", "sport"}, value: physics.CondSports},
@@ -185,38 +383,60 @@ func FallbackPlan(query string) ExperimentPlan {
 	return plan
 }
 
+type planResolution struct {
+	plan           ExperimentPlan
+	fromLLM        bool
+	fallbackReason string
+}
+
+func formatPlanHeader(res planResolution) string {
+	p := res.plan
+	summary := fmt.Sprintf("action=%s volume=%s mL condition=%s motion=%s axis=%s amp=%.1f m/s² freq=%.2f Hz",
+		p.Action, physics.FormatVolume(p.VolumeML), p.Condition, p.Motion, p.Axis, p.AmpMS2, p.FreqHz)
+	if res.fromLLM {
+		return "PLAN: LLM  |  " + summary + "\n"
+	}
+	return fmt.Sprintf("PLAN: FALLBACK (reason: %s)  |  %s\n", res.fallbackReason, summary)
+}
+
 // Ask orchestrates: (1) GBNF-constrained plan -> (2) real Go physics execution -> (3) RAG + grounded explanation.
 func (c *Client) Ask(ctx context.Context, query string, adult bool, useColor bool) (string, error) {
 	if !adult {
 		return "", physics.ErrNotAdult
 	}
-	online := c.Healthy(ctx)
-	plan := c.resolvePlan(ctx, query, online)
+	online, healthReason := c.healthStatus(ctx)
+	res := c.resolvePlan(ctx, query, online, healthReason)
 
-	visual, metricsJSON, err := executePlan(plan, useColor)
+	visual, metricsJSON, err := executePlan(res.plan, useColor)
 	if err != nil {
 		return "", err
 	}
 	chunks := RetrieveTopK(query, 2)
-	return c.formatAnswer(ctx, query, visual, metricsJSON, chunks, online), nil
+	header := formatPlanHeader(res)
+	return header + c.formatAnswer(ctx, query, visual, metricsJSON, chunks, online), nil
 }
 
-func (c *Client) resolvePlan(ctx context.Context, query string, online bool) ExperimentPlan {
+func (c *Client) resolvePlan(ctx context.Context, query string, online bool, healthReason string) planResolution {
 	if !online {
-		return FallbackPlan(query)
+		return planResolution{plan: FallbackPlan(query), fallbackReason: healthReason}
 	}
 	raw, err := c.complete(ctx, []chatMsg{
-		{Role: "system", Content: "You are yure's biomechanics experiment planner. Output ONLY valid JSON matching the grammar."},
+		{Role: "system", Content: plannerSystemPrompt},
 		{Role: "user", Content: query},
-	}, 0.1, 160, PlanGrammar)
+	}, completeOpts{temperature: 0.1, maxTokens: 160, grammar: PlanGrammar})
 	if err != nil {
-		return FallbackPlan(query)
+		return planResolution{plan: FallbackPlan(query), fallbackReason: fmt.Sprintf("planner error: %v", err)}
 	}
 	var plan ExperimentPlan
 	if err := json.Unmarshal([]byte(raw), &plan); err != nil {
-		return FallbackPlan(query)
+		return planResolution{plan: FallbackPlan(query), fallbackReason: fmt.Sprintf("invalid planner JSON: %v", err)}
 	}
-	return plan
+	if err := plan.Validate(); err != nil {
+		return planResolution{plan: FallbackPlan(query), fallbackReason: fmt.Sprintf("invalid planner output: %v", err)}
+	}
+	plan.Condition, _ = physics.NormalizeCondition(plan.Condition)
+	plan.Axis, _ = physics.ValidateAxis(plan.Axis)
+	return planResolution{plan: plan, fromLLM: true}
 }
 
 func executePlan(plan ExperimentPlan, useColor bool) (visual, metricsJSON string, err error) {
@@ -290,9 +510,23 @@ func executePlan(plan ExperimentPlan, useColor bool) (visual, metricsJSON string
 			m["natupy_rmse_mm"] = aRMSE
 			m["linear_rmse_mm"] = tRMSE
 		}
+		if act.FEMQuality != "" {
+			m["fem_quality"] = act.FEMQuality
+		}
+		if act.ValidationRole != "" {
+			m["validation_role"] = act.ValidationRole
+		}
 		b, err := json.Marshal(m)
 		return visual, string(b), err
 	}
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
 }
 
 func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON string, chunks []Chunk, online bool) string {
@@ -300,6 +534,7 @@ func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON st
 	for _, ch := range chunks {
 		fmt.Fprintf(&kb, "[%s]\n%s\n\n", ch.Title, ch.Body)
 	}
+	kbText := truncateRunes(strings.TrimSpace(kb.String()), maxRAGRunes)
 
 	var out strings.Builder
 	out.WriteString(visual + "\n")
@@ -308,22 +543,26 @@ func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON st
 
 	if !online {
 		out.WriteString("─── LOCAL RAG CONTEXT (llama-server offline at " + c.BaseURL + ") ──────────\n")
-		for _, ch := range chunks {
-			fmt.Fprintf(&out, "• %s\n", ch.Title)
+		if len(chunks) == 0 {
+			out.WriteString("• (no matching knowledge chunks)\n")
+		} else {
+			for _, ch := range chunks {
+				fmt.Fprintf(&out, "• %s\n", ch.Title)
+			}
 		}
 		out.WriteString("\nローカル国産モデル（edama等）を繋ぐには別ターミナルで次を起動してください:\n")
 		out.WriteString("  llama-server -m /path/to/edama-petit-mobile-m29-bal-v2.gguf --port 8080\n")
 		return out.String()
 	}
 
-	sysPrompt := "あなたは yure に組み込まれた OpenOPPAI・生体力学専門の科学助手です。" +
-		"必ず与えられた GROUNDED METRICS の実測値と EVIDENCE LEVEL (FEM / MODEL / DOUBTFUL) に忠実に日本語で簡潔に解説してください。" +
-		"FEM シミュレーション結果と人体実測を混同せず、最後に次に試すと面白い実験を1つ提案してください。"
-	userPrompt := fmt.Sprintf("質問: %s\n\nGROUNDED METRICS:\n%s\n\nREFERENCE KNOWLEDGE:\n%s", query, metricsJSON, kb.String())
+	sysPrompt := "あなたは yure の生体力学・OpenOPPAI専門助手です。" +
+		"GROUNDED METRICS の数値と EVIDENCE (FEM/MODEL/DOUBTFUL) に忠実に、日本語で3〜5文で簡潔に解説してください。" +
+		"FEM結果と人体実測は混同しないでください。"
+	userPrompt := fmt.Sprintf("質問: %s\nMETRICS: %s\n知識:\n%s", query, metricsJSON, kbText)
 	ans, err := c.complete(ctx, []chatMsg{
 		{Role: "system", Content: sysPrompt},
 		{Role: "user", Content: userPrompt},
-	}, 0.3, 450, "")
+	}, completeOpts{temperature: 0.3, maxTokens: 220, minP: 0.06, dryMultiplier: 0.8})
 	if err != nil {
 		fmt.Fprintf(&out, "[LLM error: %v]\n", err)
 		return out.String()

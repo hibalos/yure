@@ -11,6 +11,8 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 )
 
 // MotionPreset identifies one of the embedded validation or experiment motions.
@@ -26,6 +28,89 @@ const (
 	// MotionSineY is a steady-state vertical sinusoidal excitation experiment.
 	MotionSineY MotionPreset = "sine_y"
 )
+
+const (
+	minSineFreqHz    = 0.2
+	maxSineFreqHz    = 20.0
+	maxSineAmpMS2    = 100.0
+	minStepsPerCycle = 16
+	maxStepsPerCycle = 4096
+	maxSineSteps     = 200_000
+	femQualityOK     = "ok"
+	femQualityDoubt  = "doubtful"
+)
+
+// ValidateMotionPreset validates that s is one of the supported motion presets.
+func ValidateMotionPreset(s string) (MotionPreset, error) {
+	switch MotionPreset(s) {
+	case MotionRunFitted, MotionRunUnseen, MotionDance, MotionSineY:
+		return MotionPreset(s), nil
+	default:
+		return "", fmt.Errorf("motion preset must be one of [run_fitted run_unseen dance sine_y]: %q", s)
+	}
+}
+
+type validationKey struct {
+	vol    string
+	cond   string
+	motion MotionPreset
+}
+
+// ValidationMeta describes the bundled NatuPy FEM validation metadata for a case.
+type ValidationMeta struct {
+	FEMQuality string // "", "ok", "doubtful"
+	Role       string // "", "fitted", "unseen", "development"
+}
+
+var loadValidationTable = sync.OnceValue(buildValidationTable)
+
+func buildValidationTable() map[validationKey]ValidationMeta {
+	raw, err := readGzipAsset("assets/validation/results.csv.gz")
+	if err != nil {
+		return map[validationKey]ValidationMeta{}
+	}
+	rows, err := csv.NewReader(bytes.NewReader(raw)).ReadAll()
+	if err != nil || len(rows) < 2 {
+		return map[validationKey]ValidationMeta{}
+	}
+	table := make(map[validationKey]ValidationMeta, len(rows)-1)
+	for _, row := range rows[1:] {
+		if len(row) < 8 {
+			continue
+		}
+		volStr := strings.TrimSpace(row[0])
+		cond := strings.TrimSpace(row[1])
+		kind := strings.TrimSpace(row[2])
+		role := strings.TrimSpace(row[3])
+		qual := strings.TrimSpace(row[7])
+		var preset MotionPreset
+		switch {
+		case kind == "run" && role == "fitted":
+			preset = MotionRunFitted
+		case kind == "run" && role == "unseen":
+			preset = MotionRunUnseen
+		case kind == "dance":
+			preset = MotionDance
+		default:
+			continue
+		}
+		table[validationKey{vol: volStr, cond: cond, motion: preset}] = ValidationMeta{
+			FEMQuality: qual,
+			Role:       role,
+		}
+	}
+	return table
+}
+
+// LookupValidationMeta returns the bundled results.csv metadata for a left-side validation case.
+func LookupValidationMeta(vol float64, cond string, motion MotionPreset) (ValidationMeta, bool) {
+	meta, ok := loadValidationTable()[validationKey{
+		vol:    FormatVolume(vol),
+		cond:   cond,
+		motion: motion,
+	}]
+	return meta, ok
+}
 
 // RunPeriods maps cyclic running presets to their cycle durations (seconds).
 var RunPeriods = map[MotionPreset]float64{
@@ -49,15 +134,18 @@ type FrameData struct {
 
 // Trace holds a complete simulated trajectory, rest geometry, and optional FEM reference.
 type Trace struct {
-	VolumeML  float64
-	Condition string
-	Motion    MotionPreset
-	Parts     PartsConfig
-	Evidence  EvidenceLevel
-	DT        float64
-	RestMM    [NumPoints]Vec3
-	Frames    []FrameData
-	FEMMM     [][NumPoints]Vec3 // nil if no FEM reference is available for this combo
+	VolumeML       float64
+	Condition      string
+	Motion         MotionPreset
+	Side           string
+	Parts          PartsConfig
+	Evidence       EvidenceLevel
+	FEMQuality     string
+	ValidationRole string
+	DT             float64
+	RestMM         [NumPoints]Vec3
+	Frames         []FrameData
+	FEMMM          [][NumPoints]Vec3 // nil if no FEM reference is available for this combo
 }
 
 // SurfaceMM returns the absolute 19-point coordinates (mm) for the simulated frame at frameIdx.
@@ -206,31 +294,21 @@ func (tr *Trace) TopActiveStraps(limit int) ([]int, [NumStraps]float64) {
 
 // ClassifyEvidence determines whether the combo has verified FEM data, doubtful FEM, or model-only prediction.
 func ClassifyEvidence(vol float64, cond string, motion MotionPreset, softness, damping float64, parts PartsConfig) EvidenceLevel {
-	if softness != 1.0 || damping != 1.0 || parts != DefaultParts() {
+	meta, ok := LookupValidationMeta(vol, cond, motion)
+	if !ok {
 		return EvidenceModel
 	}
-	switch motion {
-	case MotionRunFitted, MotionRunUnseen:
-		if cond == CondSports {
-			return EvidenceDoubtful
+	modified := softness != 1.0 || damping != 1.0 || parts != DefaultParts()
+	if meta.FEMQuality == femQualityDoubt {
+		if modified {
+			return EvidenceDoubtfulModel
 		}
-		if vol == 743.54 && motion == MotionRunUnseen && (cond == CondNone || cond == CondBikini) {
-			return EvidenceDoubtful
-		}
-		if vol == 400.0 || vol == 743.54 {
-			return EvidenceFEM
-		}
-		return EvidenceModel
-	case MotionDance:
-		if _, err := LoadFEMDance(vol, cond); err == nil {
-			return EvidenceFEM
-		}
-		return EvidenceModel
-	case MotionSineY:
-		return EvidenceModel
-	default:
+		return EvidenceDoubtful
+	}
+	if modified {
 		return EvidenceModel
 	}
+	return EvidenceFEM
 }
 
 func readCSVFloats(assetPath string) ([][]float64, error) {
@@ -350,13 +428,22 @@ func SimulatePreset(opts Options, motion MotionPreset) (*Trace, error) {
 	if err != nil {
 		return nil, err
 	}
-	ev := ClassifyEvidence(m.VolumeML, m.Condition, motion, m.Softness, m.Damping, m.Parts)
+	motion, err = ValidateMotionPreset(string(motion))
+	if err != nil {
+		return nil, err
+	}
+	ev := EvidenceModel
+	var meta ValidationMeta
+	if m.Side != "R" {
+		meta, _ = LookupValidationMeta(m.VolumeML, m.Condition, motion)
+		ev = ClassifyEvidence(m.VolumeML, m.Condition, motion, m.Softness, m.Damping, m.Parts)
+	}
 
 	switch motion {
 	case MotionRunFitted, MotionRunUnseen:
-		return simulateRun(m, motion, ev)
+		return simulateRun(m, motion, ev, meta)
 	case MotionDance:
-		return simulateDance(m, ev)
+		return simulateDance(m, ev, meta)
 	case MotionSineY:
 		return SimulateSine(opts, "y", 20.0, 2.7, 120.0, 4, 2)
 	default:
@@ -364,7 +451,7 @@ func SimulatePreset(opts Options, motion MotionPreset) (*Trace, error) {
 	}
 }
 
-func simulateRun(m *SwayModel, motion MotionPreset, ev EvidenceLevel) (*Trace, error) {
+func simulateRun(m *SwayModel, motion MotionPreset, ev EvidenceLevel, meta ValidationMeta) (*Trace, error) {
 	rows, err := readCSVFloats("assets/validation/" + string(motion) + ".csv.gz")
 	if err != nil {
 		return nil, err
@@ -397,21 +484,27 @@ func simulateRun(m *SwayModel, motion MotionPreset, ev EvidenceLevel) (*Trace, e
 	}
 	last := all[len(all)-n:]
 	fillTipVelocity(last, dt)
-	fem, _ := LoadFEMRun(m.VolumeML, m.Condition, motion)
+	var fem [][NumPoints]Vec3
+	if m.Side != "R" {
+		fem, _ = LoadFEMRun(m.VolumeML, m.Condition, motion)
+	}
 	return &Trace{
-		VolumeML:  m.VolumeML,
-		Condition: m.Condition,
-		Motion:    motion,
-		Parts:     m.Parts,
-		Evidence:  ev,
-		DT:        dt,
-		RestMM:    restMillimeters(m),
-		Frames:    last,
-		FEMMM:     fem,
+		VolumeML:       m.VolumeML,
+		Condition:      m.Condition,
+		Motion:         motion,
+		Side:           m.Side,
+		Parts:          m.Parts,
+		Evidence:       ev,
+		FEMQuality:     meta.FEMQuality,
+		ValidationRole: meta.Role,
+		DT:             dt,
+		RestMM:         restMillimeters(m),
+		Frames:         last,
+		FEMMM:          fem,
 	}, nil
 }
 
-func simulateDance(m *SwayModel, ev EvidenceLevel) (*Trace, error) {
+func simulateDance(m *SwayModel, ev EvidenceLevel, meta ValidationMeta) (*Trace, error) {
 	rows, err := readCSVFloats("assets/validation/dance.csv.gz")
 	if err != nil {
 		return nil, err
@@ -440,32 +533,81 @@ func simulateDance(m *SwayModel, ev EvidenceLevel) (*Trace, error) {
 		}
 	}
 	fillTipVelocity(scored, dt)
-	fem, _ := LoadFEMDance(m.VolumeML, m.Condition)
+	var fem [][NumPoints]Vec3
+	if m.Side != "R" {
+		fem, _ = LoadFEMDance(m.VolumeML, m.Condition)
+	}
 	return &Trace{
-		VolumeML:  m.VolumeML,
-		Condition: m.Condition,
-		Motion:    MotionDance,
-		Parts:     m.Parts,
-		Evidence:  ev,
-		DT:        dt,
-		RestMM:    restMillimeters(m),
-		Frames:    scored,
-		FEMMM:     fem,
+		VolumeML:       m.VolumeML,
+		Condition:      m.Condition,
+		Motion:         MotionDance,
+		Side:           m.Side,
+		Parts:          m.Parts,
+		Evidence:       ev,
+		FEMQuality:     meta.FEMQuality,
+		ValidationRole: meta.Role,
+		DT:             dt,
+		RestMM:         restMillimeters(m),
+		Frames:         scored,
+		FEMMM:          fem,
 	}, nil
 }
 
-// SimulateSine runs a steady-state sinusoidal excitation experiment at high internal physics rate (e.g. 120Hz).
+func computeStepsPerCycle(sampleHz, freqHz float64) (int, error) {
+	if !isFinite(sampleHz) {
+		return 0, fmt.Errorf("sampleHz must be finite: %g", sampleHz)
+	}
+	rate := sampleHz
+	if rate <= 0 {
+		rate = 120.0
+	}
+	rawSteps := rate / freqHz
+	switch {
+	case rawSteps >= maxStepsPerCycle:
+		return maxStepsPerCycle, nil
+	case rawSteps <= minStepsPerCycle:
+		return minStepsPerCycle, nil
+	default:
+		steps := 2 * int(math.Round(rawSteps/2.0))
+		return min(maxStepsPerCycle, max(minStepsPerCycle, steps)), nil
+	}
+}
+
+func validateSineParams(axis string, ampMS2, freqHz, sampleHz float64, warmupCycles, recordCycles int) (ax string, stepsPerCycle int, err error) {
+	ax, err = ValidateAxis(axis)
+	if err != nil {
+		return "", 0, err
+	}
+	if !isFinite(freqHz) || freqHz < minSineFreqHz || freqHz > maxSineFreqHz {
+		return "", 0, fmt.Errorf("freqHz must be finite and in [%.1f, %.1f]: %g", minSineFreqHz, maxSineFreqHz, freqHz)
+	}
+	if !isFinite(ampMS2) || ampMS2 <= 0 || ampMS2 > maxSineAmpMS2 {
+		return "", 0, fmt.Errorf("ampMS2 must be finite and in (0, %.1f]: %g", maxSineAmpMS2, ampMS2)
+	}
+	if warmupCycles < 0 || recordCycles < 1 {
+		return "", 0, fmt.Errorf("invalid cycle counts: warmup=%d record=%d", warmupCycles, recordCycles)
+	}
+	stepsPerCycle, err = computeStepsPerCycle(sampleHz, freqHz)
+	if err != nil {
+		return "", 0, err
+	}
+	if warmupCycles > maxSineSteps || recordCycles > maxSineSteps || warmupCycles+recordCycles > maxSineSteps/stepsPerCycle {
+		return "", 0, fmt.Errorf("simulation exceeds maximum %d steps", maxSineSteps)
+	}
+	return ax, stepsPerCycle, nil
+}
+
+// SimulateSine runs a steady-state sinusoidal excitation experiment with cycle-synchronized even sampling.
 func SimulateSine(opts Options, axis string, ampMS2, freqHz, sampleHz float64, warmupCycles, recordCycles int) (*Trace, error) {
+	ax, stepsPerCycle, err := validateSineParams(axis, ampMS2, freqHz, sampleHz, warmupCycles, recordCycles)
+	if err != nil {
+		return nil, err
+	}
 	m, err := NewSwayModel(opts)
 	if err != nil {
 		return nil, err
 	}
-	if sampleHz <= 0 {
-		sampleHz = 120.0
-	}
-	dt := 1.0 / sampleHz
-	period := 1.0 / freqHz
-	stepsPerCycle := max(8, int(math.Round(period*sampleHz)))
+	dt := 1.0 / (freqHz * float64(stepsPerCycle))
 	totalSteps := (warmupCycles + recordCycles) * stepsPerCycle
 	recordStart := warmupCycles * stepsPerCycle
 
@@ -474,7 +616,10 @@ func SimulateSine(opts Options, axis string, ampMS2, freqHz, sampleHz float64, w
 		t := float64(i) * dt
 		ramp := min(1.0, float64(i)/float64(stepsPerCycle))
 		ramp = ramp * ramp * (3.0 - 2.0*ramp)
-		dr := SineDrive(axis, ampMS2*ramp, freqHz, t)
+		dr, err := SineDrive(ax, ampMS2*ramp, freqHz, t)
+		if err != nil {
+			return nil, err
+		}
 		disp, err := m.Step(dt, dr, 0.0)
 		if err != nil {
 			return nil, err
@@ -495,6 +640,7 @@ func SimulateSine(opts Options, axis string, ampMS2, freqHz, sampleHz float64, w
 		VolumeML:  m.VolumeML,
 		Condition: m.Condition,
 		Motion:    MotionSineY,
+		Side:      m.Side,
 		Parts:     m.Parts,
 		Evidence:  EvidenceModel,
 		DT:        dt,
