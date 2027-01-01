@@ -99,6 +99,7 @@ func TestRunSubcommands(t *testing.T) {
 		{name: "doctor_error_exit", args: []string{cmdDoctor, badCSVPath}, wantOut: "[ERROR]", wantErr: true},
 		{name: "doctor_help", args: []string{cmdDoctor, "--help"}, wantStderr: "Usage: yure doctor"},
 		{name: "ask_flag_after_positional", args: []string{"ask", "400mL ストラップ", flagAdult, "--llm-url", "http://127.0.0.1:1"}, wantOut: "PLAN: FALLBACK"},
+		{name: "dataset_missing_adult", args: []string{"dataset"}, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -116,5 +117,26 @@ func TestRunSubcommands(t *testing.T) {
 				t.Fatalf("run(%v) stderr missing %q:\n%s", tt.args, tt.wantStderr, stderr.String())
 			}
 		})
+	}
+}
+
+func TestRunDatasetWritesFiles(t *testing.T) {
+	t.Parallel()
+	outDir := filepath.Join(t.TempDir(), "data")
+	var stdout, stderr bytes.Buffer
+	if err := run(t.Context(), []string{"dataset", "--adult", "-o", outDir, "--seed", "42"}, &stdout, &stderr, false); err != nil {
+		t.Fatalf("run dataset failed: %v (stderr=%s)", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Generated ") {
+		t.Fatalf("unexpected dataset stdout: %s", stdout.String())
+	}
+	for _, name := range []string{"train.jsonl", "eval.jsonl", "blind_test.jsonl", "manifest.json"} {
+		info, err := os.Stat(filepath.Join(outDir, name))
+		if err != nil {
+			t.Fatalf("missing generated file %s: %v", name, err)
+		}
+		if info.Size() == 0 {
+			t.Fatalf("generated file %s is empty", name)
+		}
 	}
 }

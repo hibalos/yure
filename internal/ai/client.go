@@ -59,10 +59,16 @@ ampnum ::= "50" | ([1-4] [0-9] ("." [0-9])?) | ([1-9] ("." [0-9])?) | ("0." [5-9
 freqnum ::= ("1" [0-2]) | ([1-9] ("." [0-9])?) | ("0." [5-9])
 `
 
-const plannerSystemPrompt = "yure の実験プランナーとして文法に従う JSON のみ出力してください。" +
+// PlannerSystemPrompt is the system prompt used for yure ask experiment planning.
+const PlannerSystemPrompt = "yure の実験プランナーとして文法に従う JSON のみ出力してください。" +
 	"action: 比較・可視化・通常質問は fig、上下反転や非対称解析は fold、共振や周波数掃引は sweep、概念説明のみは explain。" +
 	"既定値: volume_ml=743.54, condition=none, motion=run_fitted, axis=y, amp_ms2=20, freq_hz=2.7。" +
 	"離散体積の丸め: 743/744mL->743.54, 860mL->859.93, 985mL->984.55, 635mL->635.07, 534mL->534.21。"
+
+// AskExplainSystemPrompt is the system prompt used for grounded yure ask explanations.
+const AskExplainSystemPrompt = "あなたは yure の生体力学・OpenOPPAI専門助手です。" +
+	"GROUNDED METRICS の数値と EVIDENCE (FEM/MODEL/DOUBTFUL) に忠実に、日本語で3〜5文で簡潔に解説してください。" +
+	"FEM結果と人体実測は混同しないでください。"
 
 var (
 	volNumRe        = regexp.MustCompile(`\d+(?:\.\d+)?`)
@@ -427,7 +433,7 @@ func (c *Client) resolvePlan(ctx context.Context, query string, online bool, hea
 		return planResolution{plan: FallbackPlan(query), fallbackReason: healthReason}
 	}
 	raw, err := c.complete(ctx, []chatMsg{
-		{Role: roleSystem, Content: plannerSystemPrompt},
+		{Role: roleSystem, Content: PlannerSystemPrompt},
 		{Role: roleUser, Content: query},
 	}, completeOpts{temperature: 0.1, maxTokens: 160, grammar: PlanGrammar})
 	if err != nil {
@@ -445,6 +451,72 @@ func (c *Client) resolvePlan(ctx context.Context, query string, online bool, hea
 	return planResolution{plan: plan, fromLLM: true}
 }
 
+// DefaultSweepFreqs returns the default frequency grid (Hz) used by yure ask sweeps.
+func DefaultSweepFreqs() []float64 {
+	return []float64{1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 3.75, 4.0, 4.25, 4.5, 4.75, 5.0, 5.5}
+}
+
+// DefaultSweepAmps returns the default acceleration amplitudes (m/s^2) used by yure ask sweeps.
+func DefaultSweepAmps() []float64 {
+	return []float64{1, 5, 10, 20}
+}
+
+// BuildFoldMetricsJSON encodes the GROUNDED METRICS JSON for a fold experiment.
+func BuildFoldMetricsJSON(res *physics.FoldResult) (string, error) {
+	b, err := json.Marshal(map[string]any{
+		keyMode: actionFold, keyEvidence: physics.EvidenceModel, keyVolumeML: res.VolumeML, keyCondition: res.Condition,
+		"axis": res.Axis, "freq_hz": res.FreqHz, "amp_ms2": res.AmpMS2,
+		"natupy_upper_mm": res.MaxUpMM, "natupy_lower_mm": -res.MaxDownMM, "natupy_ai": res.AI,
+		"linear_upper_mm": res.LinearUpMM, "linear_lower_mm": -res.LinearDown, "linear_ai": res.LinearAI,
+	})
+	return string(b), err
+}
+
+// BuildSweepMetricsJSON encodes the GROUNDED METRICS JSON for a sweep resonance map.
+func BuildSweepMetricsJSON(sm *physics.SweepMap) (string, error) {
+	peaks := make([]map[string]any, len(sm.Amps))
+	for i, a := range sm.Amps {
+		cell := sm.Grid[i][sm.RidgeIdx[i]]
+		peaks[i] = map[string]any{"amp_ms2": a, "peak_freq_hz": cell.FreqHz, "gain": cell.Gain, "ai": cell.AI}
+	}
+	b, err := json.Marshal(map[string]any{
+		keyMode: actionSweep, keyEvidence: physics.EvidenceModel, keyVolumeML: sm.VolumeML, keyCondition: sm.Condition,
+		"axis": sm.Axis, "peaks": peaks,
+	})
+	return string(b), err
+}
+
+// BuildFigMetricsJSON encodes the GROUNDED METRICS JSON for an active vs linear-twin simulation pair.
+func BuildFigMetricsJSON(act, tw *physics.Trace) (string, error) {
+	aMax, aMin, _ := act.TipRangeMM()
+	tMax, tMin, _ := tw.TipRangeMM()
+	aRMSE, hasFEM := act.RMSE19MM()
+	tRMSE, _ := tw.RMSE19MM()
+	topS, _ := act.TopActiveStraps(3)
+	strapNames := make([]string, len(topS))
+	for i, idx := range topS {
+		strapNames[i] = fmt.Sprintf("S%02d", idx+1)
+	}
+	m := map[string]any{
+		keyMode: actionFig, keyEvidence: act.Evidence, keyVolumeML: act.VolumeML, keyCondition: act.Condition, "motion": act.Motion,
+		"natupy_n3_y_mm": [2]float64{aMax, aMin}, "natupy_ai": physics.AsymmetryIndex(aMax, aMin),
+		"linear_n3_y_mm": [2]float64{tMax, tMin}, "linear_ai": physics.AsymmetryIndex(tMax, tMin),
+		"top_straps": strapNames,
+	}
+	if hasFEM {
+		m["natupy_rmse_mm"] = aRMSE
+		m["linear_rmse_mm"] = tRMSE
+	}
+	if act.FEMQuality != "" {
+		m["fem_quality"] = act.FEMQuality
+	}
+	if act.ValidationRole != "" {
+		m["validation_role"] = act.ValidationRole
+	}
+	b, err := json.Marshal(m)
+	return string(b), err
+}
+
 func executePlan(plan ExperimentPlan, useColor bool) (visual, metricsJSON string, err error) {
 	switch plan.Action {
 	case actionFold:
@@ -453,32 +525,17 @@ func executePlan(plan ExperimentPlan, useColor bool) (visual, metricsJSON string
 			return "", "", err
 		}
 		visual = render.Fold(res, 56, 10, useColor)
-		b, err := json.Marshal(map[string]any{
-			keyMode: actionFold, keyEvidence: physics.EvidenceModel, keyVolumeML: res.VolumeML, keyCondition: res.Condition,
-			"axis": res.Axis, "freq_hz": res.FreqHz, "amp_ms2": res.AmpMS2,
-			"natupy_upper_mm": res.MaxUpMM, "natupy_lower_mm": -res.MaxDownMM, "natupy_ai": res.AI,
-			"linear_upper_mm": res.LinearUpMM, "linear_lower_mm": -res.LinearDown, "linear_ai": res.LinearAI,
-		})
-		return visual, string(b), err
+		metricsJSON, err = BuildFoldMetricsJSON(res)
+		return visual, metricsJSON, err
 
 	case actionSweep:
-		freqs := []float64{1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 3.75, 4.0, 4.25, 4.5, 4.75, 5.0, 5.5}
-		amps := []float64{1, 5, 10, 20}
-		sm, err := physics.RunSweepMap(plan.VolumeML, plan.Condition, true, plan.Axis, freqs, amps)
+		sm, err := physics.RunSweepMap(plan.VolumeML, plan.Condition, true, plan.Axis, DefaultSweepFreqs(), DefaultSweepAmps())
 		if err != nil {
 			return "", "", err
 		}
 		visual = render.Sweep(sm, useColor)
-		peaks := make([]map[string]any, len(sm.Amps))
-		for i, a := range sm.Amps {
-			cell := sm.Grid[i][sm.RidgeIdx[i]]
-			peaks[i] = map[string]any{"amp_ms2": a, "peak_freq_hz": cell.FreqHz, "gain": cell.Gain, "ai": cell.AI}
-		}
-		b, err := json.Marshal(map[string]any{
-			keyMode: actionSweep, keyEvidence: physics.EvidenceModel, keyVolumeML: sm.VolumeML, keyCondition: sm.Condition,
-			"axis": sm.Axis, "peaks": peaks,
-		})
-		return visual, string(b), err
+		metricsJSON, err = BuildSweepMetricsJSON(sm)
+		return visual, metricsJSON, err
 
 	default:
 		motion := physics.MotionPreset(plan.Motion)
@@ -497,33 +554,8 @@ func executePlan(plan ExperimentPlan, useColor bool) (visual, metricsJSON string
 			ColH:     11,
 			UseColor: useColor,
 		})
-		aMax, aMin, _ := act.TipRangeMM()
-		tMax, tMin, _ := tw.TipRangeMM()
-		aRMSE, hasFEM := act.RMSE19MM()
-		tRMSE, _ := tw.RMSE19MM()
-		topS, _ := act.TopActiveStraps(3)
-		strapNames := make([]string, len(topS))
-		for i, idx := range topS {
-			strapNames[i] = fmt.Sprintf("S%02d", idx+1)
-		}
-		m := map[string]any{
-			keyMode: actionFig, keyEvidence: act.Evidence, keyVolumeML: act.VolumeML, keyCondition: act.Condition, "motion": act.Motion,
-			"natupy_n3_y_mm": [2]float64{aMax, aMin}, "natupy_ai": physics.AsymmetryIndex(aMax, aMin),
-			"linear_n3_y_mm": [2]float64{tMax, tMin}, "linear_ai": physics.AsymmetryIndex(tMax, tMin),
-			"top_straps": strapNames,
-		}
-		if hasFEM {
-			m["natupy_rmse_mm"] = aRMSE
-			m["linear_rmse_mm"] = tRMSE
-		}
-		if act.FEMQuality != "" {
-			m["fem_quality"] = act.FEMQuality
-		}
-		if act.ValidationRole != "" {
-			m["validation_role"] = act.ValidationRole
-		}
-		b, err := json.Marshal(m)
-		return visual, string(b), err
+		metricsJSON, err = BuildFigMetricsJSON(act, tw)
+		return visual, metricsJSON, err
 	}
 }
 
@@ -535,13 +567,25 @@ func truncateRunes(s string, maxRunes int) string {
 	return string(r[:maxRunes]) + "…"
 }
 
-func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON string, chunks []Chunk, online bool) string {
+// FormatRAGContext formats retrieved knowledge chunks capped to the local prompt budget.
+func FormatRAGContext(chunks []Chunk) string {
 	var kb strings.Builder
 	for _, ch := range chunks {
 		fmt.Fprintf(&kb, "[%s]\n%s\n\n", ch.Title, ch.Body)
 	}
-	kbText := truncateRunes(strings.TrimSpace(kb.String()), maxRAGRunes)
+	return truncateRunes(strings.TrimSpace(kb.String()), maxRAGRunes)
+}
 
+// FormatAskExplainPrompt builds the user prompt for yure ask grounded explanations.
+func FormatAskExplainPrompt(query, metricsJSON string, chunks []Chunk) string {
+	kbText := FormatRAGContext(chunks)
+	if metricsJSON == "" {
+		return fmt.Sprintf("質問: %s\n知識:\n%s", query, kbText)
+	}
+	return fmt.Sprintf("質問: %s\nMETRICS: %s\n知識:\n%s", query, metricsJSON, kbText)
+}
+
+func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON string, chunks []Chunk, online bool) string {
 	var out strings.Builder
 	out.WriteString(visual + "\n")
 	out.WriteString("─── GROUNDED METRICS ───────────────────────────────────────────────────────\n")
@@ -561,12 +605,9 @@ func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON st
 		return out.String()
 	}
 
-	sysPrompt := "あなたは yure の生体力学・OpenOPPAI専門助手です。" +
-		"GROUNDED METRICS の数値と EVIDENCE (FEM/MODEL/DOUBTFUL) に忠実に、日本語で3〜5文で簡潔に解説してください。" +
-		"FEM結果と人体実測は混同しないでください。"
-	userPrompt := fmt.Sprintf("質問: %s\nMETRICS: %s\n知識:\n%s", query, metricsJSON, kbText)
+	userPrompt := FormatAskExplainPrompt(query, metricsJSON, chunks)
 	ans, err := c.complete(ctx, []chatMsg{
-		{Role: roleSystem, Content: sysPrompt},
+		{Role: roleSystem, Content: AskExplainSystemPrompt},
 		{Role: roleUser, Content: userPrompt},
 	}, completeOpts{temperature: 0.3, maxTokens: 220, minP: 0.06, dryMultiplier: 0.8})
 	if err != nil {

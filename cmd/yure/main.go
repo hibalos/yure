@@ -11,8 +11,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hibalos/yure/internal/ai"
+	"github.com/hibalos/yure/internal/dataset"
 	"github.com/hibalos/yure/internal/doctor"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
@@ -27,8 +29,9 @@ Usage:
   yure lab    --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--llm-url http://127.0.0.1:8080]
   yure fold   --adult [--volume 400] [--condition none] [--axis y] [--freq 2.7] [--amp 20]
   yure sweep  --adult [--volume 743.54] [--condition none] [--axis y] [--freqs 1:5.5:0.25] [--amps 1,5,10,20]
-  yure doctor <motion.csv>
-  yure ask    --adult [--llm-url http://127.0.0.1:8080] "<question>"
+  yure doctor  <motion.csv>
+  yure ask     --adult [--llm-url http://127.0.0.1:8080] "<question>"
+  yure dataset --adult [-o train/data] [--seed 42]
 
 Notes:
   • Volumes (mL, one side, discrete 9 values): 100, 200, 300, 400, 534.21, 635.07, 743.54, 859.93, 984.55
@@ -66,6 +69,8 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer, useColor 
 		return runDoctor(args, stdout, stderr)
 	case "ask":
 		return runAsk(ctx, args, stdout, stderr, useColor)
+	case "dataset":
+		return runDataset(args, stdout, stderr)
 	case "-h", "--help", "help":
 		usage(stdout)
 		return nil
@@ -359,5 +364,47 @@ func runAsk(ctx context.Context, args []string, stdout, stderr io.Writer, useCol
 		return err
 	}
 	_, err = fmt.Fprint(stdout, out)
+	return err
+}
+
+func runDataset(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("dataset", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	adult := fs.Bool("adult", false, "confirm adult-body model scope")
+	outDir := fs.String("o", "train/data", "output directory for JSONL dataset and manifest")
+	seed := fs.Int64("seed", 42, "deterministic PRNG seed")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	start := time.Now()
+	res, err := dataset.Generate(dataset.Options{
+		Seed:  *seed,
+		Adult: *adult,
+	})
+	if err != nil {
+		return err
+	}
+	if err := dataset.Write(*outDir, res); err != nil {
+		return err
+	}
+	m := res.Manifest
+	_, err = fmt.Fprintf(
+		stdout,
+		"Generated %d records (train=%d, eval=%d, blind_test=%d) in %dms -> %s\n"+
+			"  tasks: lab_control=%d ask_plan=%d grounded_explain=%d openoppai_encyclopedia=%d\n",
+		m.Total,
+		m.Splits[dataset.SplitTrain],
+		m.Splits[dataset.SplitEval],
+		m.Splits[dataset.SplitBlindTest],
+		time.Since(start).Milliseconds(),
+		*outDir,
+		m.Tasks[dataset.TaskLabControl],
+		m.Tasks[dataset.TaskAskPlan],
+		m.Tasks[dataset.TaskGroundedExplain],
+		m.Tasks[dataset.TaskEncyclopedia],
+	)
 	return err
 }

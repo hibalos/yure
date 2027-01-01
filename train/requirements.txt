@@ -1,0 +1,11 @@
+# Colab L4 (24 GB, BF16) dependencies for edama-yure SFT / pruning+SFT.
+torch>=2.4.0
+transformers>=4.46.0
+accelerate>=0.34.0
+peft>=0.13.0
+bitsandbytes>=0.44.0
+safetensors>=0.4.5
+sentencepiece>=0.2.0
+# Optional (use_kernels=False works without them):
+# mamba-ssm
+# causal-conv1d

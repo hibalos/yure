@@ -67,12 +67,18 @@ strap ::= "\"\"" | "\"on\"" | "\"linear\"" | "\"off\""
 seek ::= "\"\"" | "\"play\"" | "\"pause\"" | "\"max\"" | "\"min\""
 `
 
-const labCommandSystemPrompt = "yure lab の操作コマンド変換器として文法に従う1行JSONのみ出力してください。" +
+// LabCommandSystemPrompt is the system prompt used for yure lab command parsing.
+const LabCommandSystemPrompt = "yure lab の操作コマンド変換器として文法に従う1行JSONのみ出力してください。" +
 	"変更しない項目は volume_ml=0、文字列は \"\" にします。" +
 	"intent: 操作のみは control、質問・解説のみは explain、両方含むなら both。" +
 	"離散体積: 100,200,300,400,534.21,635.07,743.54,859.93,984.55（743/744->743.54, 860->859.93, 985->984.55）。" +
 	"condition: none|bra|bikini|sports。motion: run_fitted|run_unseen|dance|sine_y。" +
 	"view: profile|mesh|orbit_front|orbit_side|phase。strap: on|linear|off。seek: play|pause|max|min。"
+
+// LabExplainSystemPrompt is the system prompt used for grounded yure lab explanations.
+const LabExplainSystemPrompt = "あなたは yure lab の OpenOPPAI 生き字引です。" +
+	"STATE の実測値と EVIDENCE (FEM/MODEL/DOUBTFUL) に忠実に、日本語で3〜4文で簡潔に解説してください。" +
+	"FEM結果と人体実測は混同しないでください。"
 
 // LabCommand is the official target schema for direct yure lab TUI control and explanation routing.
 type LabCommand struct {
@@ -452,7 +458,7 @@ func (c *Client) ResolveLabCommand(ctx context.Context, query string) LabCommand
 		}
 	}
 	raw, err := c.complete(ctx, []chatMsg{
-		{Role: roleSystem, Content: labCommandSystemPrompt},
+		{Role: roleSystem, Content: LabCommandSystemPrompt},
 		{Role: roleUser, Content: query},
 	}, completeOpts{
 		temperature: 0.1,
@@ -527,18 +533,19 @@ func formatOfflineExplain(snapshot LabSnapshot, chunks []Chunk) string {
 	return out.String()
 }
 
+// FormatLabExplainPrompt builds the user prompt for grounded yure lab explanations.
+func FormatLabExplainPrompt(query string, snapshot LabSnapshot, chunks []Chunk) string {
+	return fmt.Sprintf("質問: %s\nSTATE: %s\n知識:\n%s", query, snapshot.CompactJSON(), FormatRAGContext(chunks))
+}
+
 // ExplainLabState generates a concise grounded Japanese explanation using the live lab snapshot
 // and embedded OpenOPPAI RAG chunks, or returns a RAG + live metrics summary when offline.
 func (c *Client) ExplainLabState(ctx context.Context, query string, snapshot LabSnapshot) LabExplainResult {
 	chunks := RetrieveTopK(query, 2)
 	titles := make([]string, len(chunks))
-	var kb strings.Builder
 	for i, ch := range chunks {
 		titles[i] = ch.Title
-		fmt.Fprintf(&kb, "[%s]\n%s\n\n", ch.Title, ch.Body)
 	}
-	kbText := truncateRunes(strings.TrimSpace(kb.String()), maxRAGRunes)
-	stateJSON := snapshot.CompactJSON()
 
 	if c == nil {
 		return LabExplainResult{
@@ -556,12 +563,9 @@ func (c *Client) ExplainLabState(ctx context.Context, query string, snapshot Lab
 		}
 	}
 
-	sysPrompt := "あなたは yure lab の OpenOPPAI 生き字引です。" +
-		"STATE の実測値と EVIDENCE (FEM/MODEL/DOUBTFUL) に忠実に、日本語で3〜4文で簡潔に解説してください。" +
-		"FEM結果と人体実測は混同しないでください。"
-	userPrompt := fmt.Sprintf("質問: %s\nSTATE: %s\n知識:\n%s", query, stateJSON, kbText)
+	userPrompt := FormatLabExplainPrompt(query, snapshot, chunks)
 	ans, err := c.complete(ctx, []chatMsg{
-		{Role: roleSystem, Content: sysPrompt},
+		{Role: roleSystem, Content: LabExplainSystemPrompt},
 		{Role: roleUser, Content: userPrompt},
 	}, completeOpts{
 		temperature:   0.3,
