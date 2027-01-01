@@ -8,63 +8,123 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/hibalos/yure/internal/ai"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
+	"golang.org/x/text/unicode/norm"
 )
 
-func keyMsg(s string) tea.KeyMsg {
+func keyMsg(s string) tea.KeyPressMsg {
 	switch s {
 	case "tab":
-		return tea.KeyMsg{Type: tea.KeyTab}
+		return tea.KeyPressMsg{Code: tea.KeyTab}
+	case "enter":
+		return tea.KeyPressMsg{Code: tea.KeyEnter}
+	case keyEsc:
+		return tea.KeyPressMsg{Code: tea.KeyEscape}
+	case "backspace":
+		return tea.KeyPressMsg{Code: tea.KeyBackspace}
+	case "left":
+		return tea.KeyPressMsg{Code: tea.KeyLeft}
+	case "right":
+		return tea.KeyPressMsg{Code: tea.KeyRight}
+	case "up":
+		return tea.KeyPressMsg{Code: tea.KeyUp}
+	case "down":
+		return tea.KeyPressMsg{Code: tea.KeyDown}
+	case "pgup":
+		return tea.KeyPressMsg{Code: tea.KeyPgUp}
+	case "pgdown":
+		return tea.KeyPressMsg{Code: tea.KeyPgDown}
+	case "ctrl+c":
+		return tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}
 	case " ":
-		return tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}
+		return tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
 	default:
-		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
+		r := []rune(s)
+		if len(r) == 1 {
+			return tea.KeyPressMsg{Code: r[0], Text: s}
+		}
+		return tea.KeyPressMsg{Code: tea.KeyExtended, Text: s}
 	}
 }
 
-func TestLabModelDefaultAndTabCycle(t *testing.T) {
+func typeText(m *LabModel, s string) {
+	for _, r := range s {
+		_, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+}
+
+func countBrailleRows(content string) int {
+	count := 0
+	for line := range strings.SplitSeq(content, "\n") {
+		for _, r := range line {
+			if r >= 0x2800 && r <= 0x28ff {
+				count++
+				break
+			}
+		}
+	}
+	return count
+}
+
+func assertContainsAll(t *testing.T, got string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(got, want) {
+			t.Fatalf("output missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestLabModelDefaultFocusAndViewCycle(t *testing.T) {
 	t.Parallel()
 	m, err := NewLabModel(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView())
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.useColor = false
+	if m.focus != focusInput {
+		t.Fatalf("expected startup focus=focusInput, got %d", m.focus)
+	}
+
+	// Switch to canvas focus with Tab.
+	_, _ = m.Update(keyMsg("tab"))
+	if m.focus != focusCanvas {
+		t.Fatalf("expected focusCanvas after Tab, got %d", m.focus)
+	}
 
 	wantOrder := []string{
-		"SIDE PROFILE (Z-Y)",
-		"FRONT MESH (X-Y)",
-		"ORBIT FRONT (X-Y)",
-		"ORBIT SIDE (Z-Y)",
-		"PHASE (Y-Vy)",
+		"側面断面 (Z-Y)",
+		"正面格子 (X-Y)",
+		"正面軌道 (X-Y)",
+		"側面軌道 (Z-Y)",
+		"位相図 (Y-Vy)",
 	}
 	for i, want := range wantOrder {
-		if got := m.ActiveView().ShortLabel(); got != want {
-			t.Fatalf("step %d: ActiveView = %q, want %q", i, got, want)
-		}
-		out := m.View()
+		out := m.View().Content
 		if !strings.Contains(out, want) {
 			t.Fatalf("step %d: View() missing label %q:\n%s", i, want, out)
 		}
-		_, _ = m.Update(keyMsg("tab"))
+		_, _ = m.Update(keyMsg("w"))
 	}
-	if got := m.ActiveView().ShortLabel(); got != wantOrder[0] {
-		t.Fatalf("after wrap: ActiveView = %q, want %q", got, wantOrder[0])
+	if got := m.ActiveView().ShortLabel(); got != "SIDE PROFILE (Z-Y)" {
+		t.Fatalf("after wrap: ActiveView = %q, want SIDE PROFILE (Z-Y)", got)
 	}
 }
 
-func TestLabModelControls(t *testing.T) {
+func TestLabModelCanvasControls(t *testing.T) {
 	t.Parallel()
 	m, err := NewLabModel(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView())
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.useColor = false
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	_, _ = m.Update(keyMsg("tab"))
 
-	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 34})
 	_, _ = m.Update(tickMsg(time.Now()))
 	if m.cursor == 0 {
 		t.Fatal("expected tickMsg to advance cursor while playing")
@@ -87,17 +147,24 @@ func TestLabModelControls(t *testing.T) {
 	_, _ = m.Update(keyMsg("]"))
 	_, _ = m.Update(keyMsg("["))
 	_, _ = m.Update(keyMsg("g"))
-	if !strings.Contains(m.View(), "19-POINT SURFACE MAP") {
+	if !strings.Contains(m.View().Content, "19-POINT SURFACE MAP") {
 		t.Fatal("expected 19-point map after pressing g")
 	}
 
 	_, _ = m.Update(keyMsg("p"))
-	if !strings.Contains(m.View(), "PIN") {
-		t.Fatal("expected PIN line after pressing p")
+	if !strings.Contains(m.View().Content, "ピン留めしました") {
+		t.Fatal("expected pin confirmation status after pressing p")
 	}
 	_, _ = m.Update(keyMsg("1"))
 	if m.parts.Strap != physics.StrapLinear {
 		t.Fatalf("expected strap LINEAR after pressing 1, got %s", m.parts.Strap)
+	}
+	afterPinMod := m.View().Content
+	if !strings.Contains(afterPinMod, "PIN Δ上=") {
+		t.Fatalf("expected PIN delta line after modifying state:\n%s", afterPinMod)
+	}
+	if !strings.Contains(afterPinMod, "部品を変更中") {
+		t.Fatal("expected 部品を変更中 badge when parts are modified")
 	}
 	_, _ = m.Update(keyMsg("2"))
 	_, _ = m.Update(keyMsg("3"))
@@ -125,239 +192,358 @@ func TestLabModelLensCycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.useColor = false
+	_, _ = m.Update(keyMsg("tab"))
 	for _, want := range []struct {
 		lens render.LensMode
 		text string
 	}{
-		{render.LensGarment, "GARMENT"},
-		{render.LensFPS, "FPS"},
-		{render.LensPhysBone, "PHYSBONE"},
-		{render.LensAblation, "NATUPY (ACTIVE)"},
+		{render.LensGarment, "スポーツブラ"},
+		{render.LensFPS, "30 fps"},
+		{render.LensPhysBone, "位相一致"},
+		{render.LensAblation, "標準モデル"},
 	} {
 		_, _ = m.Update(keyMsg("l"))
-		if m.ActiveLens() != want.lens || !strings.Contains(m.View(), want.text) {
+		if m.ActiveLens() != want.lens || !strings.Contains(m.View().Content, want.text) {
 			t.Fatalf("after [l]: lens=%s (want %s), missing %q", m.ActiveLens(), want.lens, want.text)
 		}
 	}
 }
 
-func TestLabModelContinuousSpeeds(t *testing.T) {
-	t.Parallel()
-	runAtSpeed := func(speedIdx int) int {
-		m, err := NewLabModel(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView())
-		if err != nil {
-			t.Fatal(err)
-		}
-		m.speedIdx = speedIdx
-		base := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-		m.lastTick = base
-		for i := 1; i <= 10; i++ {
-			_, _ = m.Update(tickMsg(base.Add(time.Duration(i) * 33 * time.Millisecond)))
-		}
-		return m.cursor
+func assertQuitCmd(t *testing.T, cmd tea.Cmd, label string) {
+	t.Helper()
+	if cmd == nil {
+		t.Fatalf("expected quit cmd for %s", label)
 	}
-	slow := runAtSpeed(0) // 0.10x
-	mid := runAtSpeed(1)  // 0.25x
-	fast := runAtSpeed(3) // 1.00x
-	if slow <= 0 || slow >= mid || mid >= fast {
-		t.Fatalf("expected strictly increasing cursor progress with speed: 0.10x=%d 0.25x=%d 1.00x=%d", slow, mid, fast)
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg for %s", label)
 	}
 }
 
-func TestLabModelRefVolumeVelForceProtected(t *testing.T) {
+func assertNotQuitCmd(t *testing.T, cmd tea.Cmd, label string) {
+	t.Helper()
+	if cmd == nil {
+		return
+	}
+	if _, isQuit := cmd().(tea.QuitMsg); isQuit {
+		t.Fatalf("%s unexpectedly returned tea.QuitMsg", label)
+	}
+}
+
+func assertEmptyInputPlayback(t *testing.T, m *LabModel) {
+	t.Helper()
+	_, _ = m.Update(keyMsg(" "))
+	if m.playing {
+		t.Fatal("expected Space on empty input to pause playback")
+	}
+	cur := m.cursor
+	_, _ = m.Update(keyMsg("right"))
+	if m.cursor == cur {
+		t.Fatal("expected Right arrow on empty input to step forward")
+	}
+	_, _ = m.Update(keyMsg("left"))
+	if m.cursor != cur {
+		t.Fatal("expected Left arrow on empty input to step backward")
+	}
+}
+
+func TestLabModelFocusInputSafeTypingAndHandoff(t *testing.T) {
 	t.Parallel()
-	m, err := NewLabModel(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView())
+	m, err := NewLabModelWithLLM(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = m.Update(keyMsg("3"))
-	if !m.parts.Velocity || m.statusMsg == "" {
-		t.Fatalf("expected key '3' on 743.54 mL to keep Velocity=true and report n/a, got vel=%t msg=%q", m.parts.Velocity, m.statusMsg)
+	m.useColor = false
+	assertEmptyInputPlayback(t, m)
+
+	// Typing 'q' (e.g. "question") in focusInput must NEVER quit.
+	for _, r := range "question" {
+		_, cmd := m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		assertNotQuitCmd(t, cmd, string(r))
 	}
-	m.statusMsg = ""
-	_, _ = m.Update(keyMsg("4"))
-	if !m.parts.Force || m.statusMsg == "" {
-		t.Fatalf("expected key '4' on 743.54 mL to keep Force=true and report n/a, got force=%t msg=%q", m.parts.Force, m.statusMsg)
+	if got := m.input.Value(); got != "question" {
+		t.Fatalf("input value = %q, want %q", got, "question")
+	}
+
+	// Esc while not loading switches to focusCanvas and never quits.
+	_, cmd := m.Update(keyMsg("esc"))
+	assertNotQuitCmd(t, cmd, "Esc in focusInput")
+	if m.focus != focusCanvas || m.input.Value() != "question" {
+		t.Fatalf("expected focusCanvas with preserved draft, got focus=%d val=%q", m.focus, m.input.Value())
+	}
+
+	// Non-ASCII Japanese text typed during focusCanvas auto-switches to focusInput without dropping it.
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyExtended, Text: "テスト"})
+	if m.focus != focusInput || !strings.Contains(m.input.Value(), "テスト") {
+		t.Fatalf("expected Japanese auto-handoff to focusInput, got focus=%d val=%q", m.focus, m.input.Value())
+	}
+
+	// Esc in focusCanvas also never quits; only q in focusCanvas or Ctrl+C quits.
+	_, _ = m.Update(keyMsg("tab"))
+	_, cmd = m.Update(keyMsg("esc"))
+	assertNotQuitCmd(t, cmd, "Esc in focusCanvas")
+	_, cmd = m.Update(keyMsg("q"))
+	assertQuitCmd(t, cmd, "q in focusCanvas")
+
+	// Ctrl+C quits even while in focusInput.
+	_, _ = m.Update(keyMsg("tab"))
+	_, cmd = m.Update(keyMsg("ctrl+c"))
+	assertQuitCmd(t, cmd, "Ctrl+C in focusInput")
+}
+
+func assertHistoryCycle(t *testing.T, m *LabModel, first string) {
+	t.Helper()
+	typeText(m, "second")
+	_, _ = m.Update(keyMsg("enter"))
+	typeText(m, "draft")
+
+	steps := []struct {
+		key  string
+		want string
+	}{
+		{"up", "second"},
+		{"up", first},
+		{"down", "second"},
+		{"down", "draft"},
+	}
+	for _, st := range steps {
+		_, _ = m.Update(keyMsg(st.key))
+		if got := m.input.Value(); got != st.want {
+			t.Fatalf("after %s got %q, want %q", st.key, got, st.want)
+		}
 	}
 }
 
-func TestLabModelFits80x24(t *testing.T) {
+func assertNilCursorInOtherModes(t *testing.T, m *LabModel) {
+	t.Helper()
+	for _, seq := range [][]string{{keyTab}, {"s"}, {keyEsc, "?"}} {
+		for _, k := range seq {
+			_, _ = m.Update(keyMsg(k))
+		}
+		if m.View().Cursor != nil {
+			t.Fatalf("expected nil cursor after %v (focus=%d)", seq, m.focus)
+		}
+	}
+}
+
+func TestLabModelInputPasteHistoryAndRealCursor(t *testing.T) {
 	t.Parallel()
-	m, err := NewLabModel(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView())
+	m, err := NewLabModelWithLLM(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.useColor = false
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	v := m.View()
+	if v.Cursor == nil || !v.AltScreen || v.Cursor.Y != 32 || v.Cursor.X != inputPromptWidth {
+		t.Fatalf("unexpected initial view/cursor: alt=%t cur=%+v (want X=%d Y=32)", v.AltScreen, v.Cursor, inputPromptWidth)
+	}
+
+	// NFD paste + newlines must normalize to NFC single-line text.
+	nfd := norm.NFD.String("がぎぐげご\nスポーツブラ\r\n比較")
+	_, _ = m.Update(tea.PasteMsg{Content: nfd})
+	wantPasted := "がぎぐげご スポーツブラ 比較"
+	if got := m.input.Value(); got != wantPasted {
+		t.Fatalf("after paste got %q, want %q", got, wantPasted)
+	}
+	vAfterPaste := m.View()
+	if vAfterPaste.Cursor == nil || vAfterPaste.Cursor.X != inputPromptWidth+lipgloss.Width(wantPasted) {
+		t.Fatalf("unexpected cursor X after Japanese paste: %+v (want %d)", vAfterPaste.Cursor, inputPromptWidth+lipgloss.Width(wantPasted))
+	}
+
+	// Submit keeps focus on input; Esc while loading cancels and stays in focusInput.
+	_, cmd := m.Update(keyMsg(keyEnter))
+	if cmd == nil || m.focus != focusInput || !m.aiLoading {
+		t.Fatalf("expected async command, focusInput, and aiLoading after Enter")
+	}
+	_, _ = m.Update(keyMsg(keyEsc))
+	if m.aiLoading || m.focus != focusInput {
+		t.Fatalf("expected Esc during loading to cancel and stay in focusInput")
+	}
+
+	assertHistoryCycle(t, m, wantPasted)
+	assertNilCursorInOtherModes(t, m)
+}
+
+func TestLabModelCanvasHeightInvariantOnAI(t *testing.T) {
+	t.Parallel()
+	sizes := []struct {
+		w, h       int
+		minBraille int
+	}{
+		{w: 80, h: 24, minBraille: 9},
+		{w: 120, h: 34, minBraille: 19},
+		{w: 120, h: 44, minBraille: 29}, // exceeds legacy 16-row cap
+	}
+	longAnswer := "片方向ストラップは下方向の沈み込みに対して引き伸ばされて高い復元力を生みます。一方、上方向へ動く際は弛緩して大きな変位を許すため上下非対称性が生じます。線形ばねに置き換えるとこの片方向ヒンジが失われます。"
+
+	for _, sz := range sizes {
+		m, err := NewLabModelWithLLM(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.useColor = false
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+
+		beforeV := m.View()
+		assertFitsSize(t, beforeV, sz.w, sz.h)
+		beforeRows := countBrailleRows(beforeV.Content)
+		if beforeRows < sz.minBraille {
+			t.Fatalf("%dx%d: expected >= %d braille rows, got %d", sz.w, sz.h, sz.minBraille, beforeRows)
+		}
+
+		m.aiLoading = true
+		m.aiStatus = "AI: 解説を生成中…"
+		loadingRows := countBrailleRows(m.View().Content)
+		if loadingRows != beforeRows {
+			t.Fatalf("%dx%d: canvas height changed while loading: before=%d loading=%d", sz.w, sz.h, beforeRows, loadingRows)
+		}
+
+		m.aiLoading = false
+		m.aiPanelOpen = true
+		m.aiTitle = "AI / 生き字引 (OFFLINE RAG)"
+		m.aiText = longAnswer
+		afterV := m.View()
+		assertFitsSize(t, afterV, sz.w, sz.h)
+		afterRows := countBrailleRows(afterV.Content)
+		if afterRows != beforeRows {
+			t.Fatalf("%dx%d: canvas height changed after AI response: before=%d after=%d", sz.w, sz.h, beforeRows, afterRows)
+		}
+		if sz.w < wideThreshold {
+			assertContainsAll(t, afterV.Content, "AI の回答  Esc 閉じる  PgUp/PgDn 続き")
+		}
+	}
+}
+
+func TestLabModelNoFEMTwoColumnsAndNoConfusingAI(t *testing.T) {
+	t.Parallel()
+	for _, sz := range []struct{ w, h int }{{120, 34}, {80, 24}} {
+		m, err := NewLabModelWithLLM(300, physics.CondBikini, physics.MotionRunFitted, render.DefaultView(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.useColor = false
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+		v := m.View()
+		assertFitsSize(t, v, sz.w, sz.h)
+		out := v.Content
+
+		if strings.Contains(out, "FEM (n/a") {
+			t.Fatalf("%dx%d: unexpected empty FEM (n/a column:\n%s", sz.w, sz.h, out)
+		}
+		if strings.Contains(out, "AI +") || strings.Contains(out, "AI -") {
+			t.Fatalf("%dx%d: confusing AI +/- metric still present:\n%s", sz.w, sz.h, out)
+		}
+		assertContainsAll(t, out, "標準モデル", "直線ばね版", "非対称度", "いまの図の読みかた")
+		if sz.w >= wideThreshold {
+			var rightJoined strings.Builder
+			for line := range strings.SplitSeq(out, "\n") {
+				if _, right, ok := strings.CutLast(line, " │ "); ok {
+					rightJoined.WriteString(strings.TrimSpace(right))
+				}
+			}
+			if !strings.Contains(rightJoined.String(), noFEMNote) {
+				t.Fatalf("%dx%d: right pane missing %q:\n%s", sz.w, sz.h, noFEMNote, out)
+			}
+			assertContainsAll(t, out, "試せる質問")
+		}
+	}
+}
+
+func TestLabModelSettingsAndHelpModals80x24(t *testing.T) {
+	t.Parallel()
+	m, err := NewLabModelWithLLM(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.useColor = false
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	_, _ = m.Update(keyMsg("p"))
-	m.statusMsg = "exported sample snapshot"
+	_, _ = m.Update(keyMsg("tab"))
 
-	out := strings.TrimSuffix(m.View(), "\n")
-	lines := strings.Split(out, "\n")
-	if len(lines) > 24 {
-		t.Fatalf("expected <= 24 lines for 80x24 terminal, got %d:\n%s", len(lines), out)
+	// Open settings with 's'.
+	_, _ = m.Update(keyMsg("s"))
+	if m.focus != focusSettings || m.settingsCursor != settingLens {
+		t.Fatalf("expected settings modal at lens, got focus=%d cursor=%d", m.focus, m.settingsCursor)
 	}
-	if !strings.HasPrefix(lines[0], "yure") {
-		t.Fatalf("expected header title on line 0, got %q", lines[0])
+	assertFits80x24(t, m.View())
+	assertContainsAll(t, m.View().Content, "比べかた", "図の種類", "体積", "衣服", "動き", "再生速度", "モデルの部品")
+
+	// Move down to volume and change it.
+	_, _ = m.Update(keyMsg("down"))
+	_, _ = m.Update(keyMsg("down"))
+	prevVol := physics.VolumesML[m.volIdx]
+	_, _ = m.Update(keyMsg("right"))
+	if physics.VolumesML[m.volIdx] == prevVol {
+		t.Fatal("expected right arrow in settings to change volume")
 	}
-	for i, line := range lines {
-		if w := lipgloss.Width(line); w > 80 {
-			t.Fatalf("line %d exceeds width 80 (width=%d): %q", i, w, line)
-		}
+	_, _ = m.Update(keyMsg("esc"))
+	if m.focus != focusCanvas {
+		t.Fatalf("expected Esc to close settings back to focusCanvas, got %d", m.focus)
+	}
+
+	// Open directly to model parts with 'a'.
+	_, _ = m.Update(keyMsg("a"))
+	if m.focus != focusSettings || m.settingsCursor != settingStrap {
+		t.Fatalf("expected 'a' to open settings at settingStrap, got focus=%d cursor=%d", m.focus, m.settingsCursor)
+	}
+	_, _ = m.Update(keyMsg("right"))
+	if m.parts.Strap == physics.StrapFull {
+		t.Fatal("expected right arrow on strap setting to toggle strap mode")
+	}
+	_, _ = m.Update(keyMsg("0"))
+	if m.parts != physics.DefaultParts() {
+		t.Fatal("expected '0' in settings to reset model parts")
+	}
+	_, _ = m.Update(keyMsg("esc"))
+
+	// Open help modal with '?'.
+	_, _ = m.Update(keyMsg("?"))
+	if m.focus != focusHelp {
+		t.Fatalf("expected '?' to open help modal, got focus=%d", m.focus)
+	}
+	assertFits80x24(t, m.View())
+	assertContainsAll(t, m.View().Content, "yure lab ヘルプ", "近道キー", "Ctrl+C")
+	_, _ = m.Update(keyMsg("?"))
+	if m.focus != focusCanvas {
+		t.Fatalf("expected '?' to close help modal back to focusCanvas, got %d", m.focus)
 	}
 }
 
-func TestLabModelCommandInputMode(t *testing.T) {
+func TestWrapJapaneseAndAIScroll(t *testing.T) {
 	t.Parallel()
-	m, err := NewLabModelWithLLM(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
+	text := "これは長い日本語の文章です。NatuPyやOpenOPPAIなどの英単語を途中で切らずに折り返します、確認してください。"
+	wrapped := wrapJapanese(text, 24)
+	if len(wrapped) < 2 {
+		t.Fatalf("expected multiple wrapped lines, got %v", wrapped)
+	}
+	for i, line := range wrapped {
+		if w := lipgloss.Width(line); w > 24 {
+			t.Fatalf("line %d width %d > 24: %q", i, w, line)
+		}
+		if r := []rune(line)[0]; r == '。' || r == '、' {
+			t.Fatalf("line %d starts with forbidden punctuation %q: %q", i, r, line)
+		}
+	}
+	joined := strings.Join(wrapped, "\n")
+	if !strings.Contains(joined, "NatuPy") || !strings.Contains(joined, "OpenOPPAI") {
+		t.Fatalf("expected English words kept intact:\n%s", joined)
+	}
+
+	m, err := NewLabModelWithLLM(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.useColor = false
-
-	_, cmd := m.Update(keyMsg(":"))
-	if cmd != nil || !m.cmdMode {
-		t.Fatalf("expected ':' to enter command mode without quitting")
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.aiPanelOpen = true
+	m.aiText = strings.Repeat("片方向ストラップによる非対称性の説明行です。\n", 10)
+	_, _ = m.Update(keyMsg("pgdown"))
+	if m.aiScroll <= 0 {
+		t.Fatalf("expected PgDn to scroll AI answer, got aiScroll=%d", m.aiScroll)
 	}
-
-	// Shortcuts must not trigger while typing inside command mode.
-	for _, r := range "q1vcm" {
-		if _, leaked := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}); leaked != nil {
-			t.Fatalf("key %q unexpectedly returned tea.Cmd while in command mode", r)
-		}
-	}
-	assertCmdModeStateUnchanged(t, m)
-
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("日本語")})
-	if got := string(m.cmdInput); got != "q1vcm 日本語" || !strings.Contains(m.View(), ": > q1vcm 日本語█") {
-		t.Fatalf("unexpected cmdInput/view: %q", got)
-	}
-
-	// Backspace deletes a single rune, not a single UTF-8 byte.
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyBackspace})
-	if got := string(m.cmdInput); got != "q1vcm 日本" {
-		t.Fatalf("after backspace cmdInput = %q, want %q", got, "q1vcm 日本")
-	}
-
-	// Esc cancels command mode without quitting.
-	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if cmd != nil || m.cmdMode || len(m.cmdInput) != 0 {
-		t.Fatalf("expected Esc to cancel command mode cleanly")
-	}
-
-	// Ctrl+C still quits even in command mode.
-	_, _ = m.Update(keyMsg(":"))
-	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
-	if cmd == nil {
-		t.Fatalf("expected Ctrl+C to quit in command mode")
-	}
-	if _, ok := cmd().(tea.QuitMsg); !ok {
-		t.Fatalf("expected tea.QuitMsg from Ctrl+C")
-	}
-}
-
-func assertCmdModeStateUnchanged(t *testing.T, m *LabModel) {
-	t.Helper()
-	if m.parts.Strap != physics.StrapFull || physics.VolumesML[m.volIdx] != 400 || m.condIdx != 0 || m.motionIdx != 0 {
-		t.Fatalf("command mode leaked shortcuts to lab state")
-	}
-}
-
-func TestLabModelApplyLabCommand(t *testing.T) {
-	t.Parallel()
-	m, err := NewLabModelWithLLM(400, physics.CondBra, physics.MotionDance, render.DefaultView(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	applied := m.applyLabCommand(ai.LabCommand{
-		Intent:    ai.IntentControl,
-		VolumeML:  743.54,
-		Condition: physics.CondNone,
-		Motion:    string(physics.MotionRunFitted),
-		View:      ai.LabViewProfile,
-		Strap:     ai.LabStrapLinear,
-		Seek:      ai.LabSeekMin,
-	})
-	if applied == "" || physics.VolumesML[m.volIdx] != 743.54 || m.active.VolumeML != 743.54 {
-		t.Fatalf("unexpected volume/applied: applied=%q vol=%g", applied, m.active.VolumeML)
-	}
-	if m.active.Condition != physics.CondNone || m.active.Motion != physics.MotionRunFitted || m.parts.Strap != physics.StrapLinear {
-		t.Fatalf("unexpected state: cond=%s motion=%s strap=%s", m.active.Condition, m.active.Motion, m.parts.Strap)
-	}
-	_, minIdx, ok := m.active.TipExtremes()
-	if !ok || m.playing || m.cursor != minIdx || m.ActiveView().Mode != render.ViewProfile {
-		t.Fatalf("expected paused at minIdx %d in profile view, got playing=%t cursor=%d view=%s", minIdx, m.playing, m.cursor, m.ActiveView().ShortLabel())
-	}
-}
-
-func TestLabModelApplyLabCommand_LensesAnd80x24(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		query    string
-		wantLens render.LensMode
-		wantText string
-	}{
-		{"30fpsと60fpsを比較して", render.LensFPS, "FPS"},
-		{"PhysBoneの硬さを見せて", render.LensPhysBone, "PHYSBONE"},
-		{"ブラあり・なし・スポブラを並べて", render.LensGarment, "GARMENT"},
-		{"スポブラ走行の-39%を見せて", render.LensAblation, "-38.7%"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.query, func(t *testing.T) {
-			t.Parallel()
-			m, err := NewLabModelWithLLM(743.54, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			m.useColor = false
-			_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-			cmd := ai.ParseLabCommandFallback(tc.query)
-			m.applyLabCommand(cmd)
-			if m.ActiveLens() != tc.wantLens {
-				t.Fatalf("query %q lens = %s, want %s (cmd=%+v)", tc.query, m.ActiveLens(), tc.wantLens, cmd)
-			}
-			out := strings.TrimSuffix(m.View(), "\n")
-			if !strings.Contains(out, tc.wantText) {
-				t.Fatalf("query %q output missing %q:\n%s", tc.query, tc.wantText, out)
-			}
-			lines := strings.Split(out, "\n")
-			if len(lines) > 24 {
-				t.Fatalf("query %q exceeded 24 lines (%d):\n%s", tc.query, len(lines), out)
-			}
-			for i, line := range lines {
-				if w := lipgloss.Width(line); w > 80 {
-					t.Fatalf("query %q line %d exceeded width 80 (%d): %q", tc.query, i, w, line)
-				}
-			}
-		})
-	}
-}
-
-func TestLabModelApplyLabCommand_SeekAndViews(t *testing.T) {
-	t.Parallel()
-	m, err := NewLabModelWithLLM(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	m.applyLabCommand(ai.LabCommand{Intent: ai.IntentControl, View: ai.LabViewMesh, Strap: ai.LabStrapOff, Seek: ai.LabSeekMax})
-	maxIdx, _, _ := m.active.TipExtremes()
-	if m.ActiveView().Mode != render.ViewMesh || m.parts.Strap != physics.StrapOff || m.cursor != maxIdx || m.playing {
-		t.Fatalf("unexpected state after mesh/off/max: view=%s strap=%s cursor=%d playing=%t", m.ActiveView().ShortLabel(), m.parts.Strap, m.cursor, m.playing)
-	}
-	m.applyLabCommand(ai.LabCommand{Intent: ai.IntentControl, View: ai.LabViewOrbitFront, Strap: ai.LabStrapOn, Seek: ai.LabSeekPlay})
-	if m.ActiveView().ShortLabel() != "ORBIT FRONT (X-Y)" || m.parts.Strap != physics.StrapFull || !m.playing {
-		t.Fatalf("unexpected state after orbit_front/on/play")
-	}
-	m.applyLabCommand(ai.LabCommand{Intent: ai.IntentControl, View: ai.LabViewOrbitSide, Seek: ai.LabSeekPause})
-	if m.ActiveView().ShortLabel() != "ORBIT SIDE (Z-Y)" || m.playing {
-		t.Fatalf("unexpected state after orbit_side/pause")
-	}
-	m.applyLabCommand(ai.LabCommand{Intent: ai.IntentControl, View: ai.LabViewPhase})
-	if m.ActiveView().ShortLabel() != "PHASE (Y-Vy)" {
-		t.Fatalf("unexpected state after phase")
+	_, _ = m.Update(keyMsg("pgup"))
+	if m.aiScroll != 0 {
+		t.Fatalf("expected PgUp to return to top, got aiScroll=%d", m.aiScroll)
 	}
 }
 
@@ -383,16 +569,7 @@ func newOnlineLabMockServer(t *testing.T) *httptest.Server {
 	}))
 }
 
-func assertContainsAll(t *testing.T, got string, wants ...string) {
-	t.Helper()
-	for _, want := range wants {
-		if !strings.Contains(got, want) {
-			t.Fatalf("output missing %q:\n%s", want, got)
-		}
-	}
-}
-
-func TestLabModelAsyncCommand_Online(t *testing.T) {
+func TestLabModelAsyncCommand_OnlineAndOffline(t *testing.T) {
 	t.Parallel()
 	srv := newOnlineLabMockServer(t)
 	defer srv.Close()
@@ -402,155 +579,104 @@ func TestLabModelAsyncCommand_Online(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.useColor = false
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
 
-	_, _ = m.Update(keyMsg(":"))
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("743.54mLの線形バネにして下死点で理由を教えて")})
-	_, resolveCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if resolveCmd == nil || !m.aiLoading {
-		t.Fatalf("expected async resolve command and loading state")
+	_, _ = m.Update(tea.PasteMsg{Content: "743.54mLの線形バネにして下死点で理由を教えて"})
+	_, resolveCmd := m.Update(keyMsg("enter"))
+	if resolveCmd == nil || !m.aiLoading || m.focus != focusInput {
+		t.Fatal("expected async resolve command, aiLoading, and focus staying on input")
 	}
-	assertContainsAll(t, m.View(), "AI: resolving command...")
+	assertContainsAll(t, m.View().Content, "AI: 質問を読み取っています…")
 
 	_, explainCmd := m.Update(resolveCmd())
 	if explainCmd == nil || m.active.VolumeML != 743.54 || m.parts.Strap != physics.StrapLinear || m.playing {
-		t.Fatalf("expected stage 1 to apply state and schedule stage 2 explain")
+		t.Fatal("expected stage 1 to apply state and schedule stage 2 explain")
 	}
-	assertContainsAll(t, m.View(), "AI: generating explanation...")
-
-	// Stale message must be ignored.
 	_, _ = m.Update(labExplainDoneMsg{reqID: m.aiReqID - 1, res: ai.LabExplainResult{Text: "stale"}})
 	if m.aiPanelOpen {
 		t.Fatal("stale explain message should be ignored")
 	}
-
 	_, _ = m.Update(explainCmd())
 	if m.aiLoading || !m.aiPanelOpen {
-		t.Fatalf("expected AI panel open after stage 2")
+		t.Fatal("expected AI panel open after stage 2")
 	}
-	assertContainsAll(t, m.View(), "AI / 生き字引 (LLM)", "線形バネでは")
+	assertContainsAll(t, m.View().Content, "AI / 生き字引 (LLM)", "線形バネでは")
 
-	_, _ = m.Update(keyMsg("x"))
-	if m.aiPanelOpen || strings.Contains(m.View(), "AI / 生き字引") {
-		t.Fatalf("expected 'x' to close AI panel")
-	}
-}
-
-func TestLabModelAsyncCommand_Offline(t *testing.T) {
-	t.Parallel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	// Offline fallback check.
+	offSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
-	defer srv.Close()
-
-	m, err := NewLabModelWithLLM(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), ai.NewClient(srv.URL))
+	defer offSrv.Close()
+	mOff, err := NewLabModelWithLLM(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), ai.NewClient(offSrv.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.useColor = false
+	mOff.useColor = false
+	_, _ = mOff.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	_, _ = mOff.Update(tea.PasteMsg{Content: "ストラップで非対称になる理由は？"})
+	_, rCmd := mOff.Update(keyMsg("enter"))
+	_, eCmd := mOff.Update(rCmd())
+	_, _ = mOff.Update(eCmd())
+	assertContainsAll(t, mOff.View().Content, "AI / 生き字引 (OFFLINE RAG)", "実測:")
+}
 
-	_, _ = m.Update(keyMsg(":"))
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("ストラップで非対称になる理由は？")})
-	_, resolveCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	_, explainCmd := m.Update(resolveCmd())
-	if explainCmd == nil {
-		t.Fatal("expected explainCmd for offline explain query")
+func TestLabModelRefVolumeVelForceProtected(t *testing.T) {
+	t.Parallel()
+	m, err := NewLabModel(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView())
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, _ = m.Update(explainCmd())
-	out := m.View()
-	if !m.aiPanelOpen || !strings.Contains(out, "AI / 生き字引 (OFFLINE RAG)") || !strings.Contains(out, "実測:") {
-		t.Fatalf("expected offline RAG panel in View():\n%s", out)
+	_, _ = m.Update(keyMsg("tab"))
+	_, _ = m.Update(keyMsg("3"))
+	if !m.parts.Velocity || m.statusMsg == "" {
+		t.Fatalf("expected key '3' on 743.54 mL to keep Velocity=true and report n/a")
+	}
+	m.statusMsg = ""
+	_, _ = m.Update(keyMsg("4"))
+	if !m.parts.Force || m.statusMsg == "" {
+		t.Fatalf("expected key '4' on 743.54 mL to keep Force=true and report n/a")
 	}
 }
 
-func TestLabModelInitialStatusFits80x24(t *testing.T) {
+func TestLabModelContinuousSpeeds(t *testing.T) {
 	t.Parallel()
-	m, err := NewLabModelWithLLM(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.useColor = false
-	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	m.statusMsg = "auto-started local LLM (edama-yure-m20-v2.gguf) on http://127.0.0.1:18080"
-
-	out := strings.TrimSuffix(m.View(), "\n")
-	if !strings.Contains(out, "auto-started local LLM") {
-		t.Fatalf("expected initial status message in View():\n%s", out)
-	}
-	lines := strings.Split(out, "\n")
-	if len(lines) > 24 {
-		t.Fatalf("expected <= 24 lines for 80x24 terminal, got %d:\n%s", len(lines), out)
-	}
-	for i, line := range lines {
-		if w := lipgloss.Width(line); w > 80 {
-			t.Fatalf("line %d exceeds width 80 (width=%d): %q", i, w, line)
+	runAtSpeed := func(speedIdx int) int {
+		m, err := NewLabModel(400, physics.CondNone, physics.MotionRunFitted, render.DefaultView())
+		if err != nil {
+			t.Fatal(err)
 		}
+		m.speedIdx = speedIdx
+		base := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+		m.lastTick = base
+		for i := 1; i <= 10; i++ {
+			_, _ = m.Update(tickMsg(base.Add(time.Duration(i) * 33 * time.Millisecond)))
+		}
+		return m.cursor
+	}
+	slow := runAtSpeed(0)
+	mid := runAtSpeed(1)
+	fast := runAtSpeed(3)
+	if slow <= 0 || slow >= mid || mid >= fast {
+		t.Fatalf("expected strictly increasing cursor progress: 0.10x=%d 0.25x=%d 1.00x=%d", slow, mid, fast)
 	}
 }
 
-func TestLabModelFits80x24WithCommandBarAndAIPanel(t *testing.T) {
+func TestRenderVisualSnapshots(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		name  string
-		setup func(*LabModel)
-	}{
-		{
-			name: "command_mode_long_jp_input",
-			setup: func(m *LabModel) {
-				m.cmdMode = true
-				m.cmdInput = []rune("これは非常に長い日本語の自然言語コマンド入力テストです743.54mLの線形バネに変えて側面表示にして下死点で止めて理由も詳しく解説してください")
-			},
-		},
-		{
-			name: "loading_mode",
-			setup: func(m *LabModel) {
-				m.aiLoading = true
-				m.aiStatus = "AI: resolving command..."
-			},
-		},
-		{
-			name: "ai_panel_open",
-			setup: func(m *LabModel) {
-				m.aiPanelOpen = true
-				m.aiTitle = "AI / 生き字引 (OFFLINE RAG)"
-				m.aiText = "実測: 743.54mL/none/run_fitted [FEM] strap=ON N3y=+34.2/-12.1mm AI=+0.477 RMSE=0.85mm\n片方向ストラップは下方向の沈み込みに対して引き伸ばされて高い復元力を生みます。\n一方、上方向へ動く際は弛緩して大きな変位を許すため上下非対称性が生じます。\nさらに追加の長い解説行が続いても最大5行以内に収まります。"
-			},
-		},
-		{
-			name: "ai_panel_with_pin_and_status",
-			setup: func(m *LabModel) {
-				_, _ = m.Update(keyMsg("p"))
-				m.statusMsg = "AI (fallback): vol=743.54 strap=linear seek=min"
-				m.aiPanelOpen = true
-				m.aiTitle = "AI / 生き字引 (LLM)"
-				m.aiText = "線形バネに置き換えると片方向ヒンジが失われ、上下対称側へ近づいて FEM との誤差が大きく増加します。追加行も折り返し後に5行以内へ収まります。"
-			},
-		},
-	}
+	gate := newAgeGateModel(t, true, nil)
+	gateV := gate.View()
+	assertFits80x24(t, gateV)
+	t.Logf("=== stageAgeGate (80x24, NO_COLOR=1) ===\n%s", gateV.Content)
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			m, err := NewLabModelWithLLM(physics.ReferenceVolumeML, physics.CondNone, physics.MotionRunFitted, render.DefaultView(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			m.useColor = false
-			_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-			tc.setup(m)
-
-			out := strings.TrimSuffix(m.View(), "\n")
-			lines := strings.Split(out, "\n")
-			if len(lines) > 24 {
-				t.Fatalf("expected <= 24 lines for 80x24 terminal, got %d:\n%s", len(lines), out)
-			}
-			if !strings.HasPrefix(lines[0], "yure") {
-				t.Fatalf("expected header title on line 0, got %q", lines[0])
-			}
-			for i, line := range lines {
-				if w := lipgloss.Width(line); w > 80 {
-					t.Fatalf("line %d exceeds width 80 (width=%d): %q", i, w, line)
-				}
-			}
-		})
+	for _, sz := range []struct{ w, h int }{{120, 34}, {80, 24}} {
+		m, err := NewLabModelWithLLM(300, physics.CondBikini, physics.MotionRunFitted, render.DefaultView(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.useColor = false
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+		v := m.View()
+		assertFitsSize(t, v, sz.w, sz.h)
+		t.Logf("=== stageLab 300mL/bikini/run_fitted (%dx%d, NO_COLOR=1) ===\n%s", sz.w, sz.h, v.Content)
 	}
 }

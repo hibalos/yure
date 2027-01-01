@@ -8,29 +8,35 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/hibalos/yure/internal/ai"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
 )
 
-func assertFits80x24(t *testing.T, out string) []string {
+func assertFitsSize(t *testing.T, v tea.View, maxW, maxH int) []string {
 	t.Helper()
+	out := v.Content
 	trimmed := strings.TrimSuffix(out, "\n")
 	lines := strings.Split(trimmed, "\n")
-	if len(lines) > 24 {
-		t.Fatalf("expected <= 24 lines for 80x24 terminal, got %d:\n%s", len(lines), out)
+	if len(lines) > maxH {
+		t.Fatalf("expected <= %d lines for %dx%d terminal, got %d:\n%s", maxH, maxW, maxH, len(lines), out)
 	}
 	for i, line := range lines {
-		if w := lipgloss.Width(line); w > 80 {
-			t.Fatalf("line %d exceeds width 80 (width=%d): %q", i, w, line)
+		if w := lipgloss.Width(line); w > maxW {
+			t.Fatalf("line %d exceeds width %d (width=%d): %q", i, maxW, w, line)
 		}
 	}
 	if strings.Contains(out, "\x1b[") {
 		t.Fatalf("expected no ANSI escapes when useColor=false:\n%q", out)
 	}
 	return lines
+}
+
+func assertFits80x24(t *testing.T, v tea.View) []string {
+	t.Helper()
+	return assertFitsSize(t, v, 80, 24)
 }
 
 func newAgeGateModel(t *testing.T, showSplash bool, ensureFn ensureClientFunc) *LabModel {
@@ -69,33 +75,62 @@ func TestAgeGateFits80x24(t *testing.T) {
 	if called.Load() != 0 {
 		t.Fatalf("expected ensureClient not called on age gate init, got %d", called.Load())
 	}
+	if m.ageGateAccept {
+		t.Fatal("expected initial age gate selection to be No (ageGateAccept=false)")
+	}
 
-	out := m.View()
-	assertFits80x24(t, out)
+	v := m.View()
+	if !v.AltScreen {
+		t.Fatal("expected AltScreen=true on stageAgeGate")
+	}
+	if v.Cursor != nil {
+		t.Fatal("expected Cursor=nil on stageAgeGate")
+	}
+	lines := assertFits80x24(t, v)
+	out := v.Content
 	assertContainsAll(t, out,
-		"AGE & SCOPE CONFIRMATION / 年齢・対象範囲の確認",
-		"yure は成人モデル（NatuPy v0.1.0, adult=True）を用いた",
-		"2D 軟組織生体力学ワークベンチです。",
-		"• 対象：18 歳以上（成人モデル範囲）",
-		"• 注記：FEM 縮約モデルであり人体での直接実測ではありません",
-		"あなたは 18 歳以上であり、成人モデル範囲に同意しますか？",
-		"[y / Enter] はい（18歳以上・続行）",
-		"[n / Esc / q] いいえ（終了）",
+		"Age confirmation / 年齢確認",
+		"Adult breast soft-tissue biomechanics workbench",
+		"Model estimate, not direct human measurement.",
+		"成人の胸部軟組織の動きを計算する生体力学ワークベンチです",
+		"モデル推定であり人体実測では",
+		"Are you 18 or older? / あなたは 18 歳以上ですか？",
+		"  [ Y ] Yes, continue / はい、続ける",
+		"> [ N ] No, exit / いいえ、終了する",
 	)
-	t.Logf("stageAgeGate 80x24 (NO_COLOR=1):\n%s", out)
+	nonEmpty := 0
+	maxLineW := 0
+	for _, l := range lines {
+		if strings.TrimSpace(l) != "" {
+			nonEmpty++
+		}
+		if w := lipgloss.Width(strings.TrimLeft(l, " ")); w > maxLineW {
+			maxLineW = w
+		}
+	}
+	if nonEmpty != 18 {
+		t.Fatalf("expected 18-line age gate box, got %d non-empty lines:\n%s", nonEmpty, out)
+	}
+	if maxLineW != 72 {
+		t.Fatalf("expected 72-col age gate box, got %d:\n%s", maxLineW, out)
+	}
 }
 
 func TestAgeGateDecline(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name string
-		msg  tea.KeyMsg
+		msgs []tea.KeyPressMsg
 	}{
-		{name: "lower_n", msg: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}}},
-		{name: "upper_N", msg: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'N'}}},
-		{name: "esc", msg: tea.KeyMsg{Type: tea.KeyEsc}},
-		{name: "lower_q", msg: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}}},
-		{name: "ctrl_c", msg: tea.KeyMsg{Type: tea.KeyCtrlC}},
+		{name: "default_enter", msgs: []tea.KeyPressMsg{{Code: tea.KeyEnter}}},
+		{name: "left_then_right_enter", msgs: []tea.KeyPressMsg{{Code: tea.KeyLeft}, {Code: tea.KeyRight}, {Code: tea.KeyEnter}}},
+		{name: "lower_n", msgs: []tea.KeyPressMsg{{Code: 'n', Text: "n"}}},
+		{name: "upper_N", msgs: []tea.KeyPressMsg{{Code: 'N', Text: "N"}}},
+		{name: "fullwidth_n", msgs: []tea.KeyPressMsg{{Code: 'ｎ', Text: "ｎ"}}},
+		{name: "fullwidth_N", msgs: []tea.KeyPressMsg{{Code: 'Ｎ', Text: "Ｎ"}}},
+		{name: keyEsc, msgs: []tea.KeyPressMsg{{Code: tea.KeyEscape}}},
+		{name: "lower_q", msgs: []tea.KeyPressMsg{{Code: 'q', Text: "q"}}},
+		{name: "ctrl_c", msgs: []tea.KeyPressMsg{{Code: 'c', Mod: tea.ModCtrl}}},
 	}
 
 	for _, tc := range cases {
@@ -106,7 +141,10 @@ func TestAgeGateDecline(t *testing.T) {
 				called.Add(1)
 				return nil, func() {}, "", nil
 			})
-			_, cmd := m.Update(tc.msg)
+			var cmd tea.Cmd
+			for _, msg := range tc.msgs {
+				_, cmd = m.Update(msg)
+			}
 			if cmd == nil {
 				t.Fatalf("expected quit cmd for %s", tc.name)
 			}
@@ -153,7 +191,7 @@ func runWarmupFromCmd(t *testing.T, m *LabModel, cmd tea.Cmd) bool {
 	return found
 }
 
-func assertAcceptToSplash(t *testing.T, key tea.KeyMsg) {
+func assertAcceptToSplash(t *testing.T, msgs []tea.KeyPressMsg) {
 	t.Helper()
 	var ensureCalls, cleanCalls atomic.Int32
 	fakeClient := ai.NewClient("http://127.0.0.1:18080")
@@ -162,11 +200,14 @@ func assertAcceptToSplash(t *testing.T, key tea.KeyMsg) {
 		return fakeClient, func() { cleanCalls.Add(1) }, "[yure] auto-started local LLM (test.gguf)", nil
 	})
 
-	_, cmd := m.Update(key)
+	var cmd tea.Cmd
+	for _, msg := range msgs {
+		_, cmd = m.Update(msg)
+	}
 	if m.stage != stageSplash || m.DeclinedAgeGate() || !m.llmWarming {
 		t.Fatalf("unexpected transition state: stage=%d declined=%t warming=%t", m.stage, m.DeclinedAgeGate(), m.llmWarming)
 	}
-	assertContainsAll(t, m.View(), "LLM: warming up...")
+	assertContainsAll(t, m.View().Content, "LLM: warming up...")
 
 	if !runWarmupFromCmd(t, m, cmd) || ensureCalls.Load() != 1 {
 		t.Fatalf("expected ensureClient called once, got %d", ensureCalls.Load())
@@ -174,7 +215,7 @@ func assertAcceptToSplash(t *testing.T, key tea.KeyMsg) {
 	if m.llm != fakeClient || !m.llmReady || m.llmWarming || !strings.Contains(m.statusMsg, "auto-started local LLM") {
 		t.Fatalf("unexpected warmup state: llm=%v ready=%t warming=%t status=%q", m.llm, m.llmReady, m.llmWarming, m.statusMsg)
 	}
-	assertContainsAll(t, m.View(), "LLM: ready")
+	assertContainsAll(t, m.View().Content, "LLM: ready")
 
 	m.Cleanup()
 	m.Cleanup()
@@ -187,17 +228,20 @@ func TestAgeGateAcceptTransitions(t *testing.T) {
 	t.Parallel()
 	acceptKeys := []struct {
 		name string
-		msg  tea.KeyMsg
+		msgs []tea.KeyPressMsg
 	}{
-		{name: "lower_y", msg: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}}},
-		{name: "upper_Y", msg: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'Y'}}},
-		{name: "enter", msg: tea.KeyMsg{Type: tea.KeyEnter}},
+		{name: "lower_y", msgs: []tea.KeyPressMsg{{Code: 'y', Text: "y"}}},
+		{name: "upper_Y", msgs: []tea.KeyPressMsg{{Code: 'Y', Text: "Y"}}},
+		{name: "fullwidth_y", msgs: []tea.KeyPressMsg{{Code: 'ｙ', Text: "ｙ"}}},
+		{name: "fullwidth_Y", msgs: []tea.KeyPressMsg{{Code: 'Ｙ', Text: "Ｙ"}}},
+		{name: "left_then_enter", msgs: []tea.KeyPressMsg{{Code: tea.KeyLeft}, {Code: tea.KeyEnter}}},
+		{name: "tab_then_enter", msgs: []tea.KeyPressMsg{{Code: tea.KeyTab}, {Code: tea.KeyEnter}}},
 	}
 
 	for _, tc := range acceptKeys {
 		t.Run("to_splash_"+tc.name, func(t *testing.T) {
 			t.Parallel()
-			assertAcceptToSplash(t, tc.msg)
+			assertAcceptToSplash(t, tc.msgs)
 		})
 	}
 
@@ -208,9 +252,10 @@ func TestAgeGateAcceptTransitions(t *testing.T) {
 			ensureCalls.Add(1)
 			return ai.NewClient("http://127.0.0.1:18080"), func() {}, "[yure] auto-started local LLM (test.gguf)", nil
 		})
-		_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-		if m.stage != stageLab || m.active == nil {
-			t.Fatalf("expected stageLab with initialized trace, got stage=%d active=%v", m.stage, m.active)
+		_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
+		_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if m.stage != stageLab || m.active == nil || m.focus != focusInput {
+			t.Fatalf("expected stageLab+focusInput with initialized trace, got stage=%d focus=%d active=%v", m.stage, m.focus, m.active)
 		}
 		runWarmupFromCmd(t, m, cmd)
 		if ensureCalls.Load() != 1 || !m.llmReady {
@@ -252,8 +297,6 @@ func TestSplashPhysicsImpulseAndDecay(t *testing.T) {
 	if math.Abs(sp.f1Hz-2.74) > 0.15 {
 		t.Fatalf("expected f₁ ≈ 2.74 Hz, got %.3f Hz", sp.f1Hz)
 	}
-	t.Logf("splash physics: maxY=%+.2fmm minY=%+.2fmm peakAbs=%.2fmm tailPeak=%.2fmm (%.1f%%) maxStrap=%.4f f1=%.2fHz (%.0f BPM)",
-		maxY, minY, peakAbsY, tailPeak, tailPeak/peakAbsY*100, sp.maxStrap, sp.f1Hz, sp.f1BPM)
 }
 
 func TestSplashFits80x24AndTelemetry(t *testing.T) {
@@ -283,9 +326,12 @@ func TestSplashFits80x24AndTelemetry(t *testing.T) {
 
 	for _, idx := range []int{0, peakIdx, len(m.splash.trace.Frames) - 1} {
 		m.splashFrame = idx
-		out := m.View()
-		assertFits80x24(t, out)
-		assertContainsAll(t, out,
+		v := m.View()
+		if v.Cursor != nil || !v.AltScreen {
+			t.Fatalf("expected AltScreen=true and Cursor=nil on splash")
+		}
+		assertFits80x24(t, v)
+		assertContainsAll(t, v.Content,
 			"2D Soft-Tissue Biomechanics Workbench",
 			"N3 y:",
 			"f₁ =",
@@ -296,22 +342,19 @@ func TestSplashFits80x24AndTelemetry(t *testing.T) {
 
 	m.splashFrame = peakIdx
 	m.llmWarming = true
-	peakOut := m.View()
-	assertContainsAll(t, peakOut, "LLM: warming up...")
-	t.Logf("stageSplash peak frame #%d (t=%.2fs) 80x24 (NO_COLOR=1):\n%s",
-		peakIdx, m.splash.trace.Frames[peakIdx].TimeSec, peakOut)
+	assertContainsAll(t, m.View().Content, "LLM: warming up...")
 }
 
 func TestSplashSkipAndAutoAdvance(t *testing.T) {
 	t.Parallel()
 	skipKeys := []struct {
 		name string
-		msg  tea.KeyMsg
+		msg  tea.KeyPressMsg
 	}{
-		{name: "space", msg: tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}},
-		{name: "enter", msg: tea.KeyMsg{Type: tea.KeyEnter}},
-		{name: "esc", msg: tea.KeyMsg{Type: tea.KeyEsc}},
-		{name: "rune_a", msg: tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}}},
+		{name: "space", msg: tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}},
+		{name: "enter", msg: tea.KeyPressMsg{Code: tea.KeyEnter}},
+		{name: "esc", msg: tea.KeyPressMsg{Code: tea.KeyEscape}},
+		{name: "rune_a", msg: tea.KeyPressMsg{Code: 'a', Text: "a"}},
 	}
 
 	for _, tc := range skipKeys {
@@ -328,8 +371,8 @@ func TestSplashSkipAndAutoAdvance(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, _ = m.Update(tc.msg)
-			if m.stage != stageLab || m.active == nil {
-				t.Fatalf("expected skip key %s to transition to stageLab, got stage=%d", tc.name, m.stage)
+			if m.stage != stageLab || m.active == nil || m.focus != focusInput {
+				t.Fatalf("expected skip key %s to transition to stageLab+focusInput, got stage=%d focus=%d", tc.name, m.stage, m.focus)
 			}
 		})
 	}
@@ -346,7 +389,7 @@ func TestSplashSkipAndAutoAdvance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		_, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
 		if cmd == nil {
 			t.Fatal("expected quit cmd on Ctrl+C during splash")
 		}

@@ -235,6 +235,8 @@ func TestConfirmAdultInteractive(t *testing.T) {
 	}{
 		{name: "lower_y", input: "y\n", isTTY: true, wantPrompt: true},
 		{name: "upper_Y", input: "Y\n", isTTY: true, wantPrompt: true},
+		{name: "fullwidth_y", input: "ｙ\n", isTTY: true, wantPrompt: true},
+		{name: "jp_hai", input: "はい\n", isTTY: true, wantPrompt: true},
 		{name: "lower_yes", input: "yes\n", isTTY: true, wantPrompt: true},
 		{name: "upper_YES_eof", input: "  YES ", isTTY: true, wantPrompt: true},
 		{name: "lower_n", input: "n\n", isTTY: true, wantErr: true, wantPrompt: true},
@@ -256,7 +258,8 @@ func TestConfirmAdultInteractive(t *testing.T) {
 			} else if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			hasPrompt := strings.Contains(stderr.String(), "あなたは 18 歳以上ですか？")
+			hasPrompt := strings.Contains(stderr.String(), "Are you 18 or older?") &&
+				strings.Contains(stderr.String(), "あなたは 18 歳以上ですか？")
 			if hasPrompt != tt.wantPrompt {
 				t.Fatalf("hasPrompt=%t, want %t (stderr=%q)", hasPrompt, tt.wantPrompt, stderr.String())
 			}

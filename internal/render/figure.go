@@ -6,8 +6,14 @@ import (
 	"slices"
 	"strings"
 
+	"charm.land/lipgloss/v2"
 	"github.com/hibalos/yure/internal/physics"
+	"github.com/mattn/go-runewidth"
 )
+
+func init() {
+	runewidth.DefaultCondition.EastAsianWidth = false
+}
 
 const (
 	runBandLowHz  = 2.70
@@ -111,22 +117,28 @@ func extractOrbitSeries(tr *physics.Trace, plane ViewPlane, useFEM bool) [][2]fl
 	return out
 }
 
-func orbitCanvases3(cols [3]TraceColumn, opts FigureOptions) (cvs [3]*BrailleCanvas, vp Viewport) {
-	var series [3][][2]float64
+func orbitCanvases(cols []TraceColumn, primary *physics.Trace, plane ViewPlane, colW, colH, cursor int) (cvs []*BrailleCanvas, vp Viewport) {
+	series := make([][][2]float64, len(cols))
 	for i, col := range cols {
-		series[i] = extractOrbitSeries(col.Trace, opts.View.Plane, col.UseFEM)
+		series[i] = extractOrbitSeries(col.Trace, plane, col.UseFEM)
 	}
-	vp = FitUniformViewport(opts.ColW, opts.ColH, series[0], series[1], series[2])
-	primary := cols[opts.PrimaryIndex].Trace
+	vp = FitUniformViewport(colW, colH, series...)
+	cvs = make([]*BrailleCanvas, len(cols))
 	for i, col := range cols {
-		cv := NewBrailleCanvas(opts.ColW, opts.ColH)
+		cv := NewBrailleCanvas(colW, colH)
 		vp.DrawAxes(cv)
 		if len(series[i]) > 0 && col.Trace != nil {
-			cur := cursorForColumn(col, primary, opts.Cursor)
+			cur := cursorForColumn(col, primary, cursor)
 			vp.DrawTrajectoryCycle(cv, series[i], col.Color, cur, isCyclicMotion(col.Trace.Motion))
 		}
 		cvs[i] = cv
 	}
+	return cvs, vp
+}
+
+func orbitCanvases3(cols [3]TraceColumn, opts FigureOptions) (cvs [3]*BrailleCanvas, vp Viewport) {
+	list, vp := orbitCanvases(cols[:], cols[opts.PrimaryIndex].Trace, opts.View.Plane, opts.ColW, opts.ColH, opts.Cursor)
+	copy(cvs[:], list)
 	return cvs, vp
 }
 
@@ -171,11 +183,12 @@ func padMetricCell(s string, width int) string {
 	if width <= 0 {
 		return ""
 	}
-	r := []rune(s)
-	if len(r) > width {
-		return string(r[:width])
+	clipped := truncatePlain(s, width)
+	sw := lipgloss.Width(clipped)
+	if sw >= width {
+		return clipped
 	}
-	return s + strings.Repeat(" ", width-len(r))
+	return clipped + strings.Repeat(" ", width-sw)
 }
 
 // Compare3 renders a generic 3-column Braille comparison with shared 1:1 mm/dot scale,
@@ -342,29 +355,24 @@ func FigurePhysBone(res *physics.PhysBoneComparisonResult, opts FigureOptions) s
 }
 
 func visibleLen(s string) int {
-	n := 0
-	inEsc := false
-	for _, r := range s {
-		if inEsc {
-			if r == 'm' {
-				inEsc = false
-			}
-			continue
-		}
-		if r == '\x1b' {
-			inEsc = true
-			continue
-		}
-		n++
-	}
-	return n
+	return lipgloss.Width(s)
 }
 
 func truncatePlain(s string, maxW int) string {
-	if maxW <= 0 || len([]rune(s)) <= maxW {
+	if maxW <= 0 || lipgloss.Width(s) <= maxW {
 		return s
 	}
-	return string([]rune(s)[:maxW])
+	var b strings.Builder
+	w := 0
+	for _, r := range s {
+		rw := lipgloss.Width(string(r))
+		if w+rw > maxW {
+			break
+		}
+		b.WriteRune(r)
+		w += rw
+	}
+	return b.String()
 }
 
 func formatHeaderTime(primary *physics.Trace, opts FigureOptions) (tStr, shortTStr string) {
@@ -443,7 +451,7 @@ func formatPtPCell(col TraceColumn, colW int) string {
 	}
 	delta := (ptp - fPtP) / fPtP * 100.0
 	long := fmt.Sprintf("%.1f mm (vs FEM %+.1f%%)", ptp, delta)
-	if len([]rune(long)) <= colW {
+	if lipgloss.Width(long) <= colW {
 		return long
 	}
 	return fmt.Sprintf("%.1fmm (FEM %+.1f%%)", ptp, delta)

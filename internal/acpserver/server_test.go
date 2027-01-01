@@ -351,8 +351,11 @@ func TestAgeGateWithoutAdult(t *testing.T) {
 	if resp.StopReason != acp.StopReasonEndTurn || len(starts) != 0 || llmHits.Load() != 0 {
 		t.Fatalf("unexpected pre-confirm state: stop=%q starts=%d hits=%d", resp.StopReason, len(starts), llmHits.Load())
 	}
-	if !strings.Contains(msg, "18") || !strings.Contains(msg, "NatuPy") {
-		t.Fatalf("expected age gate disclosure message, got:\n%s", msg)
+	if !strings.Contains(msg, "Age confirmation / 年齢確認") ||
+		!strings.Contains(msg, "Are you 18 or older?") ||
+		!strings.Contains(msg, "あなたは 18 歳以上ですか？") ||
+		!strings.Contains(msg, "NatuPy") {
+		t.Fatalf("expected bilingual age gate disclosure message, got:\n%s", msg)
 	}
 
 	// Decline keeps the gate locked.

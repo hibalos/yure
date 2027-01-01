@@ -8,13 +8,51 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/hibalos/yure/internal/ai"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/recipe"
 	"github.com/hibalos/yure/internal/render"
+	"github.com/mattn/go-runewidth"
+	"golang.org/x/text/unicode/norm"
+)
+
+func init() {
+	runewidth.DefaultCondition.EastAsianWidth = false
+}
+
+type focusMode int
+
+const (
+	focusInput focusMode = iota
+	focusCanvas
+	focusSettings
+	focusHelp
+)
+
+const (
+	maxInputHistory  = 100
+	inputPromptPlain = "AI › "
+	inputPromptWidth = 5
+	inputPlaceholder = "質問や操作をどうぞ（例: スポーツブラに替えて）"
+
+	keyCtrlC = "ctrl+c"
+	keyEnter = "enter"
+	keyEsc   = "esc"
+	keyTab   = "tab"
+	keyLeft  = "left"
+	keyRight = "right"
+)
+
+var pasteReplacer = strings.NewReplacer(
+	"\r\n", " ",
+	"\r", " ",
+	"\n", " ",
+	"\t", " ",
 )
 
 type tickMsg time.Time
@@ -43,6 +81,8 @@ type pinnedSnapshot struct {
 // LabModel holds the state for the interactive yure lab TUI.
 type LabModel struct {
 	stage            labStage
+	focus            focusMode
+	ageGateAccept    bool
 	showSplash       bool
 	declinedAgeGate  bool
 	splash           *splashData
@@ -76,14 +116,18 @@ type LabModel struct {
 	pinned           *pinnedSnapshot
 	statusMsg        string
 	llm              *ai.Client
-	cmdMode          bool
-	cmdInput         []rune
+	input            textinput.Model
+	history          []string
+	historyIdx       int
+	historyDraft     string
 	aiReqID          int
 	aiLoading        bool
 	aiStatus         string
 	aiPanelOpen      bool
 	aiTitle          string
 	aiText           string
+	aiScroll         int
+	settingsCursor   settingItem
 	width            int
 	height           int
 	useColor         bool
@@ -100,6 +144,54 @@ var (
 	labLenses = render.LabLenses()
 	labSpeeds = []float64{0.1, 0.25, 0.5, 1.0}
 )
+
+func newLabTextInput() textinput.Model {
+	ti := textinput.New()
+	ti.Prompt = ""
+	ti.Placeholder = ""
+	ti.SetVirtualCursor(false)
+	ti.CharLimit = 400
+	return ti
+}
+
+func (m *LabModel) syncInputAppearance(w int) {
+	inputW := max(10, w-inputPromptWidth-1)
+	m.input.SetWidth(inputW)
+	var styles textinput.Styles
+	if !m.useColor {
+		styles.Focused = textinput.StyleState{
+			Text:        lipgloss.NewStyle(),
+			Placeholder: lipgloss.NewStyle(),
+			Suggestion:  lipgloss.NewStyle(),
+			Prompt:      lipgloss.NewStyle(),
+		}
+		styles.Blurred = styles.Focused
+		styles.Cursor = textinput.CursorStyle{
+			Shape: tea.CursorBar,
+			Blink: true,
+		}
+		m.input.SetStyles(styles)
+		return
+	}
+	styles = textinput.DefaultDarkStyles()
+	styles.Focused.Text = lipgloss.NewStyle().Foreground(lipgloss.Color(colorBright))
+	styles.Blurred.Text = lipgloss.NewStyle().Foreground(lipgloss.Color(colorText))
+	styles.Focused.Prompt = lipgloss.NewStyle()
+	styles.Blurred.Prompt = lipgloss.NewStyle()
+	styles.Cursor.Color = lipgloss.Color(colorAccent)
+	styles.Cursor.Shape = tea.CursorBar
+	styles.Cursor.Blink = true
+	m.input.SetStyles(styles)
+}
+
+func (m *LabModel) setFocus(mode focusMode) tea.Cmd {
+	m.focus = mode
+	if mode == focusInput {
+		return m.input.Focus()
+	}
+	m.input.Blur()
+	return nil
+}
 
 // NewLabModel creates a LabModel initialized on the requested volume, condition, motion, and view.
 func NewLabModel(vol float64, cond string, motion physics.MotionPreset, view render.ViewSpec) (*LabModel, error) {
@@ -149,6 +241,8 @@ func NewLabModelWithOptions(opts LabOptions) (*LabModel, error) {
 
 	lm := &LabModel{
 		stage:          stage,
+		focus:          focusInput,
+		ageGateAccept:  false,
 		showSplash:     opts.ShowSplash,
 		autoClientOpts: autoOpts,
 		llmGuard:       &llmCleanupGuard{},
@@ -163,19 +257,20 @@ func NewLabModelWithOptions(opts LabOptions) (*LabModel, error) {
 		damping:        1.0,
 		playing:        true,
 		llm:            opts.LLM,
+		input:          newLabTextInput(),
+		historyIdx:     -1,
 		statusMsg:      opts.InitialStatus,
 		useColor:       !render.NoColor(),
-		width:          96,
-		height:         32,
+		width:          defaultLabWidth,
+		height:         defaultLabHeight,
 	}
+	lm.syncInputAppearance(lm.width)
 
 	switch stage {
 	case stageAgeGate:
 		// Do not run physics splash, simulation, or LLM warmup before 18+ confirmation.
-		if opts.ShowAgeGate {
-			lm.width = defaultTermWidth
-			lm.height = defaultTermHeight
-		}
+		lm.width = defaultTermWidth
+		lm.height = defaultTermHeight
 	case stageSplash:
 		sp, err := initSplashTrace()
 		if err != nil {
@@ -183,6 +278,7 @@ func NewLabModelWithOptions(opts LabOptions) (*LabModel, error) {
 		}
 		lm.splash = sp
 	case stageLab:
+		lm.input.Focus()
 		if err := lm.recompute(); err != nil {
 			return nil, err
 		}
@@ -290,7 +386,7 @@ func (m *LabModel) recompute() error {
 
 func (m *LabModel) applyRecompute() {
 	if err := m.recompute(); err != nil {
-		m.statusMsg = "Simulation error: " + err.Error()
+		m.statusMsg = "計算エラー: " + err.Error()
 	}
 }
 
@@ -335,12 +431,13 @@ func (m *LabModel) handleLabTick(msg tickMsg) tea.Cmd {
 	return m.tickCmd()
 }
 
-// Update handles terminal resize, animation ticks, async AI responses, and keyboard controls.
+// Update handles terminal resize, paste events, animation ticks, async AI responses, and keyboard controls.
 func (m *LabModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m.syncInputAppearance(m.width)
 		return m, nil
 	case llmWarmupDoneMsg:
 		m.handleLLMWarmupDone(msg)
@@ -353,21 +450,48 @@ func (m *LabModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.handleCmdResolved(msg)
 	case labExplainDoneMsg:
 		return m, m.handleExplainDone(msg)
-	case tea.KeyMsg:
-		switch m.stage {
-		case stageAgeGate:
-			return m, m.handleAgeGateKey(msg)
-		case stageSplash:
-			return m, m.handleSplashKey(msg)
-		case stageLab:
-			if m.cmdMode {
-				return m, m.handleCmdModeKey(msg)
-			}
-			m.statusMsg = ""
-			return m, m.handleKey(msg.String())
-		}
+	case tea.PasteMsg:
+		return m, m.handlePaste(msg)
+	case tea.KeyPressMsg:
+		return m, m.handleStageKey(msg)
 	}
 	return m, nil
+}
+
+func (m *LabModel) handleStageKey(msg tea.KeyPressMsg) tea.Cmd {
+	switch m.stage {
+	case stageAgeGate:
+		return m.handleAgeGateKey(msg)
+	case stageSplash:
+		return m.handleSplashKey(msg)
+	case stageLab:
+		switch m.focus {
+		case focusInput:
+			return m.handleInputKey(msg)
+		case focusCanvas:
+			return m.handleCanvasKey(msg)
+		case focusSettings:
+			return m.handleSettingsKey(msg)
+		case focusHelp:
+			return m.handleHelpKey(msg)
+		}
+	}
+	return nil
+}
+
+func (m *LabModel) handlePaste(msg tea.PasteMsg) tea.Cmd {
+	if m.stage != stageLab || m.focus == focusSettings || m.focus == focusHelp {
+		return nil
+	}
+	var focusCmd tea.Cmd
+	if m.focus != focusInput {
+		focusCmd = m.setFocus(focusInput)
+	}
+	cleaned := pasteReplacer.Replace(norm.NFC.String(msg.Content))
+	m.historyIdx = -1
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(tea.PasteMsg{Content: cleaned})
+	return batchNonNil(focusCmd, cmd)
 }
 
 func (m *LabModel) resolveCmdAsync(reqID int, query string) tea.Cmd {
@@ -408,7 +532,7 @@ func (m *LabModel) handleCmdResolved(msg labCmdResolvedMsg) tea.Cmd {
 	}
 	if msg.res.Command.NeedsExplain() {
 		m.aiLoading = true
-		m.aiStatus = "AI: generating explanation..."
+		m.aiStatus = "AI: 解説を生成中…"
 		if applied != "" {
 			m.statusMsg = fmt.Sprintf("AI (%s): %s", source, applied)
 		}
@@ -433,6 +557,7 @@ func (m *LabModel) handleExplainDone(msg labExplainDoneMsg) tea.Cmd {
 	m.aiLoading = false
 	m.aiStatus = ""
 	m.aiPanelOpen = true
+	m.aiScroll = 0
 	if msg.res.FromLLM {
 		m.aiTitle = "AI / 生き字引 (LLM)"
 	} else {
@@ -442,75 +567,227 @@ func (m *LabModel) handleExplainDone(msg labExplainDoneMsg) tea.Cmd {
 	return nil
 }
 
-func (m *LabModel) handleCmdModeKey(msg tea.KeyMsg) tea.Cmd {
-	if msg.Type == tea.KeyCtrlC {
-		return tea.Quit
+func (m *LabModel) pushHistory(query string) {
+	if query == "" {
+		return
 	}
-	if msg.Type == tea.KeyEsc {
-		m.cmdMode = false
-		m.cmdInput = nil
-		return nil
-	}
-	if msg.Type == tea.KeyEnter {
-		query := strings.TrimSpace(string(m.cmdInput))
-		m.cmdMode = false
-		m.cmdInput = nil
-		if query == "" {
-			return nil
-		}
-		m.aiReqID++
-		m.aiLoading = true
-		m.aiStatus = "AI: resolving command..."
-		return m.resolveCmdAsync(m.aiReqID, query)
-	}
-	if msg.Type == tea.KeyBackspace {
-		if len(m.cmdInput) > 0 {
-			m.cmdInput = m.cmdInput[:len(m.cmdInput)-1]
-		}
-		return nil
-	}
-	if msg.Type == tea.KeyCtrlU {
-		m.cmdInput = nil
-		return nil
-	}
-	if msg.Type == tea.KeySpace {
-		m.cmdInput = append(m.cmdInput, ' ')
-		return nil
-	}
-	if msg.Type == tea.KeyRunes {
-		for _, r := range msg.Runes {
-			if r != '\r' && r != '\n' {
-				m.cmdInput = append(m.cmdInput, r)
-			}
+	if len(m.history) == 0 || m.history[len(m.history)-1] != query {
+		m.history = append(m.history, query)
+		if len(m.history) > maxInputHistory {
+			m.history = m.history[len(m.history)-maxInputHistory:]
 		}
 	}
-	return nil
 }
 
-func (m *LabModel) handleKey(key string) tea.Cmd {
+func (m *LabModel) historyPrev() {
+	if len(m.history) == 0 {
+		return
+	}
+	if m.historyIdx == -1 {
+		m.historyDraft = m.input.Value()
+		m.historyIdx = len(m.history) - 1
+	} else if m.historyIdx > 0 {
+		m.historyIdx--
+	}
+	m.input.SetValue(m.history[m.historyIdx])
+	m.input.CursorEnd()
+}
+
+func (m *LabModel) historyNext() {
+	if m.historyIdx == -1 {
+		return
+	}
+	if m.historyIdx < len(m.history)-1 {
+		m.historyIdx++
+		m.input.SetValue(m.history[m.historyIdx])
+	} else {
+		m.historyIdx = -1
+		m.input.SetValue(m.historyDraft)
+		m.historyDraft = ""
+	}
+	m.input.CursorEnd()
+}
+
+func (m *LabModel) submitInput() tea.Cmd {
+	query := strings.TrimSpace(norm.NFC.String(m.input.Value()))
+	m.input.Reset()
+	m.historyIdx = -1
+	m.historyDraft = ""
+	if query == "" {
+		return nil
+	}
+	m.pushHistory(query)
+	m.aiReqID++
+	m.aiLoading = true
+	m.aiStatus = "AI: 質問を読み取っています…"
+	m.aiScroll = 0
+	return m.resolveCmdAsync(m.aiReqID, query)
+}
+
+func (m *LabModel) cancelAILoading() {
+	m.aiReqID++
+	m.aiLoading = false
+	m.aiStatus = ""
+	m.statusMsg = "AI の回答待ちをキャンセルしました。"
+}
+
+func (m *LabModel) closeAI() {
+	m.aiReqID++
+	m.aiPanelOpen = false
+	m.aiLoading = false
+	m.aiStatus = ""
+	m.aiTitle = ""
+	m.aiText = ""
+	m.aiScroll = 0
+}
+
+func (m *LabModel) stepFrame(delta int) {
+	m.playing = false
+	if m.active == nil || len(m.active.Frames) == 0 {
+		return
+	}
+	n := len(m.active.Frames)
+	m.cursor = (m.cursor + delta + n) % n
+	m.simTime = float64(m.cursor) * m.active.DT
+}
+
+func isSpaceKey(key string) bool {
+	return key == "space" || key == " " || key == "　"
+}
+
+func (m *LabModel) handleInputEmptyNav(key string) bool {
+	if m.input.Value() != "" {
+		return false
+	}
+	switch {
+	case isSpaceKey(key):
+		m.playing = !m.playing
+		return true
+	case key == keyLeft:
+		m.stepFrame(-1)
+		return true
+	case key == keyRight:
+		m.stepFrame(1)
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *LabModel) handleInputKey(msg tea.KeyPressMsg) tea.Cmd {
+	key := msg.String()
+	switch key {
+	case keyCtrlC:
+		return tea.Quit
+	case keyEnter:
+		return m.submitInput()
+	case keyTab:
+		return m.setFocus(focusCanvas)
+	case keyEsc:
+		if m.aiLoading {
+			m.cancelAILoading()
+			return nil
+		}
+		return m.setFocus(focusCanvas)
+	case "up":
+		m.historyPrev()
+		return nil
+	case "down":
+		m.historyNext()
+		return nil
+	case "pgup":
+		m.scrollAI(-3)
+		return nil
+	case "pgdown":
+		m.scrollAI(3)
+		return nil
+	}
+	if m.handleInputEmptyNav(key) {
+		return nil
+	}
+	if m.historyIdx != -1 {
+		m.historyIdx = -1
+	}
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(msg)
+	return cmd
+}
+
+func containsNonASCII(s string) bool {
+	for _, r := range s {
+		if r > unicode.MaxASCII {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *LabModel) handleCanvasActionKey(key string) (tea.Cmd, bool) {
+	switch key {
+	case "q", keyCtrlC:
+		return tea.Quit, true
+	case keyTab, keyEnter, ":":
+		return m.setFocus(focusInput), true
+	case keyEsc:
+		m.dismissAIOnEsc()
+		return nil, true
+	case "s":
+		return m.openSettings(settingLens), true
+	case "a":
+		return m.openSettings(settingStrap), true
+	case "?":
+		return m.setFocus(focusHelp), true
+	case "x":
+		m.closeAI()
+		return nil, true
+	case "pgup":
+		m.scrollAI(-3)
+		return nil, true
+	case "pgdown":
+		m.scrollAI(3)
+		return nil, true
+	case "p", "b":
+		m.pinBaseline()
+		return nil, true
+	case "P":
+		m.pinned = nil
+		m.statusMsg = "基準ピンを解除しました。"
+		return nil, true
+	case "e":
+		m.exportSnapshot()
+		return nil, true
+	default:
+		return nil, false
+	}
+}
+
+func (m *LabModel) dismissAIOnEsc() {
+	if m.aiLoading {
+		m.cancelAILoading()
+		return
+	}
+	if m.aiPanelOpen {
+		m.closeAI()
+	}
+}
+
+func (m *LabModel) handleCanvasKey(msg tea.KeyPressMsg) tea.Cmd {
+	key := msg.String()
+	m.statusMsg = ""
+
 	if m.handlePlaybackKey(key) || m.handleModelKey(key) {
 		return nil
 	}
-	switch key {
-	case "q", "ctrl+c", "esc":
-		return tea.Quit
-	case ":":
-		m.cmdMode = true
-		m.cmdInput = nil
-	case "x":
-		m.aiReqID++
-		m.aiPanelOpen = false
-		m.aiLoading = false
-		m.aiStatus = ""
-		m.aiTitle = ""
-		m.aiText = ""
-	case "p", "b":
-		m.pinBaseline()
-	case "P":
-		m.pinned = nil
-		m.statusMsg = "Cleared pinned baseline."
-	case "e":
-		m.exportSnapshot()
+	if cmd, handled := m.handleCanvasActionKey(key); handled {
+		return cmd
+	}
+	if containsNonASCII(msg.Text) {
+		focusCmd := m.setFocus(focusInput)
+		cleaned := pasteReplacer.Replace(norm.NFC.String(msg.Text))
+		m.historyIdx = -1
+		var inputCmd tea.Cmd
+		m.input, inputCmd = m.input.Update(tea.PasteMsg{Content: cleaned})
+		return batchNonNil(focusCmd, inputCmd)
 	}
 	return nil
 }
@@ -771,28 +1048,20 @@ func (m *LabModel) buildLabSnapshot() ai.LabSnapshot {
 }
 
 func (m *LabModel) handlePlaybackKey(key string) bool {
-	switch key {
-	case " ":
+	switch {
+	case isSpaceKey(key):
 		m.playing = !m.playing
-	case ",", "left", "h":
-		m.playing = false
-		if n := len(m.active.Frames); n > 0 {
-			m.cursor = (m.cursor - 1 + n) % n
-			m.simTime = float64(m.cursor) * m.active.DT
-		}
-	case ".", "right":
-		m.playing = false
-		if n := len(m.active.Frames); n > 0 {
-			m.cursor = (m.cursor + 1) % n
-			m.simTime = float64(m.cursor) * m.active.DT
-		}
-	case "[":
+	case key == "," || key == keyLeft || key == "h":
+		m.stepFrame(-1)
+	case key == "." || key == keyRight:
+		m.stepFrame(1)
+	case key == "[":
 		m.speedIdx = max(0, m.speedIdx-1)
-	case "]":
+	case key == "]":
 		m.speedIdx = min(len(labSpeeds)-1, m.speedIdx+1)
-	case "tab":
+	case key == "w":
 		m.viewIdx = (m.viewIdx + 1) % len(labViews)
-	case "g":
+	case key == "g":
 		m.showPtMap = !m.showPtMap
 	default:
 		return false
@@ -803,7 +1072,7 @@ func (m *LabModel) handlePlaybackKey(key string) bool {
 func (m *LabModel) switchToAblationForParts() {
 	if m.lensIdx != 0 {
 		m.lensIdx = 0
-		m.statusMsg = "Switched to ABLATION lens for part toggle."
+		m.statusMsg = "部品変更のためモデル比較に切り替えました。"
 	}
 }
 
@@ -811,7 +1080,7 @@ func (m *LabModel) handleModelKey(key string) bool {
 	switch key {
 	case "l":
 		m.lensIdx = (m.lensIdx + 1) % len(labLenses)
-		m.statusMsg = "Lens: " + labLenses[m.lensIdx].Label()
+		m.statusMsg = "比べかた: " + labLensLabel(labLenses[m.lensIdx])
 	case "v":
 		m.volIdx = (m.volIdx + 1) % len(physics.VolumesML)
 	case "V":
@@ -830,14 +1099,14 @@ func (m *LabModel) handleModelKey(key string) bool {
 		m.parts.Quad = !m.parts.Quad
 	case "3":
 		if physics.VolumesML[m.volIdx] == physics.ReferenceVolumeML {
-			m.statusMsg = "Velocity/Force terms are n/a for 743.54 mL."
+			m.statusMsg = "743.54 mL では速度項・力の項は対象外（n/a）です。"
 			return true
 		}
 		m.switchToAblationForParts()
 		m.parts.Velocity = !m.parts.Velocity
 	case "4":
 		if physics.VolumesML[m.volIdx] == physics.ReferenceVolumeML {
-			m.statusMsg = "Velocity/Force terms are n/a for 743.54 mL."
+			m.statusMsg = "743.54 mL では速度項・力の項は対象外（n/a）です。"
 			return true
 		}
 		m.switchToAblationForParts()
@@ -859,16 +1128,18 @@ func (m *LabModel) pinBaseline() {
 	maxY, minY, _ := m.active.TipRangeMM()
 	rmse, hasFEM := m.active.RMSE19MM()
 	m.pinned = &pinnedSnapshot{
-		Label: fmt.Sprintf("%smL/%s/%s strap=%s quad=%t hist=%t",
-			physics.FormatVolume(m.active.VolumeML), m.active.Condition, m.active.Motion,
-			m.parts.Strap.String(), m.parts.Quad, m.parts.History),
+		Label: fmt.Sprintf("%smL/%s/%s strap=%s",
+			physics.FormatVolume(m.active.VolumeML),
+			labCondLabel(m.active.Condition),
+			labMotionLabel(m.active.Motion),
+			labStrapLabel(m.parts.Strap)),
 		MaxY:   maxY,
 		MinY:   minY,
 		AI:     physics.AsymmetryIndex(maxY, minY),
 		RMSE:   rmse,
 		HasFEM: hasFEM,
 	}
-	m.statusMsg = "Pinned baseline for A/B delta comparison."
+	m.statusMsg = "現在の状態を比較基準としてピン留めしました。"
 }
 
 func (m *LabModel) exportSnapshot() {
@@ -886,303 +1157,30 @@ func (m *LabModel) exportSnapshot() {
 	}
 	tomlPath, mdPath, err := recipe.ExportBundle("exports", exp, m.active, m.twin, m.cursor)
 	if err != nil {
-		m.statusMsg = "Export failed: " + err.Error()
+		m.statusMsg = "出力に失敗しました: " + err.Error()
 		return
 	}
-	m.statusMsg = fmt.Sprintf("Exported %s & %s", tomlPath, mdPath)
+	m.statusMsg = fmt.Sprintf("出力しました: %s / %s", tomlPath, mdPath)
 }
 
-func boolTag(b bool) string {
-	if b {
-		return "ON"
-	}
-	return "OFF"
-}
-
-func runeDisplayWidth(r rune) int {
-	if r >= 0x20 && r <= 0x7e {
-		return 1
-	}
-	return lipgloss.Width(string(r))
-}
-
-func truncateLine(s string, maxW int) string {
-	if maxW <= 0 || lipgloss.Width(s) <= maxW {
-		return s
-	}
-	var b strings.Builder
-	w := 0
-	for _, r := range s {
-		rw := runeDisplayWidth(r)
-		if w+rw > maxW {
-			break
-		}
-		b.WriteRune(r)
-		w += rw
-	}
-	return b.String()
-}
-
-func formatCmdBar(input []rune, maxW int) string {
-	const prefix = ": > "
-	const cursor = "█"
-	full := prefix + string(input) + cursor
-	if maxW <= 0 || lipgloss.Width(full) <= maxW {
-		return full
-	}
-	const ellipsis = "…"
-	budget := maxW - lipgloss.Width(prefix) - lipgloss.Width(cursor) - lipgloss.Width(ellipsis)
-	if budget <= 0 {
-		return truncateLine(full, maxW)
-	}
-	tail := make([]rune, 0, len(input))
-	w := 0
-	for _, r := range slices.Backward(input) {
-		rw := runeDisplayWidth(r)
-		if w+rw > budget {
-			break
-		}
-		tail = append(tail, r)
-		w += rw
-	}
-	slices.Reverse(tail)
-	return prefix + ellipsis + string(tail) + cursor
-}
-
-func wrapText(text string, maxW, maxLines int) []string {
-	if maxLines <= 0 {
-		return nil
-	}
-	maxW = max(2, maxW)
-	var lines []string
-	for raw := range strings.SplitSeq(text, "\n") {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		var cur strings.Builder
-		w := 0
-		for _, r := range trimmed {
-			rw := runeDisplayWidth(r)
-			if w > 0 && w+rw > maxW {
-				lines = append(lines, cur.String())
-				cur.Reset()
-				w = 0
-				if r == ' ' {
-					continue
-				}
-			}
-			cur.WriteRune(r)
-			w += rw
-		}
-		if cur.Len() > 0 {
-			lines = append(lines, cur.String())
-		}
-	}
-	if len(lines) <= maxLines {
-		return lines
-	}
-	out := lines[:maxLines]
-	const ellipsis = "…"
-	ellW := lipgloss.Width(ellipsis)
-	out[maxLines-1] = truncateLine(out[maxLines-1], max(1, maxW-ellW)) + ellipsis
-	return out
-}
-
-func (m *LabModel) styleLine(color, s string) string {
-	if !m.useColor {
-		return s
-	}
-	return lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Render(s)
-}
-
-func (m *LabModel) panelLayout() (colW, colH int, aiLines []string) {
-	colW = min(34, max(16, (m.width-6)/3))
-	topStraps, _ := m.active.TopActiveStraps(4)
-	strapLines := max(1, len(topStraps))
-	nonAIOverhead := 9 + strapLines + 2 // figure non-canvas (incl. PtP row) + PARTS + help
-	if m.height > 26 {
-		nonAIOverhead++
-	}
-	if m.pinned != nil {
-		nonAIOverhead++
-	}
-	if m.statusMsg != "" {
-		nonAIOverhead++
-	}
-	if m.cmdMode || m.aiLoading {
-		nonAIOverhead++
-	}
-	if m.showPtMap {
-		nonAIOverhead += 7
-	}
-
-	if m.aiPanelOpen && m.aiText != "" {
-		availForAI := max(2, m.height-nonAIOverhead-4)
-		aiMaxLines := min(5, availForAI)
-		title := m.aiTitle
-		if title == "" {
-			title = "AI / 生き字引"
-		}
-		header := truncateLine("── "+title+" ([x] close) ──", m.width)
-		bodyWidth := max(10, m.width-2)
-		if m.width <= 0 {
-			bodyWidth = 78
-		}
-		wrapped := wrapText(m.aiText, bodyWidth, aiMaxLines-1)
-		aiLines = make([]string, 0, 1+len(wrapped))
-		aiLines = append(aiLines, header)
-		for _, l := range wrapped {
-			aiLines = append(aiLines, "  "+l)
-		}
-		overhead := nonAIOverhead + len(aiLines)
-		colH = min(16, max(4, m.height-overhead))
-		return colW, colH, aiLines
-	}
-
-	minH := 6
-	if m.cmdMode || m.aiLoading {
-		minH = 4
-	}
-	colH = min(16, max(minH, m.height-nonAIOverhead))
-	return colW, colH, nil
-}
-
-// View renders the active startup stage or the interactive workbench frame.
-func (m *LabModel) View() string {
+// View renders the active startup stage or workbench frame as a Bubble Tea v2 View.
+func (m *LabModel) View() tea.View {
+	var content string
+	var cur *tea.Cursor
 	switch m.stage {
 	case stageAgeGate:
-		return m.viewAgeGate()
+		content = m.viewAgeGate()
 	case stageSplash:
-		return m.viewSplash()
+		content = m.viewSplash()
 	case stageLab:
-		return m.viewLab()
+		content, cur = m.viewLab()
 	default:
-		return m.viewLab()
+		content, cur = m.viewLab()
 	}
-}
-
-func (m *LabModel) viewLab() string {
-	if m.active == nil {
-		return "loading..."
-	}
-
-	colW, colH, aiLines := m.panelLayout()
-	opts := render.FigureOptions{
-		View:     labViews[m.viewIdx],
-		Cursor:   m.cursor,
-		ColW:     colW,
-		ColH:     colH,
-		MaxWidth: m.width,
-		UseColor: m.useColor,
-	}
-	var fig string
-	switch labLenses[m.lensIdx] {
-	case render.LensGarment:
-		if m.garmentRes != nil {
-			fig = render.FigureGarment(m.garmentRes, opts)
-		} else {
-			fig = render.Figure(m.active, m.twin, opts)
-		}
-	case render.LensFPS:
-		if m.fpsRes != nil {
-			fig = render.FigureFPS(m.fpsRes, opts)
-		} else {
-			fig = render.Figure(m.active, m.twin, opts)
-		}
-	case render.LensPhysBone:
-		if m.physboneRes != nil {
-			fig = render.FigurePhysBone(m.physboneRes, opts)
-		} else {
-			fig = render.Figure(m.active, m.twin, opts)
-		}
-	case render.LensAblation:
-		fig = render.Figure(m.active, m.twin, opts)
-	}
-	var sb strings.Builder
-	sb.WriteString(fig)
-
-	if m.showPtMap && m.cursor < len(m.active.Frames) {
-		sb.WriteString("\n")
-		sb.WriteString(render.PointMap19(m.active.Frames[m.cursor], m.useColor))
-	}
-
-	m.writeFooter(&sb, aiLines)
-	return sb.String()
-}
-
-func (m *LabModel) writeAIPanelLines(sb *strings.Builder, aiLines []string) {
-	for i, line := range aiLines {
-		color := "252"
-		if i == 0 {
-			color = "45"
-		}
-		sb.WriteString(m.styleLine(color, truncateLine(line, m.width)) + "\n")
-	}
-}
-
-func (m *LabModel) writeCmdOrLoadingBar(sb *strings.Builder) {
-	if m.cmdMode {
-		sb.WriteString(m.styleLine("228", formatCmdBar(m.cmdInput, m.width)) + "\n")
-		return
-	}
-	if !m.aiLoading {
-		return
-	}
-	msg := m.aiStatus
-	if msg == "" {
-		msg = "AI: resolving command..."
-	}
-	sb.WriteString(m.styleLine("117", truncateLine(msg, m.width)) + "\n")
-}
-
-func (m *LabModel) writeFooter(sb *strings.Builder, aiLines []string) {
-	velStr, forceStr := "n/a", "n/a"
-	if m.active.VolumeML != physics.ReferenceVolumeML {
-		velStr = boolTag(m.parts.Velocity)
-		forceStr = boolTag(m.parts.Force)
-	}
-	playState := "PLAY"
-	if !m.playing {
-		playState = "PAUSED"
-	}
-	if m.height > 26 {
-		sb.WriteString("\n")
-	}
-
-	partsLine := fmt.Sprintf("PARTS  [1]strap:%s  [2]quad:%s  [3]vel:%s  [4]force:%s  [5]hist:%s  [0]reset  |  %s x%.2f  |  %s  |  %s",
-		m.parts.Strap.String(), boolTag(m.parts.Quad), velStr, forceStr, boolTag(m.parts.History),
-		playState, labSpeeds[m.speedIdx], labLenses[m.lensIdx].Label(), labViews[m.viewIdx].ShortLabel())
-	if m.width > 0 && m.width < 110 {
-		partsLine = fmt.Sprintf("1:%s 2:%s 3:%s 4:%s 5:%s | %s x%.2f | %s | %s",
-			m.parts.Strap.String(), boolTag(m.parts.Quad), velStr, forceStr, boolTag(m.parts.History),
-			playState, labSpeeds[m.speedIdx], strings.ToUpper(string(labLenses[m.lensIdx])), labViews[m.viewIdx].ShortLabel())
-	}
-	sb.WriteString(truncateLine(partsLine, m.width) + "\n")
-
-	if m.pinned != nil {
-		aMax, aMin, _ := m.active.TipRangeMM()
-		aAI := physics.AsymmetryIndex(aMax, aMin)
-		aRMSE, hasFEM := m.active.RMSE19MM()
-		deltaLine := fmt.Sprintf("PIN    [%s]  Δupper=%+.1fmm  Δlower=%+.1fmm  ΔAI=%+.3f",
-			m.pinned.Label, aMax-m.pinned.MaxY, aMin-m.pinned.MinY, aAI-m.pinned.AI)
-		if hasFEM && m.pinned.HasFEM {
-			deltaLine += fmt.Sprintf("  ΔRMSE=%+.2fmm", aRMSE-m.pinned.RMSE)
-		}
-		sb.WriteString(m.styleLine("214", truncateLine(deltaLine, m.width)) + "\n")
-	}
-
-	m.writeAIPanelLines(sb, aiLines)
-	m.writeCmdOrLoadingBar(sb)
-
-	help := "[Space] play  [,/.] step  [[/]] speed  [Tab] view  [l] lens  [g] 19pt-map  [v] vol  [c] cond  [m] motion  [p] pin  [e] export  [:] AI cmd  [x] close AI  [q] quit"
-	if m.width > 0 && m.width < 150 {
-		help = "[Spc]play [,/.]step [Tab]view [l]lens [g]map [v/c/m] [p]pin [:]AI [x]cls [q]quit"
-	}
-	sb.WriteString(m.styleLine("244", truncateLine(help, m.width)) + "\n")
-	if m.statusMsg != "" {
-		sb.WriteString(m.styleLine("48", truncateLine("→ "+m.statusMsg, m.width)) + "\n")
-	}
+	v := tea.NewView(content)
+	v.AltScreen = true
+	v.Cursor = cur
+	return v
 }
 
 // LabOptions configures an interactive yure lab session.
@@ -1230,7 +1228,7 @@ func RunLabWithOptions(ctx context.Context, opts LabOptions) error {
 	}
 	defer m.Cleanup()
 
-	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(runCtx))
+	p := tea.NewProgram(m, tea.WithContext(runCtx))
 	if _, err := p.Run(); err != nil {
 		return err
 	}

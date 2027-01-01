@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/hibalos/yure/internal/ai"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
@@ -113,6 +113,8 @@ const (
 	splashRibSamples     = 6
 	defaultTermWidth     = 80
 	defaultTermHeight    = 24
+	defaultLabWidth      = 120
+	defaultLabHeight     = 34
 )
 
 type splashData struct {
@@ -324,26 +326,51 @@ func (m *LabModel) enterLab() tea.Cmd {
 	}
 	m.lastTick = time.Time{}
 	m.stage = stageLab
-	return batchNonNil(m.tickCmd(), m.startLLMWarmupCmd())
+	w, _ := m.termSize()
+	m.syncInputAppearance(w)
+	focusCmd := m.setFocus(focusInput)
+	return batchNonNil(m.tickCmd(), m.startLLMWarmupCmd(), focusCmd)
 }
 
-func (m *LabModel) handleAgeGateKey(msg tea.KeyMsg) tea.Cmd {
+func (m *LabModel) acceptAgeGate() tea.Cmd {
+	if m.showSplash {
+		return m.enterSplash()
+	}
+	return m.enterLab()
+}
+
+func (m *LabModel) declineAgeGate() tea.Cmd {
+	m.declinedAgeGate = true
+	return tea.Quit
+}
+
+func (m *LabModel) handleAgeGateKey(msg tea.KeyPressMsg) tea.Cmd {
 	switch msg.String() {
-	case "y", "Y", "enter":
-		if m.showSplash {
-			return m.enterSplash()
+	case keyLeft, "up":
+		m.ageGateAccept = true
+		return nil
+	case keyRight, "down":
+		m.ageGateAccept = false
+		return nil
+	case keyTab:
+		m.ageGateAccept = !m.ageGateAccept
+		return nil
+	case keyEnter:
+		if m.ageGateAccept {
+			return m.acceptAgeGate()
 		}
-		return m.enterLab()
-	case "n", "N", "esc", "q", "ctrl+c":
-		m.declinedAgeGate = true
-		return tea.Quit
+		return m.declineAgeGate()
+	case "y", "Y", "ｙ", "Ｙ":
+		return m.acceptAgeGate()
+	case "n", "N", "ｎ", "Ｎ", keyEsc, "q", "Q", keyCtrlC:
+		return m.declineAgeGate()
 	default:
 		return nil
 	}
 }
 
-func (m *LabModel) handleSplashKey(msg tea.KeyMsg) tea.Cmd {
-	if msg.Type == tea.KeyCtrlC || msg.String() == "ctrl+c" {
+func (m *LabModel) handleSplashKey(msg tea.KeyPressMsg) tea.Cmd {
+	if msg.String() == keyCtrlC {
 		return tea.Quit
 	}
 	return m.enterLab()
@@ -437,50 +464,81 @@ func (m *LabModel) boxLine(inner string, innerW int, color string) string {
 	if color != "" {
 		content = m.styleLine(color, content)
 	}
-	borderL := m.styleLine("240", "│ ")
-	borderR := m.styleLine("240", " │")
+	borderL := m.styleLine(colorBorder, "│ ")
+	borderR := m.styleLine(colorBorder, " │")
 	return borderL + content + borderR
+}
+
+func (m *LabModel) formatAgeGateOption(selected bool, text, selColor string) string {
+	prefix := "  "
+	color := colorMuted
+	if selected {
+		prefix = "> "
+		color = selColor
+	}
+	return m.styleLine(color, prefix+text)
 }
 
 func (m *LabModel) viewAgeGate() string {
 	w, h := m.termSize()
-	innerW := min(62, max(20, w-6))
-	padLeft := strings.Repeat(" ", max(0, (w-(innerW+4))/2))
+	boxW := min(72, max(24, w-2))
+	innerW := boxW - 4
+	padLeft := strings.Repeat(" ", max(0, (w-boxW)/2))
 
-	top := padLeft + m.styleLine("240", "╭"+strings.Repeat("─", innerW+2)+"╮")
-	sep := padLeft + m.styleLine("240", "├"+strings.Repeat("─", innerW+2)+"┤")
-	bot := padLeft + m.styleLine("240", "╰"+strings.Repeat("─", innerW+2)+"╯")
+	top := padLeft + m.styleLine(colorBorder, "╭"+strings.Repeat("─", innerW+2)+"╮")
+	sep := padLeft + m.styleLine(colorBorder, "├"+strings.Repeat("─", innerW+2)+"┤")
+	bot := padLeft + m.styleLine(colorBorder, "╰"+strings.Repeat("─", innerW+2)+"╯")
 
 	addRow := func(text, color string) string {
 		return padLeft + m.boxLine(text, innerW, color)
 	}
+	addStyledRow := func(styled string) string {
+		raw := padRightPlain(styled, innerW)
+		if !m.useColor {
+			return padLeft + m.styleLine(colorBorder, "│ ") + raw + m.styleLine(colorBorder, " │")
+		}
+		gap := max(0, innerW-lipgloss.Width(styled))
+		return padLeft + m.styleLine(colorBorder, "│ ") + styled + strings.Repeat(" ", gap) + m.styleLine(colorBorder, " │")
+	}
 
 	spacer := h >= 18
-	lines := make([]string, 0, 16)
+	lines := make([]string, 0, 18)
 	lines = append(lines,
 		top,
-		addRow(centerPlain("AGE & SCOPE CONFIRMATION / 年齢・対象範囲の確認", innerW), "51"),
+		addRow(centerPlain("Age confirmation / 年齢確認", innerW), colorAccent),
 		sep,
-		addRow("yure は成人モデル（NatuPy v0.1.0, adult=True）を用いた", ""),
-		addRow("2D 軟組織生体力学ワークベンチです。", ""),
 	)
 	if spacer {
 		lines = append(lines, addRow("", ""))
 	}
 	lines = append(lines,
-		addRow("• 対象：18 歳以上（成人モデル範囲）", "228"),
-		addRow("• 注記：FEM 縮約モデルであり人体での直接実測ではありません", "244"),
+		addRow("Adult breast soft-tissue biomechanics workbench (NatuPy v0.1.0,", ""),
+		addRow("adult=True). Model estimate, not direct human measurement.", colorMuted),
 	)
 	if spacer {
 		lines = append(lines, addRow("", ""))
 	}
-	lines = append(lines, addRow("あなたは 18 歳以上であり、成人モデル範囲に同意しますか？", "255"))
+	lines = append(lines,
+		addRow("成人の胸部軟組織の動きを計算する生体力学ワークベンチです", ""),
+		addRow("（NatuPy v0.1.0, adult=True）。モデル推定であり人体実測では", colorMuted),
+		addRow("ありません。", colorMuted),
+	)
+	if spacer {
+		lines = append(lines, addRow("", ""))
+	}
+	lines = append(lines, addRow(centerPlain("Are you 18 or older? / あなたは 18 歳以上ですか？", innerW), colorBright))
 	if spacer {
 		lines = append(lines, addRow("", ""))
 	}
 	lines = append(lines,
-		addRow("[y / Enter] はい（18歳以上・続行）", "48"),
-		addRow("[n / Esc / q] いいえ（終了）", "214"),
+		addStyledRow(m.formatAgeGateOption(m.ageGateAccept, "[ Y ] Yes, continue / はい、続ける", colorOK)),
+		addStyledRow(m.formatAgeGateOption(!m.ageGateAccept, "[ N ] No, exit / いいえ、終了する", colorWarn)),
+	)
+	if spacer {
+		lines = append(lines, addRow("", ""))
+	}
+	lines = append(lines,
+		addRow(centerPlain("←/→ or ↑/↓ select • Enter confirm • Y continue • N/Esc/q exit", innerW), colorMuted),
 		bot,
 	)
 	return centerLinesVertically(lines, w, h)
@@ -597,24 +655,24 @@ func (m *LabModel) viewSplash() string {
 
 	lines := make([]string, 0, canvasH+12)
 	for _, wm := range splashWordmark {
-		lines = append(lines, m.styleLine("51", centerPlain(wm, w)))
+		lines = append(lines, m.styleLine(colorAccent, centerPlain(wm, w)))
 	}
 	lines = append(lines,
-		m.styleLine("244", centerPlain(subtitle, w)),
-		m.styleLine("240", divLine),
-		m.styleLine("252", centerPlain(caption, w)),
+		m.styleLine(colorMuted, centerPlain(subtitle, w)),
+		m.styleLine(colorBorder, divLine),
+		m.styleLine(colorText, centerPlain(caption, w)),
 	)
 	for _, row := range canvasLines {
 		lines = append(lines, canvasPad+row)
 	}
 	lines = append(lines,
-		m.styleLine("240", divLine),
+		m.styleLine(colorBorder, divLine),
 		tensionLine,
 		centerPlain(telemetry, w),
 	)
 	if h >= 22 {
 		lines = append(lines, "")
 	}
-	lines = append(lines, m.styleLine("244", centerPlain(footer, w)))
+	lines = append(lines, m.styleLine(colorMuted, centerPlain(footer, w)))
 	return centerLinesVertically(lines, w, h)
 }

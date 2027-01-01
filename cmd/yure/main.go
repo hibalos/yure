@@ -26,7 +26,13 @@ import (
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
 	"github.com/hibalos/yure/internal/tui"
+	"github.com/mattn/go-runewidth"
+	"golang.org/x/text/unicode/norm"
 )
+
+func init() {
+	runewidth.DefaultCondition.EastAsianWidth = false
+}
 
 func usage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `yure — 2D TUI biomechanics workbench for soft-tissue motion physics (NatuPy Go port)
@@ -56,7 +62,9 @@ func main() {
 	os.Exit(mainCode())
 }
 
-const adultConfirmPrompt = "yure は成人モデル（NatuPy adult=True）を使用します。あなたは 18 歳以上ですか？ [y/N]: "
+const adultConfirmPrompt = "yure simulates adult soft-tissue biomechanics (NatuPy adult=True; model estimate, not direct human measurement).\n" +
+	"yure は成人の軟組織モデル（NatuPy adult=True・モデル推定、人体実測ではない）を使用します。\n" +
+	"Are you 18 or older? / あなたは 18 歳以上ですか？ [y/N]: "
 
 type cliIO struct {
 	in       io.Reader
@@ -88,8 +96,8 @@ func confirmAdultInteractive(stdin io.Reader, stderr io.Writer, isTTY bool) erro
 	if err != nil && !errors.Is(err, io.EOF) {
 		return physics.ErrNotAdult
 	}
-	ans := strings.ToLower(strings.TrimSpace(line))
-	if ans == "y" || ans == "yes" {
+	ans := strings.ToLower(strings.TrimSpace(norm.NFC.String(line)))
+	if ans == "y" || ans == "yes" || ans == "ｙ" || ans == "はい" {
 		return nil
 	}
 	return physics.ErrNotAdult

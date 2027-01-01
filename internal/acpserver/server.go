@@ -526,26 +526,27 @@ func isAdultConfirmation(text string) bool {
 		return false
 	}
 	switch q {
-	case "はい", "yes", "y", "18歳以上", "同意", "同意します", "/confirm-adult", "confirm-adult":
+	case "はい", "yes", "y", "ｙ", "18歳以上", "同意", "同意します", "/confirm-adult", "confirm-adult":
 		return true
 	default:
 		return strings.Contains(q, "18歳以上") || strings.Contains(q, "同意") || strings.HasPrefix(q, "はい")
 	}
 }
 
-const ageGatePromptMarkdown = `### 成人モデル対象範囲・年齢確認（18歳以上）
+const ageGatePromptMarkdown = `### Age confirmation / 年齢確認
 
-**yure** は成人モデル（NatuPy v0.1.0, ` + "`adult=True`" + `）を用いた軟組織生体力学ワークベンチです。
+**yure** simulates adult soft-tissue biomechanics (NatuPy v0.1.0, ` + "`adult=True`" + `). Model estimate, not direct human measurement (` + "`sports`" + ` is unverified / ` + "`[DOUBTFUL]`" + `).
+**yure** は成人の胸部軟組織の動きを計算する生体力学ワークベンチです（NatuPy v0.1.0, ` + "`adult=True`" + `）。モデル推定であり人体実測ではありません（` + "`sports`" + ` 条件などは未検証 / ` + "`[DOUBTFUL]`" + `）。
 
-- **対象**：18 歳以上
-- **科学的留保**：有限要素法（FEM）から縮約同定されたモデルであり、**人体での直接実測データではありません**（` + "`sports`" + ` 条件などは未検証 / ` + "`[DOUBTFUL]`" + `）。
-- この確認が完了するまで、物理シミュレーションおよびローカル LLM（` + "`llama-server`" + `）の起動・推論は実行されません。
+Physics simulation and the local LLM (` + "`llama-server`" + `) will not start until you confirm.
+この確認が完了するまで、物理シミュレーションおよびローカル LLM（` + "`llama-server`" + `）は起動しません。
 
-18 歳以上であり、成人モデル範囲に同意される場合は、**` + "`はい`" + `** / **` + "`yes`" + `** / **` + "`y`" + `** / **` + "`18歳以上`" + `** / **` + "`同意`" + `** / **` + "`/confirm-adult`" + `** のいずれかを返信してください。`
+Are you 18 or older? / あなたは 18 歳以上ですか？
+Reply **` + "`yes`" + `** / **` + "`y`" + `** / **` + "`はい`" + `** / **` + "`18歳以上`" + `** / **` + "`同意`" + `** / **` + "`/confirm-adult`" + `** to continue.`
 
-const ageGateConfirmedMarkdown = "確認が完了しました（成人モデル範囲・18歳以上）。\n\n自然言語での質問またはスラッシュコマンド（`/fig`, `/fps`, `/physbone`, `/garment`, `/fold`, `/sweep`, `/doctor`, `/model`, `/ask`）を入力してください。"
+const ageGateConfirmedMarkdown = "Age confirmation completed (18+ adult model scope).\n確認が完了しました（成人モデル範囲・18歳以上）。\n\nEnter a question or slash command (`/fig`, `/fps`, `/physbone`, `/garment`, `/fold`, `/sweep`, `/doctor`, `/model`, `/ask`)."
 
-const ageGateReminderMarkdown = "まだ成人モデル対象範囲の確認が完了していません。物理シミュレーションとローカル LLM の実行前に、**`はい`** / **`yes`** / **`y`** / **`18歳以上`** / **`同意`** / **`/confirm-adult`** のいずれかを返信してください。"
+const ageGateReminderMarkdown = "Age confirmation is not complete yet. Reply **`yes`** / **`y`** / **`はい`** / **`18歳以上`** / **`同意`** / **`/confirm-adult`** before running simulations or the local LLM.\nまだ成人モデル対象範囲の確認が完了していません。物理シミュレーションとローカル LLM の実行前に、**`はい`** / **`yes`** / **`y`** / **`18歳以上`** / **`同意`** / **`/confirm-adult`** のいずれかを返信してください。"
 
 func (s *Server) handleAgeGate(ctx context.Context, sess *sessionState, text string) (handled bool, err error) {
 	s.mu.Lock()
