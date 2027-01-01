@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -31,7 +32,7 @@ func usage(w io.Writer) {
 
 	Usage:
   yure fig    --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--lens ablation|garment|fps|physbone]
-  yure lab     --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm]
+  yure lab     [--adult] [--yes] [--no-splash] [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm]
   yure fold    --adult [--volume 400] [--condition none] [--axis y] [--freq 2.7] [--amp 20]
   yure sweep   --adult [--volume 743.54] [--condition none] [--axis y] [--compare bra|sports|bikini] [--axes x,y,z] [--freqs 1:5.5:0.25] [--amps 1,5,10,20]
   yure doctor  <motion.csv>
@@ -44,7 +45,8 @@ Notes:
   • Conditions: none, bra, bikini, sports (sports is UNVERIFIED in NatuPy v0.1.0)
   • Views: profile (default, side cross-section Z-Y), mesh (front 19-pt lattice X-Y), orbit (N3 trace/phase)
   • Lenses: ablation (default), garment (NONE|BRA|SPORTS), fps (Native|60|30), physbone (Amp vs Phase)
-  • --adult is required to confirm adult-body scope, matching upstream NatuPy.
+  • --adult confirms adult-body scope (matching upstream NatuPy). In interactive TTY sessions, one-shot commands prompt if omitted.
+  • yure lab starts with an 18+ age gate and NatuPy impulse splash; use --adult --yes to skip the gate or --no-splash to skip the animation.
 `)
 }
 
@@ -52,10 +54,66 @@ func main() {
 	os.Exit(mainCode())
 }
 
+const adultConfirmPrompt = "yure は成人モデル（NatuPy adult=True）を使用します。あなたは 18 歳以上ですか？ [y/N]: "
+
+type cliIO struct {
+	in       io.Reader
+	out      io.Writer
+	err      io.Writer
+	isTTY    bool
+	useColor bool
+}
+
+func isTerminalFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+func confirmAdultInteractive(stdin io.Reader, stderr io.Writer, isTTY bool) error {
+	if !isTTY || stdin == nil {
+		return physics.ErrNotAdult
+	}
+	if stderr != nil {
+		_, _ = fmt.Fprint(stderr, adultConfirmPrompt)
+	}
+	line, err := bufio.NewReader(stdin).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return physics.ErrNotAdult
+	}
+	ans := strings.ToLower(strings.TrimSpace(line))
+	if ans == "y" || ans == "yes" {
+		return nil
+	}
+	return physics.ErrNotAdult
+}
+
+func resolveAdult(adultFlag bool, ioCfg cliIO) (bool, error) {
+	if adultFlag {
+		return true, nil
+	}
+	if err := confirmAdultInteractive(ioCfg.in, ioCfg.err, ioCfg.isTTY); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func mainCode() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr, !render.NoColor()); err != nil {
+	ioCfg := cliIO{
+		in:       os.Stdin,
+		out:      os.Stdout,
+		err:      os.Stderr,
+		isTTY:    isTerminalFile(os.Stdin),
+		useColor: !render.NoColor(),
+	}
+	if err := runWithIO(ctx, os.Args[1:], ioCfg); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
@@ -63,8 +121,16 @@ func mainCode() int {
 }
 
 func run(ctx context.Context, argv []string, stdout, stderr io.Writer, useColor bool) error {
+	return runWithIO(ctx, argv, cliIO{
+		out:      stdout,
+		err:      stderr,
+		useColor: useColor,
+	})
+}
+
+func runWithIO(ctx context.Context, argv []string, ioCfg cliIO) error {
 	if len(argv) < 1 {
-		usage(stdout)
+		usage(ioCfg.out)
 		return errors.New("missing subcommand")
 	}
 	cmd := argv[0]
@@ -72,27 +138,27 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer, useColor 
 
 	switch cmd {
 	case "fig":
-		return runFig(args, stdout, stderr, useColor)
+		return runFig(args, ioCfg)
 	case "lab":
-		return runLab(ctx, args, stderr)
+		return runLab(ctx, args, ioCfg.err)
 	case "fold":
-		return runFold(args, stdout, stderr, useColor)
+		return runFold(args, ioCfg)
 	case "sweep":
-		return runSweep(args, stdout, stderr, useColor)
+		return runSweep(args, ioCfg)
 	case "doctor":
-		return runDoctor(args, stdout, stderr)
+		return runDoctor(args, ioCfg.out, ioCfg.err)
 	case "ask":
-		return runAsk(ctx, args, stdout, stderr, useColor)
+		return runAsk(ctx, args, ioCfg)
 	case "model":
-		return runModel(ctx, args, stdout, stderr)
+		return runModel(ctx, args, ioCfg.out, ioCfg.err)
 	case "dataset":
-		return runDataset(args, stdout, stderr)
+		return runDataset(args, ioCfg)
 	case "-h", "--help", "help":
-		usage(stdout)
+		usage(ioCfg.out)
 		return nil
 	default:
-		_, _ = fmt.Fprintf(stderr, "unknown command: %s\n\n", cmd)
-		usage(stderr)
+		_, _ = fmt.Fprintf(ioCfg.err, "unknown command: %s\n\n", cmd)
+		usage(ioCfg.err)
 		return fmt.Errorf("unknown command: %s", cmd)
 	}
 }
@@ -109,9 +175,9 @@ func visitedFlags(fs *flag.FlagSet) (viewSet, planeSet bool) {
 	return viewSet, planeSet
 }
 
-func runFig(args []string, stdout, stderr io.Writer, useColor bool) error {
+func runFig(args []string, ioCfg cliIO) error {
 	fs := flag.NewFlagSet("fig", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(ioCfg.err)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
 	vol := fs.Float64("volume", 743.54, "volume in mL")
 	cond := fs.String("condition", physics.CondNone, "support condition (none|bra|bikini|sports)")
@@ -139,18 +205,22 @@ func runFig(args []string, stdout, stderr io.Writer, useColor bool) error {
 	if err != nil {
 		return err
 	}
+	confirmedAdult, err := resolveAdult(*adult, ioCfg)
+	if err != nil {
+		return err
+	}
 	opts := render.FigureOptions{
 		View:     spec,
 		Cursor:   -1,
 		ColW:     24,
 		ColH:     12,
-		UseColor: useColor,
+		UseColor: ioCfg.useColor,
 	}
-	out, err := renderFigLens(*vol, *cond, motion, *adult, lens, opts)
+	out, err := renderFigLens(*vol, *cond, motion, confirmedAdult, lens, opts)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprint(stdout, out)
+	_, err = fmt.Fprint(ioCfg.out, out)
 	return err
 }
 
@@ -202,6 +272,8 @@ func runLab(ctx context.Context, args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("lab", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
+	yes := fs.Bool("yes", false, "skip TUI age confirmation gate (requires --adult)")
+	noSplash := fs.Bool("no-splash", false, "skip physics-driven startup splash animation")
 	vol := fs.Float64("volume", 743.54, "volume in mL")
 	cond := fs.String("condition", physics.CondNone, "support condition")
 	motionFlag := fs.String("motion", string(physics.MotionRunFitted), "motion preset")
@@ -216,8 +288,8 @@ func runLab(ctx context.Context, args []string, stderr io.Writer) error {
 		}
 		return err
 	}
-	if !*adult {
-		return physics.ErrNotAdult
+	if *yes && !*adult {
+		return errors.New("--yes requires --adult to skip the age confirmation gate")
 	}
 	viewSet, planeSet := visitedFlags(fs)
 	spec, err := render.ResolveView(*viewFlag, *planeFlag, viewSet, planeSet)
@@ -236,32 +308,24 @@ func runLab(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	client, cleanup, note, err := ai.EnsureClient(ctx, ai.AutoClientOptions{
-		LLMURL:    *llmURL,
-		ModelPath: *modelPath,
-		NoAutoLLM: *noAutoLLM,
-	})
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-	initStatus := strings.TrimPrefix(note, "[yure] ")
-	if initStatus == "" && !*noAutoLLM && client.Healthy(ctx) {
-		initStatus = "LLM connected (" + client.BaseURL + ")"
-	}
 	return tui.RunLabWithOptions(ctx, tui.LabOptions{
-		VolumeML:      v,
-		Condition:     c,
-		Motion:        motion,
-		View:          spec,
-		LLM:           client,
-		InitialStatus: initStatus,
+		VolumeML:    v,
+		Condition:   c,
+		Motion:      motion,
+		View:        spec,
+		ShowAgeGate: !*yes,
+		ShowSplash:  !*noSplash,
+		AutoClientOpts: &ai.AutoClientOptions{
+			LLMURL:    *llmURL,
+			ModelPath: *modelPath,
+			NoAutoLLM: *noAutoLLM,
+		},
 	})
 }
 
-func runFold(args []string, stdout, stderr io.Writer, useColor bool) error {
+func runFold(args []string, ioCfg cliIO) error {
 	fs := flag.NewFlagSet("fold", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(ioCfg.err)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
 	vol := fs.Float64("volume", 400.0, "volume in mL")
 	cond := fs.String("condition", physics.CondNone, "support condition")
@@ -274,11 +338,15 @@ func runFold(args []string, stdout, stderr io.Writer, useColor bool) error {
 		}
 		return err
 	}
-	res, err := physics.RunFoldExperiment(*vol, *cond, *adult, *axis, *amp, *freq)
+	confirmedAdult, err := resolveAdult(*adult, ioCfg)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprint(stdout, render.Fold(res, 58, 11, useColor))
+	res, err := physics.RunFoldExperiment(*vol, *cond, confirmedAdult, *axis, *amp, *freq)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprint(ioCfg.out, render.Fold(res, 58, 11, ioCfg.useColor))
 	return err
 }
 
@@ -361,9 +429,9 @@ func resolveDiffAxes(axis, axesSpec string, axisSet bool) ([]string, error) {
 	return []string{"x", "y", "z"}, nil
 }
 
-func runSweep(args []string, stdout, stderr io.Writer, useColor bool) error {
+func runSweep(args []string, ioCfg cliIO) error {
 	fs := flag.NewFlagSet("sweep", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(ioCfg.err)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
 	vol := fs.Float64("volume", 743.54, "volume in mL")
 	cond := fs.String("condition", physics.CondNone, "support condition")
@@ -392,23 +460,27 @@ func runSweep(args []string, stdout, stderr io.Writer, useColor bool) error {
 	if err != nil {
 		return err
 	}
+	confirmedAdult, err := resolveAdult(*adult, ioCfg)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(*compareCond) != "" {
 		axes, err := resolveDiffAxes(*axis, *axesSpec, axisSet)
 		if err != nil {
 			return err
 		}
-		sd, err := physics.RunSweepDiff(*vol, *cond, *compareCond, *adult, axes, freqs, amps)
+		sd, err := physics.RunSweepDiff(*vol, *cond, *compareCond, confirmedAdult, axes, freqs, amps)
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprint(stdout, render.SweepDiff(sd, useColor))
+		_, err = fmt.Fprint(ioCfg.out, render.SweepDiff(sd, ioCfg.useColor))
 		return err
 	}
-	sm, err := physics.RunSweepMap(*vol, *cond, *adult, *axis, freqs, amps)
+	sm, err := physics.RunSweepMap(*vol, *cond, confirmedAdult, *axis, freqs, amps)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprint(stdout, render.Sweep(sm, useColor))
+	_, err = fmt.Fprint(ioCfg.out, render.Sweep(sm, ioCfg.useColor))
 	return err
 }
 
@@ -470,9 +542,9 @@ func reorderAskArgs(args []string) []string {
 	return append(flags, positional...)
 }
 
-func runAsk(ctx context.Context, args []string, stdout, stderr io.Writer, useColor bool) error {
+func runAsk(ctx context.Context, args []string, ioCfg cliIO) error {
 	fs := flag.NewFlagSet("ask", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(ioCfg.err)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
 	lens := fs.String("lens", "", "optional Compare3 lens override (ablation|garment|fps|physbone)")
 	llmURL := fs.String("llm-url", "", "local llama-server base URL (default http://127.0.0.1:8080)")
@@ -488,8 +560,9 @@ func runAsk(ctx context.Context, args []string, stdout, stderr io.Writer, useCol
 	if query == "" {
 		return errors.New("usage: yure ask --adult \"<question>\"")
 	}
-	if !*adult {
-		return physics.ErrNotAdult
+	confirmedAdult, err := resolveAdult(*adult, ioCfg)
+	if err != nil {
+		return err
 	}
 	if *lens != "" {
 		if _, err := render.ParseLens(*lens); err != nil {
@@ -506,13 +579,13 @@ func runAsk(ctx context.Context, args []string, stdout, stderr io.Writer, useCol
 	}
 	defer cleanup()
 	if note != "" {
-		_, _ = fmt.Fprintln(stderr, note)
+		_, _ = fmt.Fprintln(ioCfg.err, note)
 	}
-	out, err := client.AskWithLens(ctx, query, *lens, *adult, useColor)
+	out, err := client.AskWithLens(ctx, query, *lens, confirmedAdult, ioCfg.useColor)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprint(stdout, out)
+	_, err = fmt.Fprint(ioCfg.out, out)
 	return err
 }
 
@@ -645,9 +718,9 @@ func runModelPull(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	return err
 }
 
-func runDataset(args []string, stdout, stderr io.Writer) error {
+func runDataset(args []string, ioCfg cliIO) error {
 	fs := flag.NewFlagSet("dataset", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(ioCfg.err)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
 	outDir := fs.String("o", "train/data", "output directory for JSONL dataset and manifest")
 	seed := fs.Int64("seed", 42, "deterministic PRNG seed")
@@ -657,10 +730,14 @@ func runDataset(args []string, stdout, stderr io.Writer) error {
 		}
 		return err
 	}
+	confirmedAdult, err := resolveAdult(*adult, ioCfg)
+	if err != nil {
+		return err
+	}
 	start := time.Now()
 	res, err := dataset.Generate(dataset.Options{
 		Seed:  *seed,
-		Adult: *adult,
+		Adult: confirmedAdult,
 	})
 	if err != nil {
 		return err
@@ -670,7 +747,7 @@ func runDataset(args []string, stdout, stderr io.Writer) error {
 	}
 	m := res.Manifest
 	_, err = fmt.Fprintf(
-		stdout,
+		ioCfg.out,
 		"Generated %d records (train=%d, eval=%d, blind_test=%d) in %dms -> %s\n"+
 			"  tasks: lab_control=%d ask_plan=%d grounded_explain=%d openoppai_encyclopedia=%d\n",
 		m.Total,

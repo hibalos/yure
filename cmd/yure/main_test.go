@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hibalos/yure/internal/physics"
 )
 
 func TestParseRange(t *testing.T) {
@@ -74,6 +77,7 @@ func TestRunSubcommands(t *testing.T) {
 
 	const (
 		cmdFig     = "fig"
+		cmdLab     = "lab"
 		cmdDoctor  = "doctor"
 		cmdModel   = "model"
 		flagAdult  = "--adult"
@@ -103,8 +107,8 @@ func TestRunSubcommands(t *testing.T) {
 		{name: "fig_orbit_front", args: []string{cmdFig, flagAdult, flagVolume, "400", "--view", "orbit", "--plane", "front"}, wantOut: "ORBIT FRONT (X-Y)"},
 		{name: "fig_plane_phase", args: []string{cmdFig, flagAdult, flagVolume, "400", "--plane", "phase"}, wantOut: "PHASE (Y-Vy)"},
 		{name: "fig_invalid_view", args: []string{cmdFig, flagAdult, "--view", "bad"}, wantErr: true},
-		{name: "lab_invalid_motion", args: []string{"lab", flagAdult, "--motion", "jump"}, wantErr: true},
-		{name: "lab_accepts_llm_url", args: []string{"lab", flagAdult, "--llm-url", "http://127.0.0.1:1", "--motion", "jump"}, wantErr: true},
+		{name: "lab_invalid_motion", args: []string{cmdLab, flagAdult, "--motion", "jump"}, wantErr: true},
+		{name: "lab_accepts_llm_url", args: []string{cmdLab, flagAdult, "--llm-url", "http://127.0.0.1:1", "--motion", "jump"}, wantErr: true},
 		{name: "fold", args: []string{"fold", flagAdult, flagVolume, "400"}, wantOut: "FOLD (Half-Cycle Overlay)"},
 		{name: cmdDoctor, args: []string{cmdDoctor, csvPath}, wantOut: "yure doctor"},
 		{name: "doctor_error_exit", args: []string{cmdDoctor, badCSVPath}, wantOut: "[ERROR]", wantErr: true},
@@ -216,5 +220,92 @@ func TestRunDatasetWritesFiles(t *testing.T) {
 		if info.Size() == 0 {
 			t.Fatalf("generated file %s is empty", name)
 		}
+	}
+}
+
+func TestConfirmAdultInteractive(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		input      string
+		isTTY      bool
+		wantErr    bool
+		wantPrompt bool
+	}{
+		{name: "lower_y", input: "y\n", isTTY: true, wantPrompt: true},
+		{name: "upper_Y", input: "Y\n", isTTY: true, wantPrompt: true},
+		{name: "lower_yes", input: "yes\n", isTTY: true, wantPrompt: true},
+		{name: "upper_YES_eof", input: "  YES ", isTTY: true, wantPrompt: true},
+		{name: "lower_n", input: "n\n", isTTY: true, wantErr: true, wantPrompt: true},
+		{name: "word_no", input: "no\n", isTTY: true, wantErr: true, wantPrompt: true},
+		{name: "empty_line", input: "\n", isTTY: true, wantErr: true, wantPrompt: true},
+		{name: "empty_eof", input: "", isTTY: true, wantErr: true, wantPrompt: true},
+		{name: "non_tty", input: "y\n", isTTY: false, wantErr: true, wantPrompt: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var stderr bytes.Buffer
+			err := confirmAdultInteractive(strings.NewReader(tt.input), &stderr, tt.isTTY)
+			if tt.wantErr {
+				if !errors.Is(err, physics.ErrNotAdult) {
+					t.Fatalf("err = %v, want physics.ErrNotAdult", err)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			hasPrompt := strings.Contains(stderr.String(), "あなたは 18 歳以上ですか？")
+			if hasPrompt != tt.wantPrompt {
+				t.Fatalf("hasPrompt=%t, want %t (stderr=%q)", hasPrompt, tt.wantPrompt, stderr.String())
+			}
+		})
+	}
+}
+
+func TestRunLabYesRequiresAdult(t *testing.T) {
+	t.Parallel()
+	var stdout, stderr bytes.Buffer
+	err := run(t.Context(), []string{"lab", "--yes"}, &stdout, &stderr, false)
+	if err == nil || !strings.Contains(err.Error(), "--adult") {
+		t.Fatalf("expected error requiring --adult when passing --yes alone, got %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	err = run(t.Context(), []string{"lab", "--no-splash", "--motion", "jump"}, &stdout, &stderr, false)
+	if err == nil || !strings.Contains(err.Error(), "motion preset") {
+		t.Fatalf("expected lab without --adult to proceed to motion validation, got %v", err)
+	}
+}
+
+func TestRunInteractiveAdultPromptForOneShot(t *testing.T) {
+	t.Parallel()
+	var stdout, stderr bytes.Buffer
+	err := runWithIO(t.Context(), []string{"fig", "--volume", "400"}, cliIO{
+		in:       strings.NewReader("y\n"),
+		out:      &stdout,
+		err:      &stderr,
+		isTTY:    true,
+		useColor: false,
+	})
+	if err != nil {
+		t.Fatalf("expected interactive 'y' to allow fig, got %v (stderr=%s)", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "18 歳以上") || !strings.Contains(stdout.String(), "SIDE PROFILE") {
+		t.Fatalf("unexpected prompt/stdout: stderr=%q stdout_len=%d", stderr.String(), stdout.Len())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	err = runWithIO(t.Context(), []string{"fig", "--volume", "400"}, cliIO{
+		in:       strings.NewReader("n\n"),
+		out:      &stdout,
+		err:      &stderr,
+		isTTY:    true,
+		useColor: false,
+	})
+	if !errors.Is(err, physics.ErrNotAdult) {
+		t.Fatalf("expected interactive 'n' to return ErrNotAdult, got %v", err)
 	}
 }

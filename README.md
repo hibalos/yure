@@ -32,8 +32,9 @@ go build -o yure ./cmd/yure
 ./yure fig --adult --volume 743.54 --condition none --motion run_fitted --view mesh
 ./yure fig --adult --volume 743.54 --condition none --motion run_fitted --view orbit --plane front
 
-# 2) インタラクティブ 2D 生体力学ワークベンチ（デフォルト: 側面断面リアルタイム再生）
-./yure lab --adult --volume 743.54 --condition none --llm-url http://127.0.0.1:8080
+# 2) インタラクティブ 2D 生体力学ワークベンチ（デフォルト: 年齢確認 → NatuPy 実物理スプラッシュ → 側面断面再生）
+./yure lab --volume 743.54 --condition none --llm-url http://127.0.0.1:8080
+./yure lab --adult --yes --no-splash --volume 743.54 --condition none
 
 # 3) 上下反転重ね合わせ & 非対称指数 AI
 ./yure fold --adult --volume 400 --condition none --freq 2.7 --amp 20
@@ -74,6 +75,8 @@ llama-server -m /path/to/edama-yure-m20-v1.gguf --port 8080
 - **オフライン動作**：`llama-server` 未起動時は 2 秒以内にフォールバックし、日本語／英語ルールによるコマンド抽出＋埋め込み RAG 要約＋現在フレーム実測値を即座に表示します。
 
 ## 注意事項（科学的誠実さ）
-- 本家 NatuPy と同様、成人モデル対象の確認として `--adult` フラグを必須としています。
+- 本家 NatuPy と同様、成人モデル対象の確認を必須としています。
+  - `yure lab` は起動時に **18 歳以上の年齢確認ゲート → NatuPy 実物理（`743.54 mL / none` インパルス応答）の起動アニメーション（並行して LLM ウォームアップ） → Lab 本体** の 3 ステージで起動します（確認前はアニメーションも sidecar 起動も行いません）。`--adult --yes` で確認ゲートをスキップ（`--yes` 単独はエラー）、`--no-splash` で起動アニメーションをスキップできます。
+  - ワンショットコマンド（`fig`, `fold`, `sweep`, `ask`, `dataset`）は `--adult` を指定すれば非対話で実行でき、`--adult` 未指定時は対話 TTY でのみ `[y/N]` 確認プロンプトを表示します（非 TTY・パイプ・CI では即エラー終了）。
 - NatuPy は有限要素法（FEM）シミュレーションとの比較で同定されたモデルであり、人体での直接実測とは未比較です。
 - 画面には常に根拠レベル（`[FEM]` / `[MODEL]` / `[DOUBTFUL]`）を表示します（`sports` 条件等は本家検証でも未検証・要注意扱いです）。

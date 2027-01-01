@@ -42,39 +42,51 @@ type pinnedSnapshot struct {
 
 // LabModel holds the state for the interactive yure lab TUI.
 type LabModel struct {
-	volIdx      int
-	condIdx     int
-	motionIdx   int
-	viewIdx     int
-	lensIdx     int
-	speedIdx    int
-	parts       physics.PartsConfig
-	softness    float64
-	damping     float64
-	playing     bool
-	cursor      int
-	simTime     float64
-	lastTick    time.Time
-	showPtMap   bool
-	active      *physics.Trace
-	twin        *physics.Trace
-	garmentRes  *physics.GarmentComparisonResult
-	fpsRes      *physics.FPSComparisonResult
-	physboneRes *physics.PhysBoneComparisonResult
-	pinned      *pinnedSnapshot
-	statusMsg   string
-	llm         *ai.Client
-	cmdMode     bool
-	cmdInput    []rune
-	aiReqID     int
-	aiLoading   bool
-	aiStatus    string
-	aiPanelOpen bool
-	aiTitle     string
-	aiText      string
-	width       int
-	height      int
-	useColor    bool
+	stage            labStage
+	showSplash       bool
+	declinedAgeGate  bool
+	splash           *splashData
+	splashFrame      int
+	autoClientOpts   *ai.AutoClientOptions
+	ensureClient     ensureClientFunc
+	cleanup          func()
+	llmGuard         *llmCleanupGuard
+	llmWarmupStarted bool
+	llmWarming       bool
+	llmReady         bool
+	volIdx           int
+	condIdx          int
+	motionIdx        int
+	viewIdx          int
+	lensIdx          int
+	speedIdx         int
+	parts            physics.PartsConfig
+	softness         float64
+	damping          float64
+	playing          bool
+	cursor           int
+	simTime          float64
+	lastTick         time.Time
+	showPtMap        bool
+	active           *physics.Trace
+	twin             *physics.Trace
+	garmentRes       *physics.GarmentComparisonResult
+	fpsRes           *physics.FPSComparisonResult
+	physboneRes      *physics.PhysBoneComparisonResult
+	pinned           *pinnedSnapshot
+	statusMsg        string
+	llm              *ai.Client
+	cmdMode          bool
+	cmdInput         []rune
+	aiReqID          int
+	aiLoading        bool
+	aiStatus         string
+	aiPanelOpen      bool
+	aiTitle          string
+	aiText           string
+	width            int
+	height           int
+	useColor         bool
 }
 
 var (
@@ -102,33 +114,93 @@ func NewLabModelWithLLM(
 	view render.ViewSpec,
 	llm *ai.Client,
 ) (*LabModel, error) {
-	vIdx := slices.Index(physics.VolumesML, vol)
+	return NewLabModelWithOptions(LabOptions{
+		VolumeML:  vol,
+		Condition: cond,
+		Motion:    motion,
+		View:      view,
+		LLM:       llm,
+	})
+}
+
+// NewLabModelWithOptions creates a LabModel honoring age gate, splash, and deferred LLM warmup options.
+func NewLabModelWithOptions(opts LabOptions) (*LabModel, error) {
+	vIdx := slices.Index(physics.VolumesML, opts.VolumeML)
 	if vIdx < 0 {
 		vIdx = 6 // default 743.54 mL
 	}
-	cIdx := max(0, slices.Index(physics.Conditions, cond))
-	mIdx := max(0, slices.Index(labMotions, motion))
-	viewIdx := max(0, slices.Index(labViews, view))
+	cIdx := max(0, slices.Index(physics.Conditions, opts.Condition))
+	mIdx := max(0, slices.Index(labMotions, opts.Motion))
+	viewIdx := max(0, slices.Index(labViews, opts.View))
+
+	stage := stageLab
+	switch {
+	case opts.ShowAgeGate:
+		stage = stageAgeGate
+	case opts.ShowSplash:
+		stage = stageSplash
+	}
+
+	var autoOpts *ai.AutoClientOptions
+	if opts.AutoClientOpts != nil {
+		copied := *opts.AutoClientOpts
+		autoOpts = &copied
+	}
 
 	lm := &LabModel{
-		volIdx:    vIdx,
-		condIdx:   cIdx,
-		motionIdx: mIdx,
-		viewIdx:   viewIdx,
-		speedIdx:  1, // 0.25x slow-motion by default for clear observation
-		parts:     physics.DefaultParts(),
-		softness:  1.0,
-		damping:   1.0,
-		playing:   true,
-		llm:       llm,
-		useColor:  !render.NoColor(),
-		width:     96,
-		height:    32,
+		stage:          stage,
+		showSplash:     opts.ShowSplash,
+		autoClientOpts: autoOpts,
+		llmGuard:       &llmCleanupGuard{},
+		llmReady:       opts.LLM != nil && autoOpts == nil,
+		volIdx:         vIdx,
+		condIdx:        cIdx,
+		motionIdx:      mIdx,
+		viewIdx:        viewIdx,
+		speedIdx:       1, // 0.25x slow-motion by default for clear observation
+		parts:          physics.DefaultParts(),
+		softness:       1.0,
+		damping:        1.0,
+		playing:        true,
+		llm:            opts.LLM,
+		statusMsg:      opts.InitialStatus,
+		useColor:       !render.NoColor(),
+		width:          96,
+		height:         32,
 	}
-	if err := lm.recompute(); err != nil {
-		return nil, err
+
+	switch stage {
+	case stageAgeGate:
+		// Do not run physics splash, simulation, or LLM warmup before 18+ confirmation.
+		if opts.ShowAgeGate {
+			lm.width = defaultTermWidth
+			lm.height = defaultTermHeight
+		}
+	case stageSplash:
+		sp, err := initSplashTrace()
+		if err != nil {
+			return nil, err
+		}
+		lm.splash = sp
+	case stageLab:
+		if err := lm.recompute(); err != nil {
+			return nil, err
+		}
 	}
 	return lm, nil
+}
+
+// DeclinedAgeGate reports whether the user exited by declining the 18+ age confirmation gate.
+func (m *LabModel) DeclinedAgeGate() bool {
+	return m.declinedAgeGate
+}
+
+// Cleanup cancels any in-flight LLM warmup and shuts down any managed sidecar idempotently.
+func (m *LabModel) Cleanup() {
+	if m.llmGuard != nil {
+		m.llmGuard.Close()
+	}
+	m.cleanup = nil
 }
 
 // ActiveView returns the currently selected view specification.
@@ -228,8 +300,38 @@ func (m *LabModel) tickCmd() tea.Cmd {
 	})
 }
 
-// Init starts the 30 fps animation ticker.
+// Init starts the initial stage ticker and deferred LLM warmup when past the age gate.
 func (m *LabModel) Init() tea.Cmd {
+	switch m.stage {
+	case stageAgeGate:
+		return nil
+	case stageSplash:
+		return batchNonNil(m.splashTickCmd(), m.startLLMWarmupCmd())
+	case stageLab:
+		return batchNonNil(m.tickCmd(), m.startLLMWarmupCmd())
+	default:
+		return m.tickCmd()
+	}
+}
+
+func (m *LabModel) handleLabTick(msg tickMsg) tea.Cmd {
+	if m.stage != stageLab {
+		return nil
+	}
+	now := time.Time(msg)
+	elapsed := 0.033
+	if !m.lastTick.IsZero() {
+		elapsed = min(0.25, max(0.0, now.Sub(m.lastTick).Seconds()))
+	}
+	m.lastTick = now
+	if m.playing && m.active != nil && len(m.active.Frames) > 0 && m.active.DT > 0 {
+		duration := float64(len(m.active.Frames)) * m.active.DT
+		m.simTime = math.Mod(m.simTime+elapsed*labSpeeds[m.speedIdx], duration)
+		if m.simTime < 0 {
+			m.simTime += duration
+		}
+		m.cursor = int(m.simTime/m.active.DT) % len(m.active.Frames)
+	}
 	return m.tickCmd()
 }
 
@@ -240,32 +342,30 @@ func (m *LabModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		return m, nil
+	case llmWarmupDoneMsg:
+		m.handleLLMWarmupDone(msg)
+		return m, nil
+	case splashTickMsg:
+		return m, m.handleSplashTick()
 	case tickMsg:
-		now := time.Time(msg)
-		elapsed := 0.033
-		if !m.lastTick.IsZero() {
-			elapsed = min(0.25, max(0.0, now.Sub(m.lastTick).Seconds()))
-		}
-		m.lastTick = now
-		if m.playing && m.active != nil && len(m.active.Frames) > 0 && m.active.DT > 0 {
-			duration := float64(len(m.active.Frames)) * m.active.DT
-			m.simTime = math.Mod(m.simTime+elapsed*labSpeeds[m.speedIdx], duration)
-			if m.simTime < 0 {
-				m.simTime += duration
-			}
-			m.cursor = int(m.simTime/m.active.DT) % len(m.active.Frames)
-		}
-		return m, m.tickCmd()
+		return m, m.handleLabTick(msg)
 	case labCmdResolvedMsg:
 		return m, m.handleCmdResolved(msg)
 	case labExplainDoneMsg:
 		return m, m.handleExplainDone(msg)
 	case tea.KeyMsg:
-		if m.cmdMode {
-			return m, m.handleCmdModeKey(msg)
+		switch m.stage {
+		case stageAgeGate:
+			return m, m.handleAgeGateKey(msg)
+		case stageSplash:
+			return m, m.handleSplashKey(msg)
+		case stageLab:
+			if m.cmdMode {
+				return m, m.handleCmdModeKey(msg)
+			}
+			m.statusMsg = ""
+			return m, m.handleKey(msg.String())
 		}
-		m.statusMsg = ""
-		return m, m.handleKey(msg.String())
 	}
 	return m, nil
 }
@@ -948,8 +1048,21 @@ func (m *LabModel) panelLayout() (colW, colH int, aiLines []string) {
 	return colW, colH, nil
 }
 
-// View renders the interactive workbench frame.
+// View renders the active startup stage or the interactive workbench frame.
 func (m *LabModel) View() string {
+	switch m.stage {
+	case stageAgeGate:
+		return m.viewAgeGate()
+	case stageSplash:
+		return m.viewSplash()
+	case stageLab:
+		return m.viewLab()
+	default:
+		return m.viewLab()
+	}
+}
+
+func (m *LabModel) viewLab() string {
 	if m.active == nil {
 		return "loading..."
 	}
@@ -1074,12 +1187,15 @@ func (m *LabModel) writeFooter(sb *strings.Builder, aiLines []string) {
 
 // LabOptions configures an interactive yure lab session.
 type LabOptions struct {
-	VolumeML      float64
-	Condition     string
-	Motion        physics.MotionPreset
-	View          render.ViewSpec
-	LLM           *ai.Client
-	InitialStatus string
+	VolumeML       float64
+	Condition      string
+	Motion         physics.MotionPreset
+	View           render.ViewSpec
+	LLM            *ai.Client
+	InitialStatus  string
+	ShowAgeGate    bool
+	ShowSplash     bool
+	AutoClientOpts *ai.AutoClientOptions
 }
 
 // RunLab launches the interactive Bubble Tea 2D biomechanics workbench.
@@ -1098,16 +1214,28 @@ func RunLabWithLLM(vol float64, cond string, motion physics.MotionPreset, view r
 	})
 }
 
-// RunLabWithOptions launches the interactive workbench with context cancellation and an optional initial status line.
+// RunLabWithOptions launches the interactive workbench with context cancellation,
+// optional age confirmation gate, physics-driven splash, and deferred LLM sidecar cleanup.
 func RunLabWithOptions(ctx context.Context, opts LabOptions) error {
-	m, err := NewLabModelWithLLM(opts.VolumeML, opts.Condition, opts.Motion, opts.View, opts.LLM)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	m, err := NewLabModelWithOptions(opts)
 	if err != nil {
 		return err
 	}
-	if opts.InitialStatus != "" {
-		m.statusMsg = opts.InitialStatus
+	m.llmGuard.setCancel(cancel)
+	m.ensureClient = func(_ context.Context, ao ai.AutoClientOptions) (*ai.Client, func(), string, error) {
+		return ai.EnsureClient(runCtx, ao)
 	}
-	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx))
-	_, err = p.Run()
-	return err
+	defer m.Cleanup()
+
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(runCtx))
+	if _, err := p.Run(); err != nil {
+		return err
+	}
+	if m.DeclinedAgeGate() {
+		return ErrAgeGateDeclined
+	}
+	return nil
 }
