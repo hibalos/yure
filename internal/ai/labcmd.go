@@ -1,0 +1,584 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/hibalos/yure/internal/physics"
+	"golang.org/x/text/unicode/norm"
+)
+
+const (
+	// IntentControl applies TUI control changes without running explanation generation.
+	IntentControl = "control"
+	// IntentExplain explains the current lab state without changing TUI controls.
+	IntentExplain = "explain"
+	// IntentBoth applies TUI control changes and then explains the updated state.
+	IntentBoth = "both"
+
+	// LabViewProfile selects the side cross-section profile (Z-Y).
+	LabViewProfile = "profile"
+	// LabViewMesh selects the front 19-point surface lattice (X-Y).
+	LabViewMesh = "mesh"
+	// LabViewOrbitFront selects the N3 front orbit view (X-Y).
+	LabViewOrbitFront = "orbit_front"
+	// LabViewOrbitSide selects the N3 side orbit view (Z-Y).
+	LabViewOrbitSide = "orbit_side"
+	// LabViewPhase selects the N3 phase portrait (Y-Vy).
+	LabViewPhase = "phase"
+
+	// LabStrapOn selects the original one-sided smooth-hinge straps.
+	LabStrapOn = "on"
+	// LabStrapLinear replaces the straps with two-way linear springs.
+	LabStrapLinear = "linear"
+	// LabStrapOff disables all 12 straps.
+	LabStrapOff = "off"
+
+	// LabSeekPlay resumes playback.
+	LabSeekPlay = "play"
+	// LabSeekPause pauses playback at the current frame.
+	LabSeekPause = "pause"
+	// LabSeekMax pauses at the simulated N3.y maximum (top dead center).
+	LabSeekMax = "max"
+	// LabSeekMin pauses at the simulated N3.y minimum (bottom dead center).
+	LabSeekMin = "min"
+
+	labCmdMaxTokens     = 160
+	labExplainMaxTokens = 200
+	offlineRAGMaxLines  = 3
+)
+
+// LabCommandGrammar is a compact single-line JSON GBNF grammar for yure lab commands.
+// Zero (volume_ml) and empty strings denote unchanged fields.
+const LabCommandGrammar = `
+root ::= lead "{\"intent\":" intent ",\"volume_ml\":" volume ",\"condition\":" cond ",\"motion\":" motion ",\"view\":" view ",\"strap\":" strap ",\"seek\":" seek "}"
+lead ::= ("\n" "\n"?)?
+intent ::= "\"control\"" | "\"explain\"" | "\"both\""
+volume ::= "0" | "100" | "200" | "300" | "400" | "534.21" | "635.07" | "743.54" | "859.93" | "984.55"
+cond ::= "\"\"" | "\"none\"" | "\"bra\"" | "\"bikini\"" | "\"sports\""
+motion ::= "\"\"" | "\"run_fitted\"" | "\"run_unseen\"" | "\"dance\"" | "\"sine_y\""
+view ::= "\"\"" | "\"profile\"" | "\"mesh\"" | "\"orbit_front\"" | "\"orbit_side\"" | "\"phase\""
+strap ::= "\"\"" | "\"on\"" | "\"linear\"" | "\"off\""
+seek ::= "\"\"" | "\"play\"" | "\"pause\"" | "\"max\"" | "\"min\""
+`
+
+const labCommandSystemPrompt = "yure lab の操作コマンド変換器として文法に従う1行JSONのみ出力してください。" +
+	"変更しない項目は volume_ml=0、文字列は \"\" にします。" +
+	"intent: 操作のみは control、質問・解説のみは explain、両方含むなら both。" +
+	"離散体積: 100,200,300,400,534.21,635.07,743.54,859.93,984.55（743/744->743.54, 860->859.93, 985->984.55）。" +
+	"condition: none|bra|bikini|sports。motion: run_fitted|run_unseen|dance|sine_y。" +
+	"view: profile|mesh|orbit_front|orbit_side|phase。strap: on|linear|off。seek: play|pause|max|min。"
+
+// LabCommand is the official target schema for direct yure lab TUI control and explanation routing.
+type LabCommand struct {
+	Intent    string  `json:"intent"`    // "control" | "explain" | "both"
+	VolumeML  float64 `json:"volume_ml"` // 0 (unchanged) or one of the 9 discrete volumes
+	Condition string  `json:"condition"` // "" (unchanged) | "none" | "bra" | "bikini" | "sports"
+	Motion    string  `json:"motion"`    // "" (unchanged) | "run_fitted" | "run_unseen" | "dance" | "sine_y"
+	View      string  `json:"view"`      // "" (unchanged) | "profile" | "mesh" | "orbit_front" | "orbit_side" | "phase"
+	Strap     string  `json:"strap"`     // "" (unchanged) | "on" | "linear" | "off"
+	Seek      string  `json:"seek"`      // "" (unchanged) | "play" | "pause" | "max" | "min"
+}
+
+// HasControl reports whether the command changes at least one lab parameter or playback state.
+func (c LabCommand) HasControl() bool {
+	return c.VolumeML != 0 ||
+		c.Condition != "" ||
+		c.Motion != "" ||
+		c.View != "" ||
+		c.Strap != "" ||
+		c.Seek != ""
+}
+
+// NeedsExplain reports whether the command requests an AI/RAG explanation panel update.
+func (c LabCommand) NeedsExplain() bool {
+	return c.Intent == IntentExplain || c.Intent == IntentBoth
+}
+
+func validateOptionalEnum(field, val string, allowed ...string) error {
+	if val == "" || slices.Contains(allowed, val) {
+		return nil
+	}
+	return fmt.Errorf("invalid %s %q", field, val)
+}
+
+// Validate checks that every field of LabCommand matches its allowed schema values.
+func (c LabCommand) Validate() error {
+	switch c.Intent {
+	case IntentControl, IntentExplain, IntentBoth:
+	default:
+		return fmt.Errorf("invalid intent %q", c.Intent)
+	}
+	if c.VolumeML != 0 {
+		if _, err := physics.ValidateVolume(c.VolumeML); err != nil {
+			return err
+		}
+	}
+	if err := validateOptionalEnum(
+		keyCondition,
+		c.Condition,
+		physics.CondNone,
+		physics.CondBra,
+		physics.CondBikini,
+		physics.CondSports,
+	); err != nil {
+		return err
+	}
+	if c.Motion != "" {
+		if _, err := physics.ValidateMotionPreset(c.Motion); err != nil {
+			return err
+		}
+	}
+	if err := validateOptionalEnum(
+		"view",
+		c.View,
+		LabViewProfile,
+		LabViewMesh,
+		LabViewOrbitFront,
+		LabViewOrbitSide,
+		LabViewPhase,
+	); err != nil {
+		return err
+	}
+	if err := validateOptionalEnum("strap", c.Strap, LabStrapOn, LabStrapLinear, LabStrapOff); err != nil {
+		return err
+	}
+	if err := validateOptionalEnum("seek", c.Seek, LabSeekPlay, LabSeekPause, LabSeekMax, LabSeekMin); err != nil {
+		return err
+	}
+	return nil
+}
+
+// LabCommandResult reports the resolved LabCommand and whether it came from the local LLM.
+type LabCommandResult struct {
+	Command        LabCommand
+	FromLLM        bool
+	FallbackReason string
+}
+
+// LabSnapshot captures the live measured state of yure lab for grounded AI/RAG explanations.
+type LabSnapshot struct {
+	VolumeML       float64
+	Condition      string
+	Motion         string
+	View           string
+	Parts          physics.PartsConfig
+	Evidence       physics.EvidenceLevel
+	FEMQuality     string
+	ValidationRole string
+	N3MaxYMM       float64
+	N3MinYMM       float64
+	AI             float64
+	LinearMaxYMM   float64
+	LinearMinYMM   float64
+	LinearAI       float64
+	RMSEMM         float64
+	HasFEM         bool
+	LinearRMSEMM   float64
+	TopStraps      []string
+	FrameIndex     int
+	TotalFrames    int
+	TimeSec        float64
+	CurrentN3YMM   float64
+	Playing        bool
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
+func round3(v float64) float64 {
+	return math.Round(v*1000) / 1000
+}
+
+// CompactJSON encodes the snapshot as compact JSON suitable for small local LLM prompts.
+func (s LabSnapshot) CompactJSON() string {
+	m := map[string]any{
+		keyVolumeML:  s.VolumeML,
+		keyCondition: s.Condition,
+		"motion":     s.Motion,
+		"view":       s.View,
+		"parts": map[string]any{
+			"strap":   s.Parts.Strap.String(),
+			"quad":    s.Parts.Quad,
+			"vel":     s.Parts.Velocity,
+			"force":   s.Parts.Force,
+			"history": s.Parts.History,
+		},
+		keyEvidence:       s.Evidence,
+		"n3_y_mm":         [2]float64{round2(s.N3MaxYMM), round2(s.N3MinYMM)},
+		"ai":              round3(s.AI),
+		"t_sec":           round3(s.TimeSec),
+		"current_n3_y_mm": round2(s.CurrentN3YMM),
+	}
+	if s.FEMQuality != "" {
+		m["fem_quality"] = s.FEMQuality
+	}
+	if s.HasFEM {
+		m["rmse_mm"] = round2(s.RMSEMM)
+		m["linear_rmse_mm"] = round2(s.LinearRMSEMM)
+	}
+	if len(s.TopStraps) > 0 {
+		m["top_straps"] = s.TopStraps
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+// LabExplainResult holds the text shown in the yure lab AI/RAG panel.
+type LabExplainResult struct {
+	Text           string
+	FromLLM        bool
+	FallbackReason string
+	MatchedTitles  []string
+}
+
+var (
+	conditionStripper = strings.NewReplacer(
+		"ストラップなし", "",
+		"ストラップ無し", "",
+		"ストラップをなし", "",
+		"no strap", "",
+		"strap none", "",
+		"evolved bra", "",
+	)
+	nonlinearStripper = strings.NewReplacer(
+		"非線形", "",
+		"non-linear", "",
+		"nonlinear", "",
+	)
+)
+
+func containsAny(s string, terms ...string) bool {
+	for _, t := range terms {
+		if strings.Contains(s, t) {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIIdentChar(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_'
+}
+
+func hasASCIIWord(s, word string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], word)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(word)
+		leftOK := true
+		if start > 0 {
+			r, _ := utf8.DecodeLastRuneInString(s[:start])
+			leftOK = !isASCIIIdentChar(r)
+		}
+		rightOK := true
+		if end < len(s) {
+			r, _ := utf8.DecodeRuneInString(s[end:])
+			rightOK = !isASCIIIdentChar(r)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + len(word)
+	}
+}
+
+func hasAnyASCIIWord(s string, words ...string) bool {
+	for _, w := range words {
+		if hasASCIIWord(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseLabCondition(q string) string {
+	cq := conditionStripper.Replace(q)
+	switch {
+	case containsAny(cq, "ノーブラ", "ブラなし", "ブラ無し", "no bra", "no-bra"):
+		return physics.CondNone
+	case containsAny(cq, "スポ") || hasAnyASCIIWord(cq, "sport", "sports"):
+		return physics.CondSports
+	case containsAny(cq, "ビキニ") || hasASCIIWord(cq, "bikini"):
+		return physics.CondBikini
+	case containsAny(cq, "ブラ") || hasASCIIWord(cq, "bra"):
+		return physics.CondBra
+	case containsAny(cq, "なし", "無し") || hasASCIIWord(cq, "none"):
+		return physics.CondNone
+	default:
+		return ""
+	}
+}
+
+func parseLabMotion(q string) string {
+	switch {
+	case containsAny(q, "未学習") || hasAnyASCIIWord(q, "unseen", "run_unseen"):
+		return string(physics.MotionRunUnseen)
+	case containsAny(q, "ダンス") || hasASCIIWord(q, "dance"):
+		return string(physics.MotionDance)
+	case containsAny(q, "正弦", "サイン波") || hasAnyASCIIWord(q, "sine", "sine_y"):
+		return string(physics.MotionSineY)
+	case containsAny(q, "走行", "ランニング", "走る", "走って") || hasAnyASCIIWord(q, "run", "running", "run_fitted"):
+		return string(physics.MotionRunFitted)
+	default:
+		return ""
+	}
+}
+
+func parseOrbitView(q string, hasOrbit, hasSide, hasFront bool) string {
+	switch {
+	case containsAny(q, "側面軌道", "横軌道") || hasASCIIWord(q, "orbit_side") || (hasSide && hasOrbit):
+		return LabViewOrbitSide
+	case containsAny(q, "正面軌道") || hasASCIIWord(q, "orbit_front") || (hasFront && hasOrbit):
+		return LabViewOrbitFront
+	case hasOrbit:
+		return LabViewOrbitFront
+	default:
+		return ""
+	}
+}
+
+func parseLabView(q string) string {
+	hasOrbit := containsAny(q, "軌道") || hasASCIIWord(q, "orbit")
+	hasSide := containsAny(q, "側面", "断面", "横")
+	hasFront := containsAny(q, "正面", "メッシュ", "格子")
+	if orbit := parseOrbitView(q, hasOrbit, hasSide, hasFront); orbit != "" {
+		return orbit
+	}
+	switch {
+	case containsAny(q, "位相") || hasASCIIWord(q, "phase"):
+		return LabViewPhase
+	case hasFront || hasASCIIWord(q, "mesh"):
+		return LabViewMesh
+	case hasSide || hasASCIIWord(q, "profile"):
+		return LabViewProfile
+	default:
+		return ""
+	}
+}
+
+func parseLabStrap(q string) string {
+	sq := nonlinearStripper.Replace(q)
+	hasStrap := containsAny(q, "ストラップ")
+	switch {
+	case containsAny(sq, "線形", "バネ", "ばね") || hasASCIIWord(sq, "linear"):
+		return LabStrapLinear
+	case containsAny(q, "ストラップオフ", "ストラップなし", "ストラップ無し", "ストラップ外", "ストラップを外", "ストラップ切", "no strap", "no straps") ||
+		(hasStrap && containsAny(q, "オフ", "なし", "無し", "切")) ||
+		hasASCIIWord(q, "off"):
+		return LabStrapOff
+	case containsAny(q, "ストラップオン", "ストラップをオン", "元に戻", "通常", "strap on", "strap=on", "straps on") ||
+		(hasStrap && containsAny(q, "オン")) ||
+		hasASCIIWord(q, "full") ||
+		q == LabStrapOn:
+		return LabStrapOn
+	default:
+		return ""
+	}
+}
+
+func parseLabSeek(q string) string {
+	switch {
+	case containsAny(q, "下死点", "一番下", "沈", "最下") || hasAnyASCIIWord(q, "min", "minimum"):
+		return LabSeekMin
+	case containsAny(q, "上死点", "一番上", "最高", "最上") || hasAnyASCIIWord(q, "max", "maximum"):
+		return LabSeekMax
+	case containsAny(q, "一時停止", "停止", "止め") || hasAnyASCIIWord(q, "pause", "stop"):
+		return LabSeekPause
+	case containsAny(q, "再生", "動かし", "動かして") || hasASCIIWord(q, "play"):
+		return LabSeekPlay
+	default:
+		return ""
+	}
+}
+
+func hasExplainCue(q string) bool {
+	return containsAny(q, "なぜ", "理由", "違い", "教えて", "とは", "?", "？", "解説", "比較", "どうして", "説明") ||
+		hasAnyASCIIWord(q, "why", "how", "what", "explain", "compare")
+}
+
+// ParseLabCommandFallback extracts a valid LabCommand using deterministic JP/EN rules
+// when llama-server is offline or returns invalid output.
+func ParseLabCommandFallback(query string) LabCommand {
+	q := strings.ToLower(norm.NFC.String(strings.TrimSpace(query)))
+	var cmd LabCommand
+	if vol, ok := extractVolumeML(q); ok {
+		cmd.VolumeML = vol
+	}
+	cmd.Condition = parseLabCondition(q)
+	cmd.Motion = parseLabMotion(q)
+	cmd.View = parseLabView(q)
+	cmd.Strap = parseLabStrap(q)
+	cmd.Seek = parseLabSeek(q)
+
+	switch {
+	case cmd.HasControl() && hasExplainCue(q):
+		cmd.Intent = IntentBoth
+	case cmd.HasControl():
+		cmd.Intent = IntentControl
+	default:
+		cmd.Intent = IntentExplain
+	}
+	return cmd
+}
+
+// ResolveLabCommand resolves a natural-language lab command via llama-server + GBNF,
+// falling back to ParseLabCommandFallback if offline or if validation fails.
+func (c *Client) ResolveLabCommand(ctx context.Context, query string) LabCommandResult {
+	if c == nil {
+		return LabCommandResult{
+			Command:        ParseLabCommandFallback(query),
+			FallbackReason: "LLM client disabled",
+		}
+	}
+	online, healthReason := c.healthStatus(ctx)
+	if !online {
+		return LabCommandResult{
+			Command:        ParseLabCommandFallback(query),
+			FallbackReason: healthReason,
+		}
+	}
+	raw, err := c.complete(ctx, []chatMsg{
+		{Role: roleSystem, Content: labCommandSystemPrompt},
+		{Role: roleUser, Content: query},
+	}, completeOpts{
+		temperature: 0.1,
+		maxTokens:   labCmdMaxTokens,
+		grammar:     LabCommandGrammar,
+	})
+	if err != nil {
+		return LabCommandResult{
+			Command:        ParseLabCommandFallback(query),
+			FallbackReason: fmt.Sprintf("command error: %v", err),
+		}
+	}
+	var cmd LabCommand
+	if err := json.Unmarshal([]byte(raw), &cmd); err != nil {
+		return LabCommandResult{
+			Command:        ParseLabCommandFallback(query),
+			FallbackReason: fmt.Sprintf("invalid command JSON: %v", err),
+		}
+	}
+	if err := cmd.Validate(); err != nil {
+		return LabCommandResult{
+			Command:        ParseLabCommandFallback(query),
+			FallbackReason: fmt.Sprintf("invalid command output: %v", err),
+		}
+	}
+	return LabCommandResult{Command: cmd, FromLLM: true}
+}
+
+func formatOfflineExplain(snapshot LabSnapshot, chunks []Chunk) string {
+	summary := fmt.Sprintf(
+		"実測: %smL/%s/%s [%s] strap=%s N3y=%+.1f/%+.1fmm AI=%+.3f",
+		physics.FormatVolume(snapshot.VolumeML),
+		snapshot.Condition,
+		snapshot.Motion,
+		snapshot.Evidence,
+		snapshot.Parts.Strap.String(),
+		snapshot.N3MaxYMM,
+		snapshot.N3MinYMM,
+		snapshot.AI,
+	)
+	if snapshot.HasFEM {
+		summary += fmt.Sprintf(" RMSE=%.2fmm", snapshot.RMSEMM)
+	}
+	summary += fmt.Sprintf(" (t=%.3fs, y=%+.1fmm)", snapshot.TimeSec, snapshot.CurrentN3YMM)
+	if len(snapshot.TopStraps) > 0 {
+		summary += " straps=" + strings.Join(snapshot.TopStraps, ",")
+	}
+
+	var out strings.Builder
+	out.WriteString(summary)
+	if len(chunks) == 0 {
+		out.WriteString("\n知識: 該当する RAG セクションなし（別表現で質問できます）")
+		return out.String()
+	}
+
+	ch := chunks[0]
+	fmt.Fprintf(&out, "\n[%s]", ch.Title)
+	count := 0
+	for line := range strings.SplitSeq(ch.Body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || trimmed == ch.Title {
+			continue
+		}
+		trimmed = strings.TrimPrefix(trimmed, "- ")
+		trimmed = strings.TrimPrefix(trimmed, "> ")
+		out.WriteString("\n" + trimmed)
+		count++
+		if count >= offlineRAGMaxLines {
+			break
+		}
+	}
+	return out.String()
+}
+
+// ExplainLabState generates a concise grounded Japanese explanation using the live lab snapshot
+// and embedded OpenOPPAI RAG chunks, or returns a RAG + live metrics summary when offline.
+func (c *Client) ExplainLabState(ctx context.Context, query string, snapshot LabSnapshot) LabExplainResult {
+	chunks := RetrieveTopK(query, 2)
+	titles := make([]string, len(chunks))
+	var kb strings.Builder
+	for i, ch := range chunks {
+		titles[i] = ch.Title
+		fmt.Fprintf(&kb, "[%s]\n%s\n\n", ch.Title, ch.Body)
+	}
+	kbText := truncateRunes(strings.TrimSpace(kb.String()), maxRAGRunes)
+	stateJSON := snapshot.CompactJSON()
+
+	if c == nil {
+		return LabExplainResult{
+			Text:           formatOfflineExplain(snapshot, chunks),
+			FallbackReason: "LLM client disabled",
+			MatchedTitles:  titles,
+		}
+	}
+	online, healthReason := c.healthStatus(ctx)
+	if !online {
+		return LabExplainResult{
+			Text:           formatOfflineExplain(snapshot, chunks),
+			FallbackReason: healthReason,
+			MatchedTitles:  titles,
+		}
+	}
+
+	sysPrompt := "あなたは yure lab の OpenOPPAI 生き字引です。" +
+		"STATE の実測値と EVIDENCE (FEM/MODEL/DOUBTFUL) に忠実に、日本語で3〜4文で簡潔に解説してください。" +
+		"FEM結果と人体実測は混同しないでください。"
+	userPrompt := fmt.Sprintf("質問: %s\nSTATE: %s\n知識:\n%s", query, stateJSON, kbText)
+	ans, err := c.complete(ctx, []chatMsg{
+		{Role: roleSystem, Content: sysPrompt},
+		{Role: roleUser, Content: userPrompt},
+	}, completeOpts{
+		temperature:   0.3,
+		maxTokens:     labExplainMaxTokens,
+		minP:          0.06,
+		dryMultiplier: 0.8,
+	})
+	if err != nil {
+		return LabExplainResult{
+			Text:           formatOfflineExplain(snapshot, chunks),
+			FallbackReason: fmt.Sprintf("explain error: %v", err),
+			MatchedTitles:  titles,
+		}
+	}
+	return LabExplainResult{
+		Text:          ans,
+		FromLLM:       true,
+		MatchedTitles: titles,
+	}
+}

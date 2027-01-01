@@ -2,6 +2,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"slices"
@@ -10,12 +11,25 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/hibalos/yure/internal/ai"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/recipe"
 	"github.com/hibalos/yure/internal/render"
 )
 
 type tickMsg time.Time
+
+type labCmdResolvedMsg struct {
+	reqID int
+	query string
+	res   ai.LabCommandResult
+}
+
+type labExplainDoneMsg struct {
+	reqID int
+	query string
+	res   ai.LabExplainResult
+}
 
 type pinnedSnapshot struct {
 	Label  string
@@ -28,26 +42,35 @@ type pinnedSnapshot struct {
 
 // LabModel holds the state for the interactive yure lab TUI.
 type LabModel struct {
-	volIdx    int
-	condIdx   int
-	motionIdx int
-	viewIdx   int
-	speedIdx  int
-	parts     physics.PartsConfig
-	softness  float64
-	damping   float64
-	playing   bool
-	cursor    int
-	simTime   float64
-	lastTick  time.Time
-	showPtMap bool
-	active    *physics.Trace
-	twin      *physics.Trace
-	pinned    *pinnedSnapshot
-	statusMsg string
-	width     int
-	height    int
-	useColor  bool
+	volIdx      int
+	condIdx     int
+	motionIdx   int
+	viewIdx     int
+	speedIdx    int
+	parts       physics.PartsConfig
+	softness    float64
+	damping     float64
+	playing     bool
+	cursor      int
+	simTime     float64
+	lastTick    time.Time
+	showPtMap   bool
+	active      *physics.Trace
+	twin        *physics.Trace
+	pinned      *pinnedSnapshot
+	statusMsg   string
+	llm         *ai.Client
+	cmdMode     bool
+	cmdInput    []rune
+	aiReqID     int
+	aiLoading   bool
+	aiStatus    string
+	aiPanelOpen bool
+	aiTitle     string
+	aiText      string
+	width       int
+	height      int
+	useColor    bool
 }
 
 var (
@@ -63,6 +86,17 @@ var (
 
 // NewLabModel creates a LabModel initialized on the requested volume, condition, motion, and view.
 func NewLabModel(vol float64, cond string, motion physics.MotionPreset, view render.ViewSpec) (*LabModel, error) {
+	return NewLabModelWithLLM(vol, cond, motion, view, ai.NewClient(""))
+}
+
+// NewLabModelWithLLM creates a LabModel configured with the given AI client (nil forces offline RAG fallback).
+func NewLabModelWithLLM(
+	vol float64,
+	cond string,
+	motion physics.MotionPreset,
+	view render.ViewSpec,
+	llm *ai.Client,
+) (*LabModel, error) {
 	vIdx := slices.Index(physics.VolumesML, vol)
 	if vIdx < 0 {
 		vIdx = 6 // default 743.54 mL
@@ -81,6 +115,7 @@ func NewLabModel(vol float64, cond string, motion physics.MotionPreset, view ren
 		softness:  1.0,
 		damping:   1.0,
 		playing:   true,
+		llm:       llm,
 		useColor:  !render.NoColor(),
 		width:     96,
 		height:    32,
@@ -159,7 +194,7 @@ func (m *LabModel) Init() tea.Cmd {
 	return m.tickCmd()
 }
 
-// Update handles terminal resize, animation ticks, and keyboard controls.
+// Update handles terminal resize, animation ticks, async AI responses, and keyboard controls.
 func (m *LabModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -182,11 +217,124 @@ func (m *LabModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cursor = int(m.simTime/m.active.DT) % len(m.active.Frames)
 		}
 		return m, m.tickCmd()
+	case labCmdResolvedMsg:
+		return m, m.handleCmdResolved(msg)
+	case labExplainDoneMsg:
+		return m, m.handleExplainDone(msg)
 	case tea.KeyMsg:
+		if m.cmdMode {
+			return m, m.handleCmdModeKey(msg)
+		}
 		m.statusMsg = ""
 		return m, m.handleKey(msg.String())
 	}
 	return m, nil
+}
+
+func (m *LabModel) resolveCmdAsync(reqID int, query string) tea.Cmd {
+	client := m.llm
+	return func() tea.Msg {
+		res := client.ResolveLabCommand(context.Background(), query)
+		return labCmdResolvedMsg{reqID: reqID, query: query, res: res}
+	}
+}
+
+func (m *LabModel) explainStateAsync(reqID int, query string, snap ai.LabSnapshot) tea.Cmd {
+	client := m.llm
+	return func() tea.Msg {
+		res := client.ExplainLabState(context.Background(), query, snap)
+		return labExplainDoneMsg{reqID: reqID, query: query, res: res}
+	}
+}
+
+func (m *LabModel) handleCmdResolved(msg labCmdResolvedMsg) tea.Cmd {
+	if msg.reqID != m.aiReqID {
+		return nil
+	}
+	var applied string
+	if msg.res.Command.HasControl() {
+		applied = m.applyLabCommand(msg.res.Command)
+	}
+	source := "LLM"
+	if !msg.res.FromLLM {
+		source = "fallback"
+	}
+	if msg.res.Command.NeedsExplain() {
+		snap := m.buildLabSnapshot()
+		m.aiLoading = true
+		m.aiStatus = "AI: generating explanation..."
+		if applied != "" {
+			m.statusMsg = fmt.Sprintf("AI (%s): %s", source, applied)
+		}
+		return m.explainStateAsync(msg.reqID, msg.query, snap)
+	}
+	m.aiLoading = false
+	m.aiStatus = ""
+	if applied != "" {
+		m.statusMsg = fmt.Sprintf("AI (%s): %s", source, applied)
+	}
+	return nil
+}
+
+func (m *LabModel) handleExplainDone(msg labExplainDoneMsg) tea.Cmd {
+	if msg.reqID != m.aiReqID {
+		return nil
+	}
+	m.aiLoading = false
+	m.aiStatus = ""
+	m.aiPanelOpen = true
+	if msg.res.FromLLM {
+		m.aiTitle = "AI / 生き字引 (LLM)"
+	} else {
+		m.aiTitle = "AI / 生き字引 (OFFLINE RAG)"
+	}
+	m.aiText = msg.res.Text
+	return nil
+}
+
+func (m *LabModel) handleCmdModeKey(msg tea.KeyMsg) tea.Cmd {
+	if msg.Type == tea.KeyCtrlC {
+		return tea.Quit
+	}
+	if msg.Type == tea.KeyEsc {
+		m.cmdMode = false
+		m.cmdInput = nil
+		return nil
+	}
+	if msg.Type == tea.KeyEnter {
+		query := strings.TrimSpace(string(m.cmdInput))
+		m.cmdMode = false
+		m.cmdInput = nil
+		if query == "" {
+			return nil
+		}
+		m.aiReqID++
+		m.aiLoading = true
+		m.aiStatus = "AI: resolving command..."
+		return m.resolveCmdAsync(m.aiReqID, query)
+	}
+	if msg.Type == tea.KeyBackspace {
+		if len(m.cmdInput) > 0 {
+			m.cmdInput = m.cmdInput[:len(m.cmdInput)-1]
+		}
+		return nil
+	}
+	if msg.Type == tea.KeyCtrlU {
+		m.cmdInput = nil
+		return nil
+	}
+	if msg.Type == tea.KeySpace {
+		m.cmdInput = append(m.cmdInput, ' ')
+		return nil
+	}
+	if msg.Type == tea.KeyRunes {
+		for _, r := range msg.Runes {
+			if r != '\r' && r != '\n' {
+				m.cmdInput = append(m.cmdInput, r)
+			}
+		}
+	}
+	return nil
 }
 
 func (m *LabModel) handleKey(key string) tea.Cmd {
@@ -196,6 +344,16 @@ func (m *LabModel) handleKey(key string) tea.Cmd {
 	switch key {
 	case "q", "ctrl+c", "esc":
 		return tea.Quit
+	case ":":
+		m.cmdMode = true
+		m.cmdInput = nil
+	case "x":
+		m.aiReqID++
+		m.aiPanelOpen = false
+		m.aiLoading = false
+		m.aiStatus = ""
+		m.aiTitle = ""
+		m.aiText = ""
 	case "p", "b":
 		m.pinBaseline()
 	case "P":
@@ -205,6 +363,208 @@ func (m *LabModel) handleKey(key string) tea.Cmd {
 		m.exportSnapshot()
 	}
 	return nil
+}
+
+func labViewKey(v render.ViewSpec) string {
+	switch v.Mode {
+	case render.ViewProfile:
+		return ai.LabViewProfile
+	case render.ViewMesh:
+		return ai.LabViewMesh
+	case render.ViewOrbit:
+		switch v.Plane {
+		case render.PlaneSide:
+			return ai.LabViewOrbitSide
+		case render.PlanePhase:
+			return ai.LabViewPhase
+		case render.PlaneFront:
+			return ai.LabViewOrbitFront
+		default:
+			return ai.LabViewOrbitFront
+		}
+	default:
+		return ai.LabViewProfile
+	}
+}
+
+func (m *LabModel) applyLabView(view string) bool {
+	for i, spec := range labViews {
+		if labViewKey(spec) == view {
+			m.viewIdx = i
+			return true
+		}
+	}
+	return false
+}
+
+func (m *LabModel) applyLabStrap(strap string) (applied, changed bool) {
+	var mode physics.StrapMode
+	switch strap {
+	case ai.LabStrapOn:
+		mode = physics.StrapFull
+	case ai.LabStrapLinear:
+		mode = physics.StrapLinear
+	case ai.LabStrapOff:
+		mode = physics.StrapOff
+	default:
+		return false, false
+	}
+	changed = m.parts.Strap != mode
+	m.parts.Strap = mode
+	return true, changed
+}
+
+func (m *LabModel) applyLabSeek(seek string) bool {
+	switch seek {
+	case ai.LabSeekPlay:
+		m.playing = true
+		return true
+	case ai.LabSeekPause:
+		m.playing = false
+		return true
+	case ai.LabSeekMax:
+		m.playing = false
+		if m.active != nil {
+			if idx, _, ok := m.active.TipExtremes(); ok {
+				m.cursor = idx
+				m.simTime = float64(idx) * m.active.DT
+			}
+		}
+		return true
+	case ai.LabSeekMin:
+		m.playing = false
+		if m.active != nil {
+			if _, idx, ok := m.active.TipExtremes(); ok {
+				m.cursor = idx
+				m.simTime = float64(idx) * m.active.DT
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *LabModel) applyLabVolume(vol float64) (label string, changed bool) {
+	if vol == 0 {
+		return "", false
+	}
+	idx := slices.Index(physics.VolumesML, vol)
+	if idx < 0 {
+		return "", false
+	}
+	changed = idx != m.volIdx
+	m.volIdx = idx
+	return "vol=" + physics.FormatVolume(vol), changed
+}
+
+func (m *LabModel) applyLabCondition(cond string) (label string, changed bool) {
+	if cond == "" {
+		return "", false
+	}
+	idx := slices.Index(physics.Conditions, cond)
+	if idx < 0 {
+		return "", false
+	}
+	changed = idx != m.condIdx
+	m.condIdx = idx
+	return "cond=" + cond, changed
+}
+
+func (m *LabModel) applyLabMotion(motion string) (label string, changed bool) {
+	if motion == "" {
+		return "", false
+	}
+	idx := slices.Index(labMotions, physics.MotionPreset(motion))
+	if idx < 0 {
+		return "", false
+	}
+	if idx != m.motionIdx {
+		m.motionIdx = idx
+		m.cursor = 0
+		m.simTime = 0
+		changed = true
+	}
+	return "motion=" + motion, changed
+}
+
+func (m *LabModel) applyLabCommand(cmd ai.LabCommand) string {
+	var changes []string
+	needRecompute := false
+
+	if label, changed := m.applyLabVolume(cmd.VolumeML); label != "" {
+		changes = append(changes, label)
+		needRecompute = needRecompute || changed
+	}
+	if label, changed := m.applyLabCondition(cmd.Condition); label != "" {
+		changes = append(changes, label)
+		needRecompute = needRecompute || changed
+	}
+	if label, changed := m.applyLabMotion(cmd.Motion); label != "" {
+		changes = append(changes, label)
+		needRecompute = needRecompute || changed
+	}
+	if cmd.View != "" && m.applyLabView(cmd.View) {
+		changes = append(changes, "view="+cmd.View)
+	}
+	if cmd.Strap != "" {
+		if ok, changed := m.applyLabStrap(cmd.Strap); ok {
+			changes = append(changes, "strap="+cmd.Strap)
+			needRecompute = needRecompute || changed
+		}
+	}
+	if needRecompute {
+		m.applyRecompute()
+	}
+	if cmd.Seek != "" && m.applyLabSeek(cmd.Seek) {
+		changes = append(changes, "seek="+cmd.Seek)
+	}
+	return strings.Join(changes, " ")
+}
+
+func (m *LabModel) buildLabSnapshot() ai.LabSnapshot {
+	snap := ai.LabSnapshot{
+		VolumeML:  physics.VolumesML[m.volIdx],
+		Condition: physics.Conditions[m.condIdx],
+		Motion:    string(labMotions[m.motionIdx]),
+		View:      labViewKey(labViews[m.viewIdx]),
+		Parts:     m.parts,
+		Playing:   m.playing,
+	}
+	if m.active == nil {
+		return snap
+	}
+	aMax, aMin, _ := m.active.TipRangeMM()
+	aRMSE, hasFEM := m.active.RMSE19MM()
+	topS, _ := m.active.TopActiveStraps(3)
+	strapNames := make([]string, len(topS))
+	for i, idx := range topS {
+		strapNames[i] = fmt.Sprintf("S%02d", idx+1)
+	}
+	snap.Evidence = m.active.Evidence
+	snap.FEMQuality = m.active.FEMQuality
+	snap.ValidationRole = m.active.ValidationRole
+	snap.N3MaxYMM = aMax
+	snap.N3MinYMM = aMin
+	snap.AI = physics.AsymmetryIndex(aMax, aMin)
+	snap.RMSEMM = aRMSE
+	snap.HasFEM = hasFEM
+	snap.TopStraps = strapNames
+	snap.FrameIndex = m.cursor
+	snap.TotalFrames = len(m.active.Frames)
+	if m.cursor >= 0 && m.cursor < len(m.active.Frames) {
+		snap.TimeSec = m.active.Frames[m.cursor].TimeSec
+		snap.CurrentN3YMM = m.active.Frames[m.cursor].DispMM[physics.TipIndex][1]
+	}
+	if m.twin != nil {
+		tMax, tMin, _ := m.twin.TipRangeMM()
+		tRMSE, _ := m.twin.RMSE19MM()
+		snap.LinearMaxYMM = tMax
+		snap.LinearMinYMM = tMin
+		snap.LinearAI = physics.AsymmetryIndex(tMax, tMin)
+		snap.LinearRMSEMM = tRMSE
+	}
+	return snap
 }
 
 func (m *LabModel) handlePlaybackKey(key string) bool {
@@ -320,36 +680,153 @@ func boolTag(b bool) string {
 	return "OFF"
 }
 
+func runeDisplayWidth(r rune) int {
+	if r >= 0x20 && r <= 0x7e {
+		return 1
+	}
+	return lipgloss.Width(string(r))
+}
+
 func truncateLine(s string, maxW int) string {
 	if maxW <= 0 || lipgloss.Width(s) <= maxW {
 		return s
 	}
-	runes := []rune(s)
-	if len(runes) > maxW {
-		return string(runes[:maxW])
+	var b strings.Builder
+	w := 0
+	for _, r := range s {
+		rw := runeDisplayWidth(r)
+		if w+rw > maxW {
+			break
+		}
+		b.WriteRune(r)
+		w += rw
 	}
-	return s
+	return b.String()
 }
 
-func (m *LabModel) panelDimensions() (colW, colH int) {
+func formatCmdBar(input []rune, maxW int) string {
+	const prefix = ": > "
+	const cursor = "█"
+	full := prefix + string(input) + cursor
+	if maxW <= 0 || lipgloss.Width(full) <= maxW {
+		return full
+	}
+	const ellipsis = "…"
+	budget := maxW - lipgloss.Width(prefix) - lipgloss.Width(cursor) - lipgloss.Width(ellipsis)
+	if budget <= 0 {
+		return truncateLine(full, maxW)
+	}
+	tail := make([]rune, 0, len(input))
+	w := 0
+	for _, r := range slices.Backward(input) {
+		rw := runeDisplayWidth(r)
+		if w+rw > budget {
+			break
+		}
+		tail = append(tail, r)
+		w += rw
+	}
+	slices.Reverse(tail)
+	return prefix + ellipsis + string(tail) + cursor
+}
+
+func wrapText(text string, maxW, maxLines int) []string {
+	if maxLines <= 0 {
+		return nil
+	}
+	maxW = max(2, maxW)
+	var lines []string
+	for raw := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		var cur strings.Builder
+		w := 0
+		for _, r := range trimmed {
+			rw := runeDisplayWidth(r)
+			if w > 0 && w+rw > maxW {
+				lines = append(lines, cur.String())
+				cur.Reset()
+				w = 0
+				if r == ' ' {
+					continue
+				}
+			}
+			cur.WriteRune(r)
+			w += rw
+		}
+		if cur.Len() > 0 {
+			lines = append(lines, cur.String())
+		}
+	}
+	if len(lines) <= maxLines {
+		return lines
+	}
+	out := lines[:maxLines]
+	const ellipsis = "…"
+	ellW := lipgloss.Width(ellipsis)
+	out[maxLines-1] = truncateLine(out[maxLines-1], max(1, maxW-ellW)) + ellipsis
+	return out
+}
+
+func (m *LabModel) styleLine(color, s string) string {
+	if !m.useColor {
+		return s
+	}
+	return lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Render(s)
+}
+
+func (m *LabModel) panelLayout() (colW, colH int, aiLines []string) {
 	colW = min(34, max(16, (m.width-6)/3))
 	topStraps, _ := m.active.TopActiveStraps(4)
 	strapLines := max(1, len(topStraps))
-	overhead := 8 + strapLines + 2 // figure non-canvas + PARTS + help
+	nonAIOverhead := 8 + strapLines + 2 // figure non-canvas + PARTS + help
 	if m.height > 26 {
-		overhead++
+		nonAIOverhead++
 	}
 	if m.pinned != nil {
-		overhead++
+		nonAIOverhead++
 	}
 	if m.statusMsg != "" {
-		overhead++
+		nonAIOverhead++
+	}
+	if m.cmdMode || m.aiLoading {
+		nonAIOverhead++
 	}
 	if m.showPtMap {
-		overhead += 7
+		nonAIOverhead += 7
 	}
-	colH = min(16, max(6, m.height-overhead))
-	return colW, colH
+
+	if m.aiPanelOpen && m.aiText != "" {
+		availForAI := max(2, m.height-nonAIOverhead-4)
+		aiMaxLines := min(5, availForAI)
+		title := m.aiTitle
+		if title == "" {
+			title = "AI / 生き字引"
+		}
+		header := truncateLine("── "+title+" ([x] close) ──", m.width)
+		bodyWidth := max(10, m.width-2)
+		if m.width <= 0 {
+			bodyWidth = 78
+		}
+		wrapped := wrapText(m.aiText, bodyWidth, aiMaxLines-1)
+		aiLines = make([]string, 0, 1+len(wrapped))
+		aiLines = append(aiLines, header)
+		for _, l := range wrapped {
+			aiLines = append(aiLines, "  "+l)
+		}
+		overhead := nonAIOverhead + len(aiLines)
+		colH = min(16, max(4, m.height-overhead))
+		return colW, colH, aiLines
+	}
+
+	minH := 6
+	if m.cmdMode || m.aiLoading {
+		minH = 4
+	}
+	colH = min(16, max(minH, m.height-nonAIOverhead))
+	return colW, colH, nil
 }
 
 // View renders the interactive workbench frame.
@@ -358,7 +835,7 @@ func (m *LabModel) View() string {
 		return "loading..."
 	}
 
-	colW, colH := m.panelDimensions()
+	colW, colH, aiLines := m.panelLayout()
 	var sb strings.Builder
 	sb.WriteString(render.Figure(m.active, m.twin, render.FigureOptions{
 		View:     labViews[m.viewIdx],
@@ -374,11 +851,36 @@ func (m *LabModel) View() string {
 		sb.WriteString(render.PointMap19(m.active.Frames[m.cursor], m.useColor))
 	}
 
-	m.writeFooter(&sb)
+	m.writeFooter(&sb, aiLines)
 	return sb.String()
 }
 
-func (m *LabModel) writeFooter(sb *strings.Builder) {
+func (m *LabModel) writeAIPanelLines(sb *strings.Builder, aiLines []string) {
+	for i, line := range aiLines {
+		color := "252"
+		if i == 0 {
+			color = "45"
+		}
+		sb.WriteString(m.styleLine(color, truncateLine(line, m.width)) + "\n")
+	}
+}
+
+func (m *LabModel) writeCmdOrLoadingBar(sb *strings.Builder) {
+	if m.cmdMode {
+		sb.WriteString(m.styleLine("228", formatCmdBar(m.cmdInput, m.width)) + "\n")
+		return
+	}
+	if !m.aiLoading {
+		return
+	}
+	msg := m.aiStatus
+	if msg == "" {
+		msg = "AI: resolving command..."
+	}
+	sb.WriteString(m.styleLine("117", truncateLine(msg, m.width)) + "\n")
+}
+
+func (m *LabModel) writeFooter(sb *strings.Builder, aiLines []string) {
 	velStr, forceStr := "n/a", "n/a"
 	if m.active.VolumeML != physics.ReferenceVolumeML {
 		velStr = boolTag(m.parts.Velocity)
@@ -411,22 +913,30 @@ func (m *LabModel) writeFooter(sb *strings.Builder) {
 		if hasFEM && m.pinned.HasFEM {
 			deltaLine += fmt.Sprintf("  ΔRMSE=%+.2fmm", aRMSE-m.pinned.RMSE)
 		}
-		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(truncateLine(deltaLine, m.width)) + "\n")
+		sb.WriteString(m.styleLine("214", truncateLine(deltaLine, m.width)) + "\n")
 	}
 
-	help := "[Space] play  [,/.] step  [[/]] speed  [Tab] view  [g] 19pt-map  [v] vol  [c] cond  [m] motion  [p] pin  [e] export  [q] quit"
-	if m.width > 0 && m.width < 125 {
-		help = "[Spc]play [,/.]step [[/]]spd [Tab]view [g]map [v/c/m]cfg [p]pin [e]exp [q]quit"
+	m.writeAIPanelLines(sb, aiLines)
+	m.writeCmdOrLoadingBar(sb)
+
+	help := "[Space] play  [,/.] step  [[/]] speed  [Tab] view  [g] 19pt-map  [v] vol  [c] cond  [m] motion  [p] pin  [e] export  [:] AI cmd  [x] close AI  [q] quit"
+	if m.width > 0 && m.width < 150 {
+		help = "[Spc]play [,/.]step [Tab]view [g]map [v/c/m] [p]pin [:]AI [x]cls [q]quit"
 	}
-	sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Render(truncateLine(help, m.width)) + "\n")
+	sb.WriteString(m.styleLine("244", truncateLine(help, m.width)) + "\n")
 	if m.statusMsg != "" {
-		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("48")).Render(truncateLine("→ "+m.statusMsg, m.width)) + "\n")
+		sb.WriteString(m.styleLine("48", truncateLine("→ "+m.statusMsg, m.width)) + "\n")
 	}
 }
 
 // RunLab launches the interactive Bubble Tea 2D biomechanics workbench.
 func RunLab(vol float64, cond string, motion physics.MotionPreset, view render.ViewSpec) error {
-	m, err := NewLabModel(vol, cond, motion, view)
+	return RunLabWithLLM(vol, cond, motion, view, ai.NewClient(""))
+}
+
+// RunLabWithLLM launches the interactive workbench with the supplied AI client.
+func RunLabWithLLM(vol float64, cond string, motion physics.MotionPreset, view render.ViewSpec, llm *ai.Client) error {
+	m, err := NewLabModelWithLLM(vol, cond, motion, view, llm)
 	if err != nil {
 		return err
 	}

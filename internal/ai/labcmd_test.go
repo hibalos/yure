@@ -1,0 +1,541 @@
+package ai
+
+import (
+	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/hibalos/yure/internal/physics"
+)
+
+func TestLabCommand_Validate(t *testing.T) {
+	t.Parallel()
+	validCases := []struct {
+		name string
+		cmd  LabCommand
+	}{
+		{name: "minimal_explain", cmd: LabCommand{Intent: IntentExplain}},
+		{
+			name: "full_control",
+			cmd: LabCommand{
+				Intent:    IntentControl,
+				VolumeML:  743.54,
+				Condition: physics.CondNone,
+				Motion:    string(physics.MotionRunFitted),
+				View:      LabViewProfile,
+				Strap:     LabStrapLinear,
+				Seek:      LabSeekMin,
+			},
+		},
+		{
+			name: "both_mesh_off_max",
+			cmd: LabCommand{
+				Intent:    IntentBoth,
+				VolumeML:  400,
+				Condition: physics.CondSports,
+				Motion:    string(physics.MotionDance),
+				View:      LabViewMesh,
+				Strap:     LabStrapOff,
+				Seek:      LabSeekMax,
+			},
+		},
+		{
+			name: "orbit_front_on_play",
+			cmd: LabCommand{
+				Intent: IntentControl,
+				View:   LabViewOrbitFront,
+				Strap:  LabStrapOn,
+				Seek:   LabSeekPlay,
+			},
+		},
+		{
+			name: "orbit_side_phase_pause",
+			cmd: LabCommand{
+				Intent: IntentControl,
+				Motion: string(physics.MotionRunUnseen),
+				View:   LabViewOrbitSide,
+				Seek:   LabSeekPause,
+			},
+		},
+		{
+			name: "phase_sine",
+			cmd: LabCommand{
+				Intent:    IntentControl,
+				Condition: physics.CondBikini,
+				Motion:    string(physics.MotionSineY),
+				View:      LabViewPhase,
+			},
+		},
+	}
+	for _, tt := range validCases {
+		t.Run("valid_"+tt.name, func(t *testing.T) {
+			t.Parallel()
+			if err := tt.cmd.Validate(); err != nil {
+				t.Fatalf("expected valid command %+v, got %v", tt.cmd, err)
+			}
+		})
+	}
+
+	base := LabCommand{Intent: IntentControl}
+	invalidCases := []struct {
+		name   string
+		mutate func(*LabCommand)
+	}{
+		{name: "empty_intent", mutate: func(c *LabCommand) { c.Intent = "" }},
+		{name: "bad_intent", mutate: func(c *LabCommand) { c.Intent = "reset" }},
+		{name: "bad_volume", mutate: func(c *LabCommand) { c.VolumeML = 450 }},
+		{name: "nan_volume", mutate: func(c *LabCommand) { c.VolumeML = math.NaN() }},
+		{name: "inf_volume", mutate: func(c *LabCommand) { c.VolumeML = math.Inf(1) }},
+		{name: "jp_condition_alias", mutate: func(c *LabCommand) { c.Condition = "ブラ" }},
+		{name: "bad_condition", mutate: func(c *LabCommand) { c.Condition = "corset" }},
+		{name: "bad_motion", mutate: func(c *LabCommand) { c.Motion = "jump" }},
+		{name: "bad_view", mutate: func(c *LabCommand) { c.View = "orbit" }},
+		{name: "bad_strap", mutate: func(c *LabCommand) { c.Strap = "half" }},
+		{name: "bad_seek", mutate: func(c *LabCommand) { c.Seek = "rewind" }},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := base
+			tc.mutate(&cmd)
+			if err := cmd.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s (%+v)", tc.name, cmd)
+			}
+		})
+	}
+}
+
+func TestLabCommandGrammar_Shape(t *testing.T) {
+	t.Parallel()
+	tokens := []string{
+		`lead ::= ("\n" "\n"?)?`,
+		`"0"`,
+		`"\"\""`,
+		`"\"control\""`,
+		`"\"explain\""`,
+		`"\"both\""`,
+		`"\"none\""`,
+		`"\"bra\""`,
+		`"\"bikini\""`,
+		`"\"sports\""`,
+		`"\"run_fitted\""`,
+		`"\"run_unseen\""`,
+		`"\"dance\""`,
+		`"\"sine_y\""`,
+		`"\"profile\""`,
+		`"\"mesh\""`,
+		`"\"orbit_front\""`,
+		`"\"orbit_side\""`,
+		`"\"phase\""`,
+		`"\"on\""`,
+		`"\"linear\""`,
+		`"\"off\""`,
+		`"\"play\""`,
+		`"\"pause\""`,
+		`"\"max\""`,
+		`"\"min\""`,
+		`743.54`,
+		`984.55`,
+	}
+	for _, tok := range tokens {
+		if !strings.Contains(LabCommandGrammar, tok) {
+			t.Fatalf("LabCommandGrammar missing %s", tok)
+		}
+	}
+}
+
+type fallbackCase struct {
+	name  string
+	query string
+	want  LabCommand
+}
+
+func assertFallbackCases(t *testing.T, tests []fallbackCase) {
+	t.Helper()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := ParseLabCommandFallback(tt.query)
+			if err := got.Validate(); err != nil {
+				t.Fatalf("ParseLabCommandFallback(%q) produced invalid cmd %+v: %v", tt.query, got, err)
+			}
+			if got != tt.want {
+				t.Fatalf("ParseLabCommandFallback(%q) =\n  got:  %+v\n  want: %+v", tt.query, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseLabCommandFallback_Controls(t *testing.T) {
+	t.Parallel()
+	assertFallbackCases(t, []fallbackCase{
+		{
+			name:  "full_jp_control",
+			query: "743.54mLの線形バネに変えて側面表示で下死点に止めて",
+			want: LabCommand{
+				Intent:   IntentControl,
+				VolumeML: 743.54,
+				View:     LabViewProfile,
+				Strap:    LabStrapLinear,
+				Seek:     LabSeekMin,
+			},
+		},
+		{
+			name:  "combined_both_jp",
+			query: "400mLのビキニで未学習走行にして、なぜ沈みにくいのか教えて",
+			want: LabCommand{
+				Intent:    IntentBoth,
+				VolumeML:  400,
+				Condition: physics.CondBikini,
+				Motion:    string(physics.MotionRunUnseen),
+				Seek:      LabSeekMin,
+			},
+		},
+		{
+			name:  "nfd_sports_mesh_max",
+			query: "300mL スホ\u309aフ\u3099ラ ダンス メッシュ 上死点",
+			want: LabCommand{
+				Intent:    IntentControl,
+				VolumeML:  300,
+				Condition: physics.CondSports,
+				Motion:    string(physics.MotionDance),
+				View:      LabViewMesh,
+				Seek:      LabSeekMax,
+			},
+		},
+		{
+			name:  "round_volume_and_bra",
+			query: "860mL ブラ 走行 再生",
+			want: LabCommand{
+				Intent:    IntentControl,
+				VolumeML:  859.93,
+				Condition: physics.CondBra,
+				Motion:    string(physics.MotionRunFitted),
+				Seek:      LabSeekPlay,
+			},
+		},
+		{
+			name:  "orbit_side_view",
+			query: "側面軌道を見せて",
+			want: LabCommand{
+				Intent: IntentControl,
+				View:   LabViewOrbitSide,
+			},
+		},
+		{
+			name:  "orbit_front_default",
+			query: "軌道表示",
+			want: LabCommand{
+				Intent: IntentControl,
+				View:   LabViewOrbitFront,
+			},
+		},
+		{
+			name:  "phase_and_sine_pause",
+			query: "正弦波の位相図を一時停止",
+			want: LabCommand{
+				Intent: IntentControl,
+				Motion: string(physics.MotionSineY),
+				View:   LabViewPhase,
+				Seek:   LabSeekPause,
+			},
+		},
+		{
+			name:  "profile_side_only",
+			query: "側面にして",
+			want: LabCommand{
+				Intent: IntentControl,
+				View:   LabViewProfile,
+			},
+		},
+	})
+}
+
+func TestParseLabCommandFallback_Boundaries(t *testing.T) {
+	t.Parallel()
+	assertFallbackCases(t, []fallbackCase{
+		{name: "ignore_percent_and_hz", query: "100%の200Hzで非線形共振とは？", want: LabCommand{Intent: IntentExplain}},
+		{name: "pure_explain_ecosystem", query: "NatuRustとyureの違い", want: LabCommand{Intent: IntentExplain}},
+		{name: "pure_explain_en_word_boundaries", query: "explain effect on vibration asymmetry?", want: LabCommand{Intent: IntentExplain}},
+		{name: "strap_off_does_not_set_cond_none", query: "ストラップなしにして", want: LabCommand{Intent: IntentControl, Strap: LabStrapOff}},
+		{name: "bra_none_sets_cond_none_not_bra", query: "ブラなしにして", want: LabCommand{Intent: IntentControl, Condition: physics.CondNone}},
+		{name: "strap_on_restore", query: "ストラップを元に戻して", want: LabCommand{Intent: IntentControl, Strap: LabStrapOn}},
+		{name: "evolved_bra_is_not_condition", query: "Evolved Bra とは？", want: LabCommand{Intent: IntentExplain}},
+		{name: "display_offset_nonlinear_no_false_control", query: "explain display offset nonlinear response", want: LabCommand{Intent: IntentExplain}},
+	})
+}
+
+func TestLabSnapshot_CompactJSON(t *testing.T) {
+	t.Parallel()
+	snap := LabSnapshot{
+		VolumeML:     743.54,
+		Condition:    physics.CondNone,
+		Motion:       string(physics.MotionRunFitted),
+		View:         LabViewProfile,
+		Parts:        physics.DefaultParts(),
+		Evidence:     physics.EvidenceFEM,
+		FEMQuality:   "ok",
+		N3MaxYMM:     34.256,
+		N3MinYMM:     -12.144,
+		AI:           0.4765,
+		RMSEMM:       0.846,
+		HasFEM:       true,
+		LinearRMSEMM: 9.123,
+		TopStraps:    []string{"S03", "S07"},
+		TimeSec:      0.2414,
+		CurrentN3YMM: -12.144,
+	}
+	raw := snap.CompactJSON()
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		t.Fatalf("CompactJSON invalid JSON %q: %v", raw, err)
+	}
+	for _, key := range []string{"volume_ml", "condition", "motion", "view", "parts", "evidence", "fem_quality", "n3_y_mm", "ai", "rmse_mm", "linear_rmse_mm", "top_straps", "t_sec", "current_n3_y_mm"} {
+		if _, ok := decoded[key]; !ok {
+			t.Fatalf("CompactJSON missing key %q in %s", key, raw)
+		}
+	}
+	parts, ok := decoded["parts"].(map[string]any)
+	if !ok || parts["strap"] != "ON" {
+		t.Fatalf("expected parts.strap=ON, got %#v", decoded["parts"])
+	}
+}
+
+func newLabCmdMockServer(t *testing.T, content, finishReason string, captured *chatReq) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == healthPath {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if captured != nil {
+			_ = json.NewDecoder(r.Body).Decode(captured)
+		}
+		finish := finishReason
+		if finish == "" {
+			finish = "stop"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"finish_reason": finish, "message": map[string]string{"content": content}},
+			},
+		})
+	}))
+}
+
+func TestClient_ResolveLabCommand_Offline(t *testing.T) {
+	t.Parallel()
+	t.Run("nil_client_fallback", func(t *testing.T) {
+		t.Parallel()
+		var c *Client
+		res := c.ResolveLabCommand(t.Context(), "743.54mL 線形バネ")
+		if res.FromLLM || res.FallbackReason == "" {
+			t.Fatalf("expected fallback result for nil client, got %+v", res)
+		}
+		if res.Command.VolumeML != 743.54 || res.Command.Strap != LabStrapLinear {
+			t.Fatalf("unexpected fallback cmd: %+v", res.Command)
+		}
+	})
+
+	t.Run("offline_503_fallback", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"loading"}}`))
+		}))
+		defer srv.Close()
+
+		c := NewClient(srv.URL)
+		res := c.ResolveLabCommand(t.Context(), "側面軌道にして")
+		if res.FromLLM || !strings.Contains(res.FallbackReason, "503") {
+			t.Fatalf("expected offline 503 fallback, got %+v", res)
+		}
+		if res.Command.View != LabViewOrbitSide || res.Command.Intent != IntentControl {
+			t.Fatalf("unexpected fallback cmd: %+v", res.Command)
+		}
+	})
+}
+
+func TestClient_ResolveLabCommand_Online(t *testing.T) {
+	t.Parallel()
+	onlineCases := []struct {
+		name         string
+		content      string
+		finishReason string
+		wantFromLLM  bool
+		wantIntent   string
+		wantView     string
+		wantStrap    string
+	}{
+		{
+			name:        "valid_json_with_leading_newline",
+			content:     "\n{\"intent\":\"both\",\"volume_ml\":743.54,\"condition\":\"none\",\"motion\":\"run_fitted\",\"view\":\"profile\",\"strap\":\"linear\",\"seek\":\"min\"}",
+			wantFromLLM: true,
+			wantIntent:  IntentBoth,
+			wantView:    LabViewProfile,
+			wantStrap:   LabStrapLinear,
+		},
+		{
+			name:        "strips_think_block",
+			content:     "<think>decide</think>{\"intent\":\"control\",\"volume_ml\":0,\"condition\":\"\",\"motion\":\"\",\"view\":\"mesh\",\"strap\":\"off\",\"seek\":\"max\"}",
+			wantFromLLM: true,
+			wantIntent:  IntentControl,
+			wantView:    LabViewMesh,
+			wantStrap:   LabStrapOff,
+		},
+		{
+			name:        "invalid_json_falls_back",
+			content:     "{broken",
+			wantFromLLM: false,
+			wantIntent:  IntentControl,
+			wantView:    LabViewProfile,
+			wantStrap:   LabStrapLinear,
+		},
+		{
+			name:        "invalid_field_falls_back",
+			content:     `{"intent":"control","volume_ml":450,"condition":"","motion":"","view":"","strap":"","seek":""}`,
+			wantFromLLM: false,
+			wantIntent:  IntentControl,
+			wantView:    LabViewProfile,
+			wantStrap:   LabStrapLinear,
+		},
+		{
+			name:         "truncated_falls_back",
+			content:      `{"intent":"control","volume_ml":0,"condition":"","motion":"","view":"mesh","strap":"","seek":""}`,
+			finishReason: "length",
+			wantFromLLM:  false,
+			wantIntent:   IntentControl,
+			wantView:     LabViewProfile,
+			wantStrap:    LabStrapLinear,
+		},
+	}
+
+	for _, tc := range onlineCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var captured chatReq
+			srv := newLabCmdMockServer(t, tc.content, tc.finishReason, &captured)
+			defer srv.Close()
+
+			c := NewClient(srv.URL)
+			res := c.ResolveLabCommand(t.Context(), "側面 線形バネ")
+			if res.FromLLM != tc.wantFromLLM {
+				t.Fatalf("FromLLM = %t, want %t (reason=%q)", res.FromLLM, tc.wantFromLLM, res.FallbackReason)
+			}
+			if res.Command.Intent != tc.wantIntent || res.Command.View != tc.wantView || res.Command.Strap != tc.wantStrap {
+				t.Fatalf("unexpected cmd: %+v", res.Command)
+			}
+			if captured.Grammar != LabCommandGrammar {
+				t.Fatalf("expected LabCommandGrammar in request")
+			}
+			if captured.ChatTemplateKwargs["enable_thinking"] != false {
+				t.Fatalf("expected enable_thinking=false, got %#v", captured.ChatTemplateKwargs)
+			}
+		})
+	}
+}
+
+func sampleLabSnapshot() LabSnapshot {
+	return LabSnapshot{
+		VolumeML:     743.54,
+		Condition:    physics.CondNone,
+		Motion:       string(physics.MotionRunFitted),
+		View:         LabViewProfile,
+		Parts:        physics.DefaultParts(),
+		Evidence:     physics.EvidenceFEM,
+		N3MaxYMM:     34.2,
+		N3MinYMM:     -12.1,
+		AI:           0.477,
+		RMSEMM:       0.85,
+		HasFEM:       true,
+		TopStraps:    []string{"S03", "S07"},
+		TimeSec:      0.241,
+		CurrentN3YMM: -12.1,
+	}
+}
+
+func TestClient_ExplainLabState_Online(t *testing.T) {
+	t.Parallel()
+	snap := sampleLabSnapshot()
+	var captured chatReq
+	srv := newLabCmdMockServer(t, "片方向ストラップが下方向の沈み込みを抑えます。", "stop", &captured)
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	res := c.ExplainLabState(t.Context(), "ストラップで非対称になる理由は？", snap)
+	if !res.FromLLM || !strings.Contains(res.Text, "片方向ストラップ") {
+		t.Fatalf("unexpected online explain result: %+v", res)
+	}
+	if len(res.MatchedTitles) == 0 {
+		t.Fatalf("expected matched RAG titles")
+	}
+	if captured.ChatTemplateKwargs["enable_thinking"] != false {
+		t.Fatalf("expected enable_thinking=false")
+	}
+	if captured.MaxTokens != labExplainMaxTokens || captured.MinP != 0.06 || captured.DryMultiplier != 0.8 {
+		t.Fatalf("unexpected explain params: max=%d min_p=%g dry=%g", captured.MaxTokens, captured.MinP, captured.DryMultiplier)
+	}
+	userContent := captured.Messages[1].Content
+	if !strings.Contains(userContent, `"volume_ml":743.54`) || !strings.Contains(userContent, `"top_straps":["S03","S07"]`) {
+		t.Fatalf("expected compact state JSON in prompt: %s", userContent)
+	}
+}
+
+func TestClient_ExplainLabState_OnlineErrorFallback(t *testing.T) {
+	t.Parallel()
+	snap := sampleLabSnapshot()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == healthPath {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	res := c.ExplainLabState(t.Context(), "非線形共振とは？", snap)
+	if res.FromLLM || res.FallbackReason == "" {
+		t.Fatalf("expected fallback on HTTP 500, got %+v", res)
+	}
+	if !strings.Contains(res.Text, "実測:") || !strings.Contains(res.Text, "RMSE=0.85mm") || !strings.Contains(res.Text, "straps=S03,S07") {
+		t.Fatalf("unexpected offline summary:\n%s", res.Text)
+	}
+}
+
+func TestClient_ExplainLabState_OfflineFallbacks(t *testing.T) {
+	t.Parallel()
+	snap := sampleLabSnapshot()
+
+	t.Run("matched_rag_summary", func(t *testing.T) {
+		t.Parallel()
+		var c *Client
+		res := c.ExplainLabState(t.Context(), "ストラップで非対称になる理由は？", snap)
+		if res.FromLLM || len(res.MatchedTitles) == 0 || !strings.Contains(res.Text, res.MatchedTitles[0]) {
+			t.Fatalf("expected offline matched RAG title:\n%s", res.Text)
+		}
+		if !strings.Contains(res.Text, "743.54mL/none/run_fitted [FEM]") || !strings.Contains(res.Text, "t=0.241s") {
+			t.Fatalf("expected live metrics in offline text:\n%s", res.Text)
+		}
+		lines := strings.Split(res.Text, "\n")
+		if len(lines) > 2+offlineRAGMaxLines {
+			t.Fatalf("expected compact offline summary (<= %d lines), got %d:\n%s", 2+offlineRAGMaxLines, len(lines), res.Text)
+		}
+	})
+
+	t.Run("no_rag_match_still_shows_live_summary", func(t *testing.T) {
+		t.Parallel()
+		var c *Client
+		snapNoFEM := snap
+		snapNoFEM.HasFEM = false
+		snapNoFEM.TopStraps = nil
+		res := c.ExplainLabState(t.Context(), "zzzunrelatedquery999", snapNoFEM)
+		if !strings.Contains(res.Text, "実測:") || strings.Contains(res.Text, "RMSE=") || !strings.Contains(res.Text, "該当する RAG セクションなし") {
+			t.Fatalf("unexpected no-match offline text:\n%s", res.Text)
+		}
+	})
+}

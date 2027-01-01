@@ -167,7 +167,7 @@ func TestAskOnlineAndInvalidPlanFallback(t *testing.T) {
 			callCount := 0
 			var captured []chatReq
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/health" {
+				if r.URL.Path == healthPath {
 					w.WriteHeader(http.StatusOK)
 					return
 				}

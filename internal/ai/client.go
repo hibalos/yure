@@ -28,6 +28,12 @@ const (
 	actionSweep     = "sweep"
 	actionExplain   = "explain"
 	keyMode         = "mode"
+	keyVolumeML     = "volume_ml"
+	keyCondition    = "condition"
+	keyEvidence     = "evidence"
+	roleSystem      = "system"
+	roleUser        = "user"
+	healthPath      = "/health"
 	maxRespBytes    = 1 << 20
 	healthTimeout   = 2 * time.Second
 	completeTimeout = 90 * time.Second
@@ -126,7 +132,7 @@ func (c *Client) healthStatus(ctx context.Context) (online bool, reason string) 
 	if hc == nil {
 		hc = &http.Client{Timeout: healthTimeout}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/health", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+healthPath, nil)
 	if err != nil {
 		return false, fmt.Sprintf("health request failed: %v", err)
 	}
@@ -421,8 +427,8 @@ func (c *Client) resolvePlan(ctx context.Context, query string, online bool, hea
 		return planResolution{plan: FallbackPlan(query), fallbackReason: healthReason}
 	}
 	raw, err := c.complete(ctx, []chatMsg{
-		{Role: "system", Content: plannerSystemPrompt},
-		{Role: "user", Content: query},
+		{Role: roleSystem, Content: plannerSystemPrompt},
+		{Role: roleUser, Content: query},
 	}, completeOpts{temperature: 0.1, maxTokens: 160, grammar: PlanGrammar})
 	if err != nil {
 		return planResolution{plan: FallbackPlan(query), fallbackReason: fmt.Sprintf("planner error: %v", err)}
@@ -448,7 +454,7 @@ func executePlan(plan ExperimentPlan, useColor bool) (visual, metricsJSON string
 		}
 		visual = render.Fold(res, 56, 10, useColor)
 		b, err := json.Marshal(map[string]any{
-			keyMode: actionFold, "evidence": physics.EvidenceModel, "volume_ml": res.VolumeML, "condition": res.Condition,
+			keyMode: actionFold, keyEvidence: physics.EvidenceModel, keyVolumeML: res.VolumeML, keyCondition: res.Condition,
 			"axis": res.Axis, "freq_hz": res.FreqHz, "amp_ms2": res.AmpMS2,
 			"natupy_upper_mm": res.MaxUpMM, "natupy_lower_mm": -res.MaxDownMM, "natupy_ai": res.AI,
 			"linear_upper_mm": res.LinearUpMM, "linear_lower_mm": -res.LinearDown, "linear_ai": res.LinearAI,
@@ -469,7 +475,7 @@ func executePlan(plan ExperimentPlan, useColor bool) (visual, metricsJSON string
 			peaks[i] = map[string]any{"amp_ms2": a, "peak_freq_hz": cell.FreqHz, "gain": cell.Gain, "ai": cell.AI}
 		}
 		b, err := json.Marshal(map[string]any{
-			keyMode: actionSweep, "evidence": physics.EvidenceModel, "volume_ml": sm.VolumeML, "condition": sm.Condition,
+			keyMode: actionSweep, keyEvidence: physics.EvidenceModel, keyVolumeML: sm.VolumeML, keyCondition: sm.Condition,
 			"axis": sm.Axis, "peaks": peaks,
 		})
 		return visual, string(b), err
@@ -501,7 +507,7 @@ func executePlan(plan ExperimentPlan, useColor bool) (visual, metricsJSON string
 			strapNames[i] = fmt.Sprintf("S%02d", idx+1)
 		}
 		m := map[string]any{
-			keyMode: actionFig, "evidence": act.Evidence, "volume_ml": act.VolumeML, "condition": act.Condition, "motion": act.Motion,
+			keyMode: actionFig, keyEvidence: act.Evidence, keyVolumeML: act.VolumeML, keyCondition: act.Condition, "motion": act.Motion,
 			"natupy_n3_y_mm": [2]float64{aMax, aMin}, "natupy_ai": physics.AsymmetryIndex(aMax, aMin),
 			"linear_n3_y_mm": [2]float64{tMax, tMin}, "linear_ai": physics.AsymmetryIndex(tMax, tMin),
 			"top_straps": strapNames,
@@ -560,8 +566,8 @@ func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON st
 		"FEM結果と人体実測は混同しないでください。"
 	userPrompt := fmt.Sprintf("質問: %s\nMETRICS: %s\n知識:\n%s", query, metricsJSON, kbText)
 	ans, err := c.complete(ctx, []chatMsg{
-		{Role: "system", Content: sysPrompt},
-		{Role: "user", Content: userPrompt},
+		{Role: roleSystem, Content: sysPrompt},
+		{Role: roleUser, Content: userPrompt},
 	}, completeOpts{temperature: 0.3, maxTokens: 220, minP: 0.06, dryMultiplier: 0.8})
 	if err != nil {
 		fmt.Fprintf(&out, "[LLM error: %v]\n", err)

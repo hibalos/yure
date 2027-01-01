@@ -84,7 +84,7 @@ func TestRunSubcommands(t *testing.T) {
 		wantStderr string
 		wantErr    bool
 	}{
-		{name: "help", args: []string{"help"}, wantOut: "--view profile|mesh|orbit"},
+		{name: "help", args: []string{"help"}, wantOut: "--llm-url http://127.0.0.1:8080"},
 		{name: "unknown", args: []string{"bogus"}, wantErr: true},
 		{name: "fig_missing_adult", args: []string{cmdFig}, wantErr: true},
 		{name: "fig_default_profile", args: []string{cmdFig, flagAdult, flagVolume, "400"}, wantOut: "SIDE PROFILE (Z-Y projected, virtual chest wall)"},
@@ -93,6 +93,7 @@ func TestRunSubcommands(t *testing.T) {
 		{name: "fig_plane_phase", args: []string{cmdFig, flagAdult, flagVolume, "400", "--plane", "phase"}, wantOut: "PHASE (Y-Vy)"},
 		{name: "fig_invalid_view", args: []string{cmdFig, flagAdult, "--view", "bad"}, wantErr: true},
 		{name: "lab_invalid_motion", args: []string{"lab", flagAdult, "--motion", "jump"}, wantErr: true},
+		{name: "lab_accepts_llm_url", args: []string{"lab", flagAdult, "--llm-url", "http://127.0.0.1:1", "--motion", "jump"}, wantErr: true},
 		{name: "fold", args: []string{"fold", flagAdult, flagVolume, "400"}, wantOut: "FOLD (Half-Cycle Overlay)"},
 		{name: cmdDoctor, args: []string{cmdDoctor, csvPath}, wantOut: "yure doctor"},
 		{name: "doctor_error_exit", args: []string{cmdDoctor, badCSVPath}, wantOut: "[ERROR]", wantErr: true},

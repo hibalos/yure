@@ -12,7 +12,7 @@
     - デフォルト `--view profile`：横から見た実寸断面プロファイル（胸壁 `| → +Z 前方, +Y 上`）。静止断面ゴースト・上死点 MAX・下死点 MIN をストロボ重ね描き
     - `--view mesh`：2-5-5-5-2 の 19 点正面サーフェス格子（X-Y）
     - `--view orbit --plane front|side|phase`：先端 N3 の軌道ループ / 位相図
-  - `yure lab`：30fps 同期再生・コマ送り・部品 ON/OFF・`Tab` による 5 ビュー切替（`SIDE PROFILE (Z-Y)` → `FRONT MESH (X-Y)` → `ORBIT FRONT (X-Y)` → `ORBIT SIDE (Z-Y)` → `PHASE (Y-Vy)`）・19 点マップ・ピン比較・`experiment.toml` & Markdown 出力
+  - `yure lab`：30fps 同期再生・コマ送り・部品 ON/OFF・`Tab` による 5 ビュー切替（`SIDE PROFILE (Z-Y)` → `FRONT MESH (X-Y)` → `ORBIT FRONT (X-Y)` → `ORBIT SIDE (Z-Y)` → `PHASE (Y-Vy)`）・19 点マップ・ピン比較・`experiment.toml` & Markdown 出力・`:` 自然言語コマンドバー＆OpenOPPAI 生き字引パネル
   - `yure fold`：上下半周期の反転重ね合わせ図 & 上下非対称指数 $AI = (U-D)/(U+D)$
   - `yure sweep`：周波数 × 加振強度 × 軸の 2D 非線形共振マップ
   - `yure doctor`：モーション CSV の軸・重力（`-9.80665`）・cm/m 混同・fps 不足チェック
@@ -32,7 +32,7 @@ go build -o yure ./cmd/yure
 ./yure fig --adult --volume 743.54 --condition none --motion run_fitted --view orbit --plane front
 
 # 2) インタラクティブ 2D 生体力学ワークベンチ（デフォルト: 側面断面リアルタイム再生）
-./yure lab --adult --volume 743.54 --condition none
+./yure lab --adult --volume 743.54 --condition none --llm-url http://127.0.0.1:8080
 
 # 3) 上下反転重ね合わせ & 非対称指数 AI
 ./yure fold --adult --volume 400 --condition none --freq 2.7 --amp 20
@@ -44,6 +44,15 @@ go build -o yure ./cmd/yure
 llama-server -m /path/to/edama-petit-mobile-m29-bal-v2.gguf --port 8080
 ./yure ask --adult "743mLの走行で下に沈まない理由を線形バネと比較して教えて"
 ```
+
+### `yure lab` の `:` 自然言語コマンドバー＆OpenOPPAI 生き字引パネル
+
+`yure lab` 実行中に `:` を押すと、アニメーションを止めずに入力バー（`: > ...█`）が開きます。日本語／英語で直接 TUI を操作したり、現在の実測フレームに連動した解説を呼べます（`Esc` でキャンセル、`x` で解説パネルを閉じる、`Ctrl+C` で終了）。
+
+- **TUI 操作のみ**：`:743.54mLの線形バネに変えて側面表示で下死点に止めて`
+- **解説・質問のみ**：`:非線形共振とは？` / `:NatuRustとyureの違いを教えて`
+- **操作＋解説**：`:400mLのビキニにして、なぜ沈みにくいのか教えて`
+- **オフライン動作**：`llama-server` 未起動時は 2 秒以内にフォールバックし、日本語／英語ルールによるコマンド抽出＋埋め込み RAG 要約＋現在フレーム実測値を即座に表示します。
 
 ## 注意事項（科学的誠実さ）
 - 本家 NatuPy と同様、成人モデル対象の確認として `--adult` フラグを必須としています。

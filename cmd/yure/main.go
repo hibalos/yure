@@ -24,7 +24,7 @@ func usage(w io.Writer) {
 
 Usage:
   yure fig    --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase]
-  yure lab    --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase]
+  yure lab    --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--llm-url http://127.0.0.1:8080]
   yure fold   --adult [--volume 400] [--condition none] [--axis y] [--freq 2.7] [--amp 20]
   yure sweep  --adult [--volume 743.54] [--condition none] [--axis y] [--freqs 1:5.5:0.25] [--amps 1,5,10,20]
   yure doctor <motion.csv>
@@ -151,6 +151,7 @@ func runLab(args []string, stderr io.Writer) error {
 	motionFlag := fs.String("motion", string(physics.MotionRunFitted), "motion preset")
 	viewFlag := fs.String("view", string(render.ViewProfile), "view mode (profile|mesh|orbit)")
 	planeFlag := fs.String("plane", "", "projection plane (side|front|phase)")
+	llmURL := fs.String("llm-url", "", "local llama-server base URL (default http://127.0.0.1:8080)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -177,7 +178,7 @@ func runLab(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return tui.RunLab(v, c, motion, spec)
+	return tui.RunLabWithLLM(v, c, motion, spec, ai.NewClient(*llmURL))
 }
 
 func runFold(args []string, stdout, stderr io.Writer, useColor bool) error {
