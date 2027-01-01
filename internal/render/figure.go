@@ -142,6 +142,37 @@ func orbitCanvases3(cols [3]TraceColumn, opts FigureOptions) (cvs [3]*BrailleCan
 	return cvs, vp
 }
 
+func interpHeaderNote(interpolated bool, lo, hi float64) string {
+	if !interpolated {
+		return ""
+	}
+	return "  (" + interpRangeTag(true, lo, hi) + ")"
+}
+
+func evOrModel(ev physics.EvidenceLevel) physics.EvidenceLevel {
+	if ev == "" {
+		return physics.EvidenceModel
+	}
+	return ev
+}
+
+func interpRangeTag(interpolated bool, lo, hi float64) string {
+	if !interpolated {
+		return ""
+	}
+	return fmt.Sprintf("interp %s–%s mL", physics.FormatVolume(lo), physics.FormatVolume(hi))
+}
+
+func traceEvidenceBadge(tr *physics.Trace, useColor bool) string {
+	if tr != nil && tr.Evidence == physics.EvidenceInterpolated && tr.IsDoubtful() {
+		return colorWrap(ColorRed, "[INTERP/DOUBT]", useColor)
+	}
+	if tr == nil {
+		return evidenceBadge(physics.EvidenceModel, useColor)
+	}
+	return evidenceBadge(tr.Evidence, useColor)
+}
+
 func evidenceBadge(ev physics.EvidenceLevel, useColor bool) string {
 	switch ev {
 	case physics.EvidenceFEM:
@@ -150,6 +181,8 @@ func evidenceBadge(ev physics.EvidenceLevel, useColor bool) string {
 		return colorWrap(ColorRed, "[DOUBTFUL]", useColor)
 	case physics.EvidenceDoubtfulModel:
 		return colorWrap(ColorRed, "[DOUBTFUL FEM + MODEL]", useColor)
+	case physics.EvidenceInterpolated:
+		return colorWrap(ColorMagenta, "[INTERPOLATED]", useColor)
 	case physics.EvidenceModel:
 		return colorWrap(ColorAmber, "[MODEL]", useColor)
 	default:
@@ -260,9 +293,15 @@ func formatGarmentColumn(label string, tr *physics.Trace, basePtP float64, showD
 		ptpText = fmt.Sprintf("%.1f mm (%+.1f%%)", ptp, delta)
 	}
 	maxY, minY, _ := tr.TipRangeMM()
-	statText := fmt.Sprintf("AI %+.2f [%s]", physics.AsymmetryIndex(maxY, minY), tr.Evidence)
-	if tr.Evidence == physics.EvidenceDoubtful {
-		statText = fmt.Sprintf("AI %+.2f [DOUBT]", physics.AsymmetryIndex(maxY, minY))
+	asym := physics.AsymmetryIndex(maxY, minY)
+	var statText string
+	switch {
+	case tr.Evidence == physics.EvidenceInterpolated && tr.IsDoubtful():
+		statText = fmt.Sprintf("AI %+.2f [INTERP/DOUBT]", asym)
+	case tr.Evidence == physics.EvidenceDoubtful || tr.Evidence == physics.EvidenceDoubtfulModel:
+		statText = fmt.Sprintf("AI %+.2f [DOUBT]", asym)
+	default:
+		statText = fmt.Sprintf("AI %+.2f [%s]", asym, tr.Evidence)
 	}
 	return TraceColumn{
 		Label:    label,
@@ -389,7 +428,7 @@ func formatHeaderTime(primary *physics.Trace, opts FigureOptions) (tStr, shortTS
 func formatHeaderTitle(primary *physics.Trace, opts FigureOptions, tStr, shortTStr string) string {
 	badge := ""
 	if primary != nil {
-		badge = evidenceBadge(primary.Evidence, opts.UseColor)
+		badge = traceEvidenceBadge(primary, opts.UseColor)
 	}
 	if opts.Title != "" {
 		full := opts.Title
@@ -422,6 +461,9 @@ func writeCompareHeader(sb *strings.Builder, primary *physics.Trace, opts Figure
 		scaleStr = fmt.Sprintf("scale: y=%.2f mm/dot, vy=%.1f cm/s/dot", mmPerDot, mmPerDot)
 	}
 	sub := fmt.Sprintf("%s  |  %s", opts.View.Subtitle(opts.Cursor < 0), scaleStr)
+	if primary != nil && primary.Interpolated {
+		sub += "  |  " + interpRangeTag(true, primary.InterpLoML, primary.InterpHiML)
+	}
 	if opts.MaxWidth > 0 && visibleLen(sub) > opts.MaxWidth {
 		sub = truncatePlain(fmt.Sprintf("%s | %s", opts.View.ShortLabel(), scaleStr), opts.MaxWidth)
 	}
@@ -584,9 +626,10 @@ func Fold(res *physics.FoldResult, cols, rows int, useColor bool) string {
 	}
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "yure  FOLD (Half-Cycle Overlay)  %s mL / %s / axis=%s  %.2f Hz  %.1f m/s²  %s\n",
+	fmt.Fprintf(&sb, "yure  FOLD (Half-Cycle Overlay)  %s mL / %s / axis=%s  %.2f Hz  %.1f m/s²  %s%s\n",
 		physics.FormatVolume(res.VolumeML), res.Condition, res.Axis, res.FreqHz, res.AmpMS2,
-		evidenceBadge(physics.EvidenceModel, useColor))
+		evidenceBadge(evOrModel(res.Evidence), useColor),
+		interpHeaderNote(res.Interpolated, res.InterpLoML, res.InterpHiML))
 	fmt.Fprintf(&sb, "%s upward (+0..180 deg)   %s mirrored downward (-180..360 deg)\n",
 		colorWrap(ColorCyan, "━━", useColor), colorWrap(ColorAmber, "━━", useColor))
 	sb.WriteString(strings.Repeat("─", cols+11) + "\n")
@@ -712,8 +755,12 @@ func Sweep(sm *physics.SweepMap, useColor bool) string {
 	}
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "yure  SWEEP (Nonlinear Resonance Map)  %s mL / %s / axis=%s  %s\n",
-		physics.FormatVolume(sm.VolumeML), sm.Condition, sm.Axis, evidenceBadge(physics.EvidenceModel, useColor))
+	interpNote := ""
+	if sm.Interpolated {
+		interpNote = "  (" + interpRangeTag(true, sm.InterpLoML, sm.InterpHiML) + ")"
+	}
+	fmt.Fprintf(&sb, "yure  SWEEP (Nonlinear Resonance Map)  %s mL / %s / axis=%s  %s%s\n",
+		physics.FormatVolume(sm.VolumeML), sm.Condition, sm.Axis, evidenceBadge(evOrModel(sm.Evidence), useColor), interpNote)
 	fmt.Fprintf(&sb, "Color/density = Gain [mm / (m/s²)]   %s = peak frequency ridge per amplitude\n",
 		colorWrap(ColorWhite, "★", useColor))
 	if hasF1 && len(natFreqs) >= 2 {
@@ -755,8 +802,12 @@ func sweepDiffCell(deltaPct float64, useColor bool) string {
 // SweepDiff renders multi-axis garment suppression heatmaps (ΔGain % = compare vs base).
 func SweepDiff(sd *physics.SweepDiffMap, useColor bool) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "yure  SWEEP DIFF (Garment Axis Suppression)  %s mL  %s vs %s  %s\n",
-		physics.FormatVolume(sd.VolumeML), sd.CompareCond, sd.BaseCond, evidenceBadge(physics.EvidenceModel, useColor))
+	interpNote := ""
+	if sd.Interpolated {
+		interpNote = "  (" + interpRangeTag(true, sd.InterpLoML, sd.InterpHiML) + ")"
+	}
+	fmt.Fprintf(&sb, "yure  SWEEP DIFF (Garment Axis Suppression)  %s mL  %s vs %s  %s%s\n",
+		physics.FormatVolume(sd.VolumeML), sd.CompareCond, sd.BaseCond, evidenceBadge(evOrModel(sd.Evidence), useColor), interpNote)
 	sb.WriteString("ΔGain% = (compare - base) / base × 100  |  == ≤-50%  -- ≤-25%  - ≤-5%  . ±5%  + <+25%  ++ ≥+25%\n")
 
 	baseNF, bErr := physics.NaturalFrequencies(sd.VolumeML, sd.BaseCond)

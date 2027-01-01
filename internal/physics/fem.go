@@ -140,6 +140,9 @@ type Trace struct {
 	Side           string
 	Parts          PartsConfig
 	Evidence       EvidenceLevel
+	Interpolated   bool
+	InterpLoML     float64
+	InterpHiML     float64
 	FEMQuality     string
 	ValidationRole string
 	DT             float64
@@ -292,8 +295,11 @@ func (tr *Trace) TopActiveStraps(limit int) ([]int, [NumStraps]float64) {
 	return out, peaks
 }
 
-// ClassifyEvidence determines whether the combo has verified FEM data, doubtful FEM, or model-only prediction.
+// ClassifyEvidence determines whether the combo has verified FEM data, doubtful FEM, interpolated coefficients, or model-only prediction.
 func ClassifyEvidence(vol float64, cond string, motion MotionPreset, softness, damping float64, parts PartsConfig) EvidenceLevel {
+	if _, ok := IsDiscreteVolume(vol); !ok {
+		return EvidenceInterpolated
+	}
 	meta, ok := LookupValidationMeta(vol, cond, motion)
 	if !ok {
 		return EvidenceModel
@@ -422,6 +428,24 @@ func dispToMM(disp Displacement) [NumPoints]Vec3 {
 	return mm
 }
 
+// IsDoubtful reports whether this trace carries a doubtful FEM quality flag or evidence level.
+func (tr *Trace) IsDoubtful() bool {
+	return tr != nil && (tr.Evidence == EvidenceDoubtful || tr.Evidence == EvidenceDoubtfulModel || tr.FEMQuality == femQualityDoubt)
+}
+
+func interpolatedValidationMeta(vol float64, cond string, motion MotionPreset) ValidationMeta {
+	lo, hi, ok := InterpolationBounds(vol)
+	if !ok {
+		return ValidationMeta{}
+	}
+	for _, endVol := range []float64{lo, hi} {
+		if meta, found := LookupValidationMeta(endVol, cond, motion); found && meta.FEMQuality == femQualityDoubt {
+			return ValidationMeta{FEMQuality: femQualityDoubt}
+		}
+	}
+	return ValidationMeta{}
+}
+
 // SimulatePreset runs a complete simulation for one of the embedded motions.
 func SimulatePreset(opts Options, motion MotionPreset) (*Trace, error) {
 	m, err := NewSwayModel(opts)
@@ -434,7 +458,12 @@ func SimulatePreset(opts Options, motion MotionPreset) (*Trace, error) {
 	}
 	ev := EvidenceModel
 	var meta ValidationMeta
-	if m.Side != "R" {
+	if m.Interpolated {
+		ev = EvidenceInterpolated
+		if m.Side != "R" {
+			meta = interpolatedValidationMeta(m.VolumeML, m.Condition, motion)
+		}
+	} else if m.Side != "R" {
 		meta, _ = LookupValidationMeta(m.VolumeML, m.Condition, motion)
 		ev = ClassifyEvidence(m.VolumeML, m.Condition, motion, m.Softness, m.Damping, m.Parts)
 	}
@@ -485,7 +514,7 @@ func simulateRun(m *SwayModel, motion MotionPreset, ev EvidenceLevel, meta Valid
 	last := all[len(all)-n:]
 	fillTipVelocity(last, dt)
 	var fem [][NumPoints]Vec3
-	if m.Side != "R" {
+	if m.Side != "R" && !m.Interpolated {
 		fem, _ = LoadFEMRun(m.VolumeML, m.Condition, motion)
 	}
 	return &Trace{
@@ -495,6 +524,9 @@ func simulateRun(m *SwayModel, motion MotionPreset, ev EvidenceLevel, meta Valid
 		Side:           m.Side,
 		Parts:          m.Parts,
 		Evidence:       ev,
+		Interpolated:   m.Interpolated,
+		InterpLoML:     m.InterpLoML,
+		InterpHiML:     m.InterpHiML,
 		FEMQuality:     meta.FEMQuality,
 		ValidationRole: meta.Role,
 		DT:             dt,
@@ -534,7 +566,7 @@ func simulateDance(m *SwayModel, ev EvidenceLevel, meta ValidationMeta) (*Trace,
 	}
 	fillTipVelocity(scored, dt)
 	var fem [][NumPoints]Vec3
-	if m.Side != "R" {
+	if m.Side != "R" && !m.Interpolated {
 		fem, _ = LoadFEMDance(m.VolumeML, m.Condition)
 	}
 	return &Trace{
@@ -544,6 +576,9 @@ func simulateDance(m *SwayModel, ev EvidenceLevel, meta ValidationMeta) (*Trace,
 		Side:           m.Side,
 		Parts:          m.Parts,
 		Evidence:       ev,
+		Interpolated:   m.Interpolated,
+		InterpLoML:     m.InterpLoML,
+		InterpHiML:     m.InterpHiML,
 		FEMQuality:     meta.FEMQuality,
 		ValidationRole: meta.Role,
 		DT:             dt,

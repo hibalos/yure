@@ -188,3 +188,28 @@ func TestCompare3LensesAndFEMDelta(t *testing.T) {
 		}
 	}
 }
+
+func TestFigureInterpolatedDoubtful500Sports(t *testing.T) {
+	t.Parallel()
+	act, err := physics.SimulatePreset(physics.Options{VolumeML: 500, Condition: physics.CondSports, Adult: true}, physics.MotionRunFitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw, err := physics.SimulatePreset(physics.Options{VolumeML: 500, Condition: physics.CondSports, Adult: true, Parts: new(physics.LinearTwinParts())}, physics.MotionRunFitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := Figure(act, tw, FigureOptions{View: DefaultView(), Cursor: -1})
+	if !strings.Contains(out, "[INTERP/DOUBT]") {
+		t.Fatalf("expected [INTERP/DOUBT] in 500 mL sports figure:\n%s", out)
+	}
+
+	gRes, err := physics.SimulateGarmentComparison(500, physics.MotionRunFitted, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gOut := FigureGarment(gRes, FigureOptions{View: DefaultView(), Cursor: -1})
+	if !strings.Contains(gOut, "[INTERP/DOUBT]") || !strings.Contains(gOut, "[INTERPOLATED]") {
+		t.Fatalf("expected [INTERPOLATED] and [INTERP/DOUBT] in 500 mL garment figure:\n%s", gOut)
+	}
+}

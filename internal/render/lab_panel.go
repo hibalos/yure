@@ -28,6 +28,17 @@ type LabFigureOptions struct {
 	RangeRowLabel string
 	PtPRowLabel   string
 	StatRowLabel  string
+	RefTag        string
+	FEMRefText    string
+	AsymShortTag  string
+}
+
+// LabStripLabels configures localized labels for the 4-row lower telemetry strip block.
+type LabStripLabels struct {
+	TipLabel         string
+	StrapFmt         string
+	InactiveStrapFmt string
+	LabelWidth       int
 }
 
 // LabFigureResult returns the individual rows of a lab comparison figure so callers
@@ -68,6 +79,15 @@ func normalizeLabFigureOptions(cols []TraceColumn, opts LabFigureOptions) LabFig
 	if opts.StatRowLabel == "" {
 		opts.StatRowLabel = "非対称度"
 	}
+	if opts.RefTag == "" {
+		opts.RefTag = "基準"
+	}
+	if opts.FEMRefText == "" {
+		opts.FEMRefText = "基準データ"
+	}
+	if opts.AsymShortTag == "" {
+		opts.AsymShortTag = "非対称"
+	}
 	return opts
 }
 
@@ -92,7 +112,7 @@ func formatLabRangeCell(col TraceColumn, cellW int) string {
 	return fmt.Sprintf("%+.0f/%+.0fmm", mx, mn)
 }
 
-func formatLabPtPCell(col TraceColumn, cellW int) string {
+func formatLabPtPCell(col TraceColumn, cellW int, refTag string) string {
 	if col.PtPText != "" {
 		return col.PtPText
 	}
@@ -104,11 +124,11 @@ func formatLabPtPCell(col TraceColumn, cellW int) string {
 		if !hasFEM {
 			return labelNA
 		}
-		long := fmt.Sprintf("%.1f mm (基準)", fPtP)
+		long := fmt.Sprintf("%.1f mm (%s)", fPtP, refTag)
 		if lipgloss.Width(long) <= cellW {
 			return long
 		}
-		return fmt.Sprintf("%.1fmm(基準)", fPtP)
+		return fmt.Sprintf("%.1fmm(%s)", fPtP, refTag)
 	}
 	_, _, ptp := col.Trace.TipRangeMM()
 	_, _, fPtP, hasFEM := col.Trace.FEMTipRangeMM()
@@ -123,7 +143,7 @@ func formatLabPtPCell(col TraceColumn, cellW int) string {
 	return fmt.Sprintf("%.1fmm(%+.1f%%)", ptp, delta)
 }
 
-func formatLabStatCell(col TraceColumn, cellW int) string {
+func formatLabStatCell(col TraceColumn, cellW int, femRefText, asymShortTag string) string {
 	if col.StatText != "" {
 		return col.StatText
 	}
@@ -134,12 +154,12 @@ func formatLabStatCell(col TraceColumn, cellW int) string {
 		if len(col.Trace.FEMMM) == 0 {
 			return labelNA
 		}
-		return "基準データ"
+		return femRefText
 	}
 	maxY, minY, _ := col.Trace.TipRangeMM()
 	asym := physics.AsymmetryIndex(maxY, minY)
 	if rmse, hasFEM := col.Trace.RMSE19MM(); hasFEM {
-		long := fmt.Sprintf("%.2fmm 非対称%+.2f", rmse, asym)
+		long := fmt.Sprintf("%.2fmm %s%+.2f", rmse, asymShortTag, asym)
 		if lipgloss.Width(long) <= cellW {
 			return long
 		}
@@ -148,12 +168,12 @@ func formatLabStatCell(col TraceColumn, cellW int) string {
 	return fmt.Sprintf("%+.3f", asym)
 }
 
-func buildLabMetricRow(label string, cols []TraceColumn, colW int, gapStr string, fmtCell func(TraceColumn, int) string) string {
-	firstW := max(6, colW-labMetricLabelWidth)
+func buildLabMetricRow(label string, labelW int, cols []TraceColumn, colW int, gapStr string, fmtCell func(TraceColumn, int) string) string {
+	firstW := max(6, colW-labelW)
 	parts := make([]string, len(cols))
 	for i, col := range cols {
 		if i == 0 {
-			parts[i] = padMetricCell(label, labMetricLabelWidth) + padMetricCell(fmtCell(col, firstW), firstW)
+			parts[i] = padMetricCell(label, labelW) + padMetricCell(fmtCell(col, firstW), firstW)
 			continue
 		}
 		parts[i] = padMetricCell(fmtCell(col, colW), colW)
@@ -203,10 +223,20 @@ func LabColumns(cols []TraceColumn, opts LabFigureOptions) LabFigureResult {
 		canvasRows[r] = strings.Join(rowParts, gapStr)
 	}
 
+	labelW := max(
+		labMetricLabelWidth,
+		lipgloss.Width(opts.RangeRowLabel)+1,
+		lipgloss.Width(opts.PtPRowLabel)+1,
+		lipgloss.Width(opts.StatRowLabel)+1,
+	)
 	metricRows := []string{
-		buildLabMetricRow(opts.RangeRowLabel, cols, opts.ColW, gapStr, formatLabRangeCell),
-		buildLabMetricRow(opts.PtPRowLabel, cols, opts.ColW, gapStr, formatLabPtPCell),
-		buildLabMetricRow(opts.StatRowLabel, cols, opts.ColW, gapStr, formatLabStatCell),
+		buildLabMetricRow(opts.RangeRowLabel, labelW, cols, opts.ColW, gapStr, formatLabRangeCell),
+		buildLabMetricRow(opts.PtPRowLabel, labelW, cols, opts.ColW, gapStr, func(col TraceColumn, cellW int) string {
+			return formatLabPtPCell(col, cellW, opts.RefTag)
+		}),
+		buildLabMetricRow(opts.StatRowLabel, labelW, cols, opts.ColW, gapStr, func(col TraceColumn, cellW int) string {
+			return formatLabStatCell(col, cellW, opts.FEMRefText, opts.AsymShortTag)
+		}),
 	}
 
 	return LabFigureResult{
@@ -221,23 +251,42 @@ func LabColumns(cols []TraceColumn, opts LabFigureOptions) LabFigureResult {
 // LabStrips renders the fixed 4-row lower telemetry strip block for yure lab:
 // row 0 is the tip vertical sparkline and rows 1..3 are the top 3 active strap tensions.
 func LabStrips(active *physics.Trace, totalW, cursor int, useColor bool) []string {
-	return labStrips(active, totalW, cursor, useColor, false)
+	return LabStripsWithLabels(active, totalW, cursor, useColor, LabStripLabels{
+		TipLabel:         "先端の上下",
+		StrapFmt:         "張力 S%02d",
+		InactiveStrapFmt: "ストラップ: 停止中 (%s)",
+		LabelWidth:       labStripLabelWidth,
+	})
 }
 
 // LabStripsWide renders the fixed 4-row lower telemetry strip block with expanded Japanese labels
 // suitable for wide terminal layouts.
 func LabStripsWide(active *physics.Trace, totalW, cursor int, useColor bool) []string {
-	return labStrips(active, totalW, cursor, useColor, true)
+	return LabStripsWithLabels(active, totalW, cursor, useColor, LabStripLabels{
+		TipLabel:         "先端N3の上下",
+		StrapFmt:         "バネ張力 S%02d",
+		InactiveStrapFmt: "ストラップ: 停止中 (%s)",
+		LabelWidth:       labStripWideLabelWidth,
+	})
 }
 
-func labStrips(active *physics.Trace, totalW, cursor int, useColor, wide bool) []string {
-	labelW := labStripLabelWidth
-	tipLabel := "先端の上下"
-	strapFmt := "張力 S%02d"
-	if wide {
-		labelW = labStripWideLabelWidth
-		tipLabel = "先端N3の上下"
-		strapFmt = "バネ張力 S%02d"
+// LabStripsWithLabels renders the fixed 4-row lower telemetry strip block using caller-supplied labels.
+func LabStripsWithLabels(active *physics.Trace, totalW, cursor int, useColor bool, labels LabStripLabels) []string {
+	labelW := labels.LabelWidth
+	if labelW <= 0 {
+		labelW = labStripLabelWidth
+	}
+	tipLabel := labels.TipLabel
+	if tipLabel == "" {
+		tipLabel = "先端の上下"
+	}
+	strapFmt := labels.StrapFmt
+	if strapFmt == "" {
+		strapFmt = "張力 S%02d"
+	}
+	inactiveFmt := labels.InactiveStrapFmt
+	if inactiveFmt == "" {
+		inactiveFmt = "ストラップ: 停止中 (%s)"
 	}
 
 	out := make([]string, labStripRowCount)
@@ -255,7 +304,7 @@ func labStrips(active *physics.Trace, totalW, cursor int, useColor, wide bool) [
 
 	topStraps, peaks := active.TopActiveStraps(3)
 	if len(topStraps) == 0 {
-		out[1] = "ストラップ: 停止中 (" + active.Parts.Strap.String() + ")"
+		out[1] = fmt.Sprintf(inactiveFmt, active.Parts.Strap.String())
 		return out
 	}
 

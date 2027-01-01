@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/hibalos/yure/internal/ai"
+	"github.com/hibalos/yure/internal/config"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/recipe"
 	"github.com/hibalos/yure/internal/render"
@@ -44,6 +45,7 @@ const (
 	keyEnter = "enter"
 	keyEsc   = "esc"
 	keyTab   = "tab"
+	keyDown  = "down"
 	keyLeft  = "left"
 	keyRight = "right"
 )
@@ -94,6 +96,9 @@ type LabModel struct {
 	llmWarmupStarted bool
 	llmWarming       bool
 	llmReady         bool
+	lang             config.Lang
+	configPath       string
+	volumeML         float64
 	volIdx           int
 	condIdx          int
 	motionIdx        int
@@ -115,6 +120,7 @@ type LabModel struct {
 	physboneRes      *physics.PhysBoneComparisonResult
 	pinned           *pinnedSnapshot
 	statusMsg        string
+	statusErr        bool
 	llm              *ai.Client
 	input            textinput.Model
 	history          []string
@@ -127,6 +133,7 @@ type LabModel struct {
 	aiTitle          string
 	aiText           string
 	aiScroll         int
+	helpScroll       int
 	settingsCursor   settingItem
 	width            int
 	height           int
@@ -215,15 +222,66 @@ func NewLabModelWithLLM(
 	})
 }
 
-// NewLabModelWithOptions creates a LabModel honoring age gate, splash, and deferred LLM warmup options.
-func NewLabModelWithOptions(opts LabOptions) (*LabModel, error) {
-	vIdx := slices.Index(physics.VolumesML, opts.VolumeML)
-	if vIdx < 0 {
-		vIdx = 6 // default 743.54 mL
+func nearestDiscreteVolIdx(vol float64) int {
+	bestIdx := 0
+	bestDiff := math.Abs(physics.VolumesML[0] - vol)
+	for i := 1; i < len(physics.VolumesML); i++ {
+		if d := math.Abs(physics.VolumesML[i] - vol); d < bestDiff {
+			bestDiff = d
+			bestIdx = i
+		}
 	}
+	return bestIdx
+}
+
+func (m *LabModel) setVolume(vol float64) {
+	if valid, err := physics.ValidateVolume(vol); err == nil {
+		m.volumeML = valid
+	} else {
+		m.volumeML = physics.ReferenceVolumeML
+	}
+	m.volIdx = nearestDiscreteVolIdx(m.volumeML)
+}
+
+func (m *LabModel) stepDiscreteVolume(delta int) {
+	if lo, hi, interp := physics.InterpolationBounds(m.volumeML); interp {
+		if delta > 0 {
+			m.setVolume(hi)
+		} else {
+			m.setVolume(lo)
+		}
+		return
+	}
+	m.volIdx = wrapIdx(m.volIdx, delta, len(physics.VolumesML))
+	m.volumeML = physics.VolumesML[m.volIdx]
+}
+
+func (m *LabModel) nudgeVolume(deltaML float64) {
+	next := math.Round((m.volumeML+deltaML)*100.0) / 100.0
+	next = min(physics.MaxVolumeML, max(physics.MinVolumeML, next))
+	m.setVolume(next)
+	m.applyRecompute()
+}
+
+// NewLabModelWithOptions creates a LabModel honoring age gate, splash, language, config path, and deferred LLM warmup options.
+func NewLabModelWithOptions(opts LabOptions) (*LabModel, error) {
+	initVol := opts.VolumeML
+	if initVol == 0 {
+		initVol = physics.ReferenceVolumeML
+	}
+	if valid, err := physics.ValidateVolume(initVol); err == nil {
+		initVol = valid
+	} else {
+		initVol = physics.ReferenceVolumeML
+	}
+	vIdx := nearestDiscreteVolIdx(initVol)
 	cIdx := max(0, slices.Index(physics.Conditions, opts.Condition))
 	mIdx := max(0, slices.Index(labMotions, opts.Motion))
 	viewIdx := max(0, slices.Index(labViews, opts.View))
+	lang := opts.Lang
+	if lang != config.LangEN {
+		lang = config.LangJA
+	}
 
 	stage := stageLab
 	switch {
@@ -247,6 +305,9 @@ func NewLabModelWithOptions(opts LabOptions) (*LabModel, error) {
 		autoClientOpts: autoOpts,
 		llmGuard:       &llmCleanupGuard{},
 		llmReady:       opts.LLM != nil && autoOpts == nil,
+		lang:           lang,
+		configPath:     opts.ConfigPath,
+		volumeML:       initVol,
 		volIdx:         vIdx,
 		condIdx:        cIdx,
 		motionIdx:      mIdx,
@@ -310,7 +371,7 @@ func (m *LabModel) ActiveLens() render.LensMode {
 }
 
 func (m *LabModel) recompute() error {
-	vol := physics.VolumesML[m.volIdx]
+	vol := m.volumeML
 	cond := physics.Conditions[m.condIdx]
 	motion := labMotions[m.motionIdx]
 	partsCopy := m.parts
@@ -384,9 +445,24 @@ func (m *LabModel) recompute() error {
 	return nil
 }
 
+func (m *LabModel) setStatus(msg string) {
+	m.statusMsg = msg
+	m.statusErr = false
+}
+
+func (m *LabModel) setStatusError(msg string) {
+	m.statusMsg = msg
+	m.statusErr = true
+}
+
+func (m *LabModel) clearStatus() {
+	m.statusMsg = ""
+	m.statusErr = false
+}
+
 func (m *LabModel) applyRecompute() {
 	if err := m.recompute(); err != nil {
-		m.statusMsg = "計算エラー: " + err.Error()
+		m.setStatusError(m.tr("計算エラー: ", "Simulation error: ") + err.Error())
 	}
 }
 
@@ -504,16 +580,18 @@ func (m *LabModel) resolveCmdAsync(reqID int, query string) tea.Cmd {
 
 func (m *LabModel) explainStateAsync(reqID int, query string, snap ai.LabSnapshot) tea.Cmd {
 	client := m.llm
+	lang := string(m.lang)
 	return func() tea.Msg {
-		res := client.ExplainLabState(context.Background(), query, snap)
+		res := client.ExplainLabStateWithLang(context.Background(), query, snap, lang)
 		return labExplainDoneMsg{reqID: reqID, query: query, res: res}
 	}
 }
 
 func (m *LabModel) explainKnowledgeAsync(reqID int, query string) tea.Cmd {
 	client := m.llm
+	lang := string(m.lang)
 	return func() tea.Msg {
-		res := client.ExplainKnowledge(context.Background(), query)
+		res := client.ExplainKnowledgeWithLang(context.Background(), query, lang)
 		return labExplainDoneMsg{reqID: reqID, query: query, res: res}
 	}
 }
@@ -532,9 +610,9 @@ func (m *LabModel) handleCmdResolved(msg labCmdResolvedMsg) tea.Cmd {
 	}
 	if msg.res.Command.NeedsExplain() {
 		m.aiLoading = true
-		m.aiStatus = "AI: 解説を生成中…"
+		m.aiStatus = m.tr("AI: 解説を生成中…", "AI: Generating explanation...")
 		if applied != "" {
-			m.statusMsg = fmt.Sprintf("AI (%s): %s", source, applied)
+			m.setStatus(fmt.Sprintf("AI (%s): %s", source, applied))
 		}
 		if msg.res.Command.Intent == ai.IntentExplain && !msg.res.Command.HasControl() && ai.IsKnowledgeQuery(msg.query) {
 			return m.explainKnowledgeAsync(msg.reqID, msg.query)
@@ -545,7 +623,7 @@ func (m *LabModel) handleCmdResolved(msg labCmdResolvedMsg) tea.Cmd {
 	m.aiLoading = false
 	m.aiStatus = ""
 	if applied != "" {
-		m.statusMsg = fmt.Sprintf("AI (%s): %s", source, applied)
+		m.setStatus(fmt.Sprintf("AI (%s): %s", source, applied))
 	}
 	return nil
 }
@@ -559,9 +637,9 @@ func (m *LabModel) handleExplainDone(msg labExplainDoneMsg) tea.Cmd {
 	m.aiPanelOpen = true
 	m.aiScroll = 0
 	if msg.res.FromLLM {
-		m.aiTitle = "AI / 生き字引 (LLM)"
+		m.aiTitle = m.tr("AI / 生き字引 (LLM)", "AI / Knowledge (LLM)")
 	} else {
-		m.aiTitle = "AI / 生き字引 (OFFLINE RAG)"
+		m.aiTitle = m.tr("AI / 生き字引 (OFFLINE RAG)", "AI / Knowledge (OFFLINE RAG)")
 	}
 	m.aiText = msg.res.Text
 	return nil
@@ -619,7 +697,7 @@ func (m *LabModel) submitInput() tea.Cmd {
 	m.pushHistory(query)
 	m.aiReqID++
 	m.aiLoading = true
-	m.aiStatus = "AI: 質問を読み取っています…"
+	m.aiStatus = m.tr("AI: 質問を読み取っています…", "AI: Parsing prompt...")
 	m.aiScroll = 0
 	return m.resolveCmdAsync(m.aiReqID, query)
 }
@@ -628,7 +706,7 @@ func (m *LabModel) cancelAILoading() {
 	m.aiReqID++
 	m.aiLoading = false
 	m.aiStatus = ""
-	m.statusMsg = "AI の回答待ちをキャンセルしました。"
+	m.setStatus(m.tr("AI の回答待ちをキャンセルしました。", "Cancelled pending AI response."))
 }
 
 func (m *LabModel) closeAI() {
@@ -692,7 +770,7 @@ func (m *LabModel) handleInputKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "up":
 		m.historyPrev()
 		return nil
-	case "down":
+	case keyDown:
 		m.historyNext()
 		return nil
 	case "pgup":
@@ -736,6 +814,7 @@ func (m *LabModel) handleCanvasActionKey(key string) (tea.Cmd, bool) {
 	case "a":
 		return m.openSettings(settingStrap), true
 	case "?":
+		m.helpScroll = 0
 		return m.setFocus(focusHelp), true
 	case "x":
 		m.closeAI()
@@ -751,7 +830,7 @@ func (m *LabModel) handleCanvasActionKey(key string) (tea.Cmd, bool) {
 		return nil, true
 	case "P":
 		m.pinned = nil
-		m.statusMsg = "基準ピンを解除しました。"
+		m.setStatus(m.tr("基準ピンを解除しました。", "Cleared baseline pin."))
 		return nil, true
 	case "e":
 		m.exportSnapshot()
@@ -772,7 +851,12 @@ func (m *LabModel) dismissAIOnEsc() {
 }
 
 func (m *LabModel) jumpToFEMCase() {
-	curVol := physics.VolumesML[m.volIdx]
+	wasInterpolated := false
+	if _, _, interp := physics.InterpolationBounds(m.volumeML); interp {
+		wasInterpolated = true
+		m.volumeML = physics.VolumesML[m.volIdx]
+	}
+	curVol := m.volumeML
 	curCond := physics.Conditions[m.condIdx]
 	curMotion := labMotions[m.motionIdx]
 	danceIdx := slices.Index(labMotions, physics.MotionDance)
@@ -783,7 +867,7 @@ func (m *LabModel) jumpToFEMCase() {
 	m.lensIdx = 0
 
 	switch {
-	case wasOtherLens:
+	case wasOtherLens || wasInterpolated:
 		if _, ok := physics.LookupValidationMeta(curVol, curCond, curMotion); !ok && danceIdx >= 0 {
 			m.motionIdx = danceIdx
 			m.cursor = 0
@@ -798,6 +882,7 @@ func (m *LabModel) jumpToFEMCase() {
 	case curMotion == physics.MotionDance:
 		if _, ok := physics.LookupValidationMeta(curVol, curCond, physics.MotionRunFitted); !ok && refVolIdx >= 0 {
 			m.volIdx = refVolIdx
+			m.volumeML = physics.VolumesML[refVolIdx]
 		}
 		if runFittedIdx >= 0 {
 			m.motionIdx = runFittedIdx
@@ -814,20 +899,21 @@ func (m *LabModel) jumpToFEMCase() {
 
 	m.applyRecompute()
 	tag := "[FEM]"
-	if m.active != nil && (m.active.Evidence == physics.EvidenceDoubtful || m.active.Evidence == physics.EvidenceDoubtfulModel) {
-		tag = "[FEM/要確認]"
+	if m.active != nil && m.active.IsDoubtful() {
+		tag = m.tr("[FEM/要確認]", "[FEM/DOUBTFUL]")
 	}
-	m.statusMsg = fmt.Sprintf("FEM照合ありへ切替: %s mL · %s · %s %s",
-		physics.FormatVolume(physics.VolumesML[m.volIdx]),
-		labCondLabel(physics.Conditions[m.condIdx]),
-		labMotionLabel(labMotions[m.motionIdx]),
+	m.setStatus(fmt.Sprintf(
+		m.tr("FEM照合ありへ切替: %s mL · %s · %s %s", "Switched to FEM case: %s mL · %s · %s %s"),
+		physics.FormatVolume(m.volumeML),
+		m.condLabel(physics.Conditions[m.condIdx]),
+		m.motionLabel(labMotions[m.motionIdx]),
 		tag,
-	)
+	))
 }
 
 func (m *LabModel) handleCanvasKey(msg tea.KeyPressMsg) tea.Cmd {
 	key := msg.String()
-	m.statusMsg = ""
+	m.clearStatus()
 
 	if key == "f" {
 		m.jumpToFEMCase()
@@ -934,13 +1020,13 @@ func (m *LabModel) applyLabVolume(vol float64) (label string, changed bool) {
 	if vol == 0 {
 		return "", false
 	}
-	idx := slices.Index(physics.VolumesML, vol)
-	if idx < 0 {
+	valid, err := physics.ValidateVolume(vol)
+	if err != nil {
 		return "", false
 	}
-	changed = idx != m.volIdx
-	m.volIdx = idx
-	return "vol=" + physics.FormatVolume(vol), changed
+	changed = math.Abs(valid-m.volumeML) > 1e-9
+	m.setVolume(valid)
+	return "vol=" + physics.FormatVolume(valid), changed
 }
 
 func (m *LabModel) applyLabCondition(cond string) (label string, changed bool) {
@@ -1054,7 +1140,7 @@ func (m *LabModel) activeLensSummary() string {
 
 func (m *LabModel) buildLabSnapshot() ai.LabSnapshot {
 	snap := ai.LabSnapshot{
-		VolumeML:    physics.VolumesML[m.volIdx],
+		VolumeML:    m.volumeML,
 		Condition:   physics.Conditions[m.condIdx],
 		Motion:      string(labMotions[m.motionIdx]),
 		View:        labViewKey(labViews[m.viewIdx]),
@@ -1075,6 +1161,9 @@ func (m *LabModel) buildLabSnapshot() ai.LabSnapshot {
 		strapNames[i] = fmt.Sprintf("S%02d", idx+1)
 	}
 	snap.Evidence = m.active.Evidence
+	snap.Interpolated = m.active.Interpolated
+	snap.InterpLoML = m.active.InterpLoML
+	snap.InterpHiML = m.active.InterpHiML
 	snap.FEMQuality = m.active.FEMQuality
 	snap.ValidationRole = m.active.ValidationRole
 	snap.N3MaxYMM = aMax
@@ -1130,7 +1219,7 @@ func (m *LabModel) handlePlaybackKey(key string) bool {
 func (m *LabModel) switchToAblationForParts() {
 	if m.lensIdx != 0 {
 		m.lensIdx = 0
-		m.statusMsg = "部品変更のためモデル比較に切り替えました。"
+		m.setStatus(m.tr("部品変更のためモデル比較に切り替えました。", "Switched to Model Compare for part change."))
 	}
 }
 
@@ -1138,11 +1227,11 @@ func (m *LabModel) handleModelKey(key string) bool {
 	switch key {
 	case "l":
 		m.lensIdx = (m.lensIdx + 1) % len(labLenses)
-		m.statusMsg = "比べかた: " + labLensLabel(labLenses[m.lensIdx])
+		m.setStatus(m.tr("比べかた: ", "Lens: ") + m.lensLabel(labLenses[m.lensIdx]))
 	case "v":
-		m.volIdx = (m.volIdx + 1) % len(physics.VolumesML)
+		m.stepDiscreteVolume(1)
 	case "V":
-		m.volIdx = (m.volIdx - 1 + len(physics.VolumesML)) % len(physics.VolumesML)
+		m.stepDiscreteVolume(-1)
 	case "c":
 		m.condIdx = (m.condIdx + 1) % len(physics.Conditions)
 	case "m":
@@ -1156,15 +1245,15 @@ func (m *LabModel) handleModelKey(key string) bool {
 		m.switchToAblationForParts()
 		m.parts.Quad = !m.parts.Quad
 	case "3":
-		if physics.VolumesML[m.volIdx] == physics.ReferenceVolumeML {
-			m.statusMsg = "743.54 mL では速度項・力の項は対象外（n/a）です。"
+		if m.volumeML == physics.ReferenceVolumeML {
+			m.setStatus(m.tr("743.54 mL では速度項・力の項は対象外（n/a）です。", "Velocity and force terms are n/a at 743.54 mL."))
 			return true
 		}
 		m.switchToAblationForParts()
 		m.parts.Velocity = !m.parts.Velocity
 	case "4":
-		if physics.VolumesML[m.volIdx] == physics.ReferenceVolumeML {
-			m.statusMsg = "743.54 mL では速度項・力の項は対象外（n/a）です。"
+		if m.volumeML == physics.ReferenceVolumeML {
+			m.setStatus(m.tr("743.54 mL では速度項・力の項は対象外（n/a）です。", "Velocity and force terms are n/a at 743.54 mL."))
 			return true
 		}
 		m.switchToAblationForParts()
@@ -1188,16 +1277,16 @@ func (m *LabModel) pinBaseline() {
 	m.pinned = &pinnedSnapshot{
 		Label: fmt.Sprintf("%smL/%s/%s strap=%s",
 			physics.FormatVolume(m.active.VolumeML),
-			labCondLabel(m.active.Condition),
-			labMotionLabel(m.active.Motion),
-			labStrapLabel(m.parts.Strap)),
+			m.condLabel(m.active.Condition),
+			m.motionLabel(m.active.Motion),
+			m.strapLabel(m.parts.Strap)),
 		MaxY:   maxY,
 		MinY:   minY,
 		AI:     physics.AsymmetryIndex(maxY, minY),
 		RMSE:   rmse,
 		HasFEM: hasFEM,
 	}
-	m.statusMsg = "現在の状態を比較基準としてピン留めしました。"
+	m.setStatus(m.tr("現在の状態を比較基準としてピン留めしました。", "Pinned current state as baseline."))
 }
 
 func (m *LabModel) exportSnapshot() {
@@ -1215,10 +1304,10 @@ func (m *LabModel) exportSnapshot() {
 	}
 	tomlPath, mdPath, err := recipe.ExportBundle("exports", exp, m.active, m.twin, m.cursor)
 	if err != nil {
-		m.statusMsg = "出力に失敗しました: " + err.Error()
+		m.setStatusError(m.tr("出力に失敗しました: ", "Export failed: ") + err.Error())
 		return
 	}
-	m.statusMsg = fmt.Sprintf("出力しました: %s / %s", tomlPath, mdPath)
+	m.setStatus(fmt.Sprintf(m.tr("出力しました: %s / %s", "Exported: %s / %s"), tomlPath, mdPath))
 }
 
 // View renders the active startup stage or workbench frame as a Bubble Tea v2 View.
@@ -1247,6 +1336,8 @@ type LabOptions struct {
 	Condition      string
 	Motion         physics.MotionPreset
 	View           render.ViewSpec
+	Lang           config.Lang
+	ConfigPath     string
 	LLM            *ai.Client
 	InitialStatus  string
 	ShowAgeGate    bool

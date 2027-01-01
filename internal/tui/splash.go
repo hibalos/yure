@@ -13,6 +13,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/hibalos/yure/internal/ai"
+	"github.com/hibalos/yure/internal/config"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
 )
@@ -290,7 +291,7 @@ func (m *LabModel) startLLMWarmupCmd() tea.Cmd {
 				ready = client.Healthy(probeCtx)
 				cancel()
 				if ready && !opts.NoAutoLLM {
-					status = "LLM connected (" + client.BaseURL + ")"
+					status = "LLM connected (" + config.SanitizeURL(client.BaseURL) + ")"
 				}
 			}
 		}
@@ -349,7 +350,7 @@ func (m *LabModel) handleAgeGateKey(msg tea.KeyPressMsg) tea.Cmd {
 	case keyLeft, "up":
 		m.ageGateAccept = true
 		return nil
-	case keyRight, "down":
+	case keyRight, keyDown:
 		m.ageGateAccept = false
 		return nil
 	case keyTab:
@@ -395,7 +396,7 @@ func (m *LabModel) handleLLMWarmupDone(msg llmWarmupDoneMsg) {
 	if msg.err != nil {
 		m.llmReady = false
 		if m.statusMsg == "" && !errors.Is(msg.err, context.Canceled) {
-			m.statusMsg = "LLM warmup failed: " + msg.err.Error()
+			m.setStatusError("LLM warmup failed: " + msg.err.Error())
 		}
 		return
 	}
@@ -403,7 +404,7 @@ func (m *LabModel) handleLLMWarmupDone(msg llmWarmupDoneMsg) {
 	m.cleanup = msg.cleanup
 	m.llmReady = msg.ready
 	if msg.status != "" {
-		m.statusMsg = msg.status
+		m.setStatus(msg.status)
 	}
 }
 
@@ -605,18 +606,18 @@ func (m *LabModel) renderSplashCanvas(canvasW, canvasH, idx int) []string {
 func (m *LabModel) splashLLMStatus() string {
 	switch {
 	case m.llmWarming:
-		return "warming up..."
+		return m.tr("起動中…", "warming up...")
 	case m.llmReady:
-		return "ready"
+		return m.tr("準備完了", "ready")
 	default:
-		return "offline"
+		return m.tr("オフライン", "offline")
 	}
 }
 
 func (m *LabModel) viewSplash() string {
 	w, h := m.termSize()
 	if m.splash == nil || len(m.splash.trace.Frames) == 0 {
-		return centerLinesVertically([]string{centerPlain("initializing physics...", w)}, w, h)
+		return centerLinesVertically([]string{centerPlain(m.tr("物理エンジンを初期化中…", "initializing physics..."), w)}, w, h)
 	}
 
 	idx := min(max(0, m.splashFrame), len(m.splash.trace.Frames)-1)
@@ -649,9 +650,12 @@ func (m *LabModel) viewSplash() string {
 
 	telemetry := fmt.Sprintf("N3 y: %+5.1f mm  |  f₁ = %.2f Hz (%.0f BPM)  |  LLM: %s",
 		fr.DispMM[physics.TipIndex][1], m.splash.f1Hz, m.splash.f1BPM, m.splashLLMStatus())
-	caption := "SIDE PROFILE (Z-Y)  743.54 mL / none  •  impulse response (60 Hz)"
+	caption := m.tr(
+		"SIDE PROFILE (Z-Y)  743.54 mL / ノーブラ  •  インパルス応答 (60 Hz)",
+		"SIDE PROFILE (Z-Y)  743.54 mL / none  •  impulse response (60 Hz)",
+	)
 	subtitle := "2D Soft-Tissue Biomechanics Workbench  •  NatuPy Go + edama-yure"
-	footer := "[press any key to skip]  [Ctrl+C quit]"
+	footer := m.tr("[いずれかのキーでスキップ]  [Ctrl+C 終了]", "[press any key to skip]  [Ctrl+C quit]")
 
 	lines := make([]string, 0, canvasH+12)
 	for _, wm := range splashWordmark {

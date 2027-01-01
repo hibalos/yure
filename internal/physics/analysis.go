@@ -33,21 +33,25 @@ func axisIndex(axis string) int {
 
 // FoldResult holds the half-cycle overlay (upward response vs mirrored downward response).
 type FoldResult struct {
-	VolumeML   float64
-	Condition  string
-	Axis       string
-	FreqHz     float64
-	AmpMS2     float64
-	PhaseDeg   []float64 // 0..180
-	UpMM       []float64 // upward half-cycle response
-	DownMirror []float64 // -1 * downward half-cycle response shifted by 180 deg
-	MaxUpMM    float64
-	MaxDownMM  float64
-	AI         float64
-	LinearAI   float64
-	LinearUpMM float64
-	LinearDown float64
-	MeanGapMM  float64
+	VolumeML     float64
+	Condition    string
+	Axis         string
+	FreqHz       float64
+	AmpMS2       float64
+	Evidence     EvidenceLevel
+	Interpolated bool
+	InterpLoML   float64
+	InterpHiML   float64
+	PhaseDeg     []float64 // 0..180
+	UpMM         []float64 // upward half-cycle response
+	DownMirror   []float64 // -1 * downward half-cycle response shifted by 180 deg
+	MaxUpMM      float64
+	MaxDownMM    float64
+	AI           float64
+	LinearAI     float64
+	LinearUpMM   float64
+	LinearDown   float64
+	MeanGapMM    float64
 }
 
 func fundamentalUpwardStart(vals []float64, nCycle int) int {
@@ -117,6 +121,14 @@ func tipAxisSeries(tr *Trace, idx int) []float64 {
 	return out
 }
 
+func interpMeta(vol float64) (ev EvidenceLevel, interpolated bool, lo, hi float64) {
+	lo, hi, interpolated = InterpolationBounds(vol)
+	if interpolated {
+		return EvidenceInterpolated, true, lo, hi
+	}
+	return EvidenceModel, false, 0, 0
+}
+
 // RunFoldExperiment runs a sinusoidal steady-state experiment and folds the positive & negative half-cycles.
 func RunFoldExperiment(vol float64, cond string, adult bool, axis string, ampMS2, freqHz float64) (*FoldResult, error) {
 	ax, err := ValidateAxis(axis)
@@ -140,22 +152,27 @@ func RunFoldExperiment(vol float64, cond string, adult bool, axis string, ampMS2
 	actFold := foldSingleCycle(tipAxisSeries(tr, idx), nCycle)
 	linFold := foldSingleCycle(tipAxisSeries(linTr, idx), nCycle)
 
+	ev, interpolated, lo, hi := interpMeta(tr.VolumeML)
 	return &FoldResult{
-		VolumeML:   tr.VolumeML,
-		Condition:  tr.Condition,
-		Axis:       ax,
-		FreqHz:     freqHz,
-		AmpMS2:     ampMS2,
-		PhaseDeg:   actFold.phase,
-		UpMM:       actFold.up,
-		DownMirror: actFold.downM,
-		MaxUpMM:    actFold.maxUp,
-		MaxDownMM:  actFold.maxDown,
-		AI:         actFold.ai,
-		LinearAI:   linFold.ai,
-		LinearUpMM: linFold.maxUp,
-		LinearDown: linFold.maxDown,
-		MeanGapMM:  actFold.meanGap,
+		VolumeML:     tr.VolumeML,
+		Condition:    tr.Condition,
+		Axis:         ax,
+		FreqHz:       freqHz,
+		AmpMS2:       ampMS2,
+		Evidence:     ev,
+		Interpolated: interpolated,
+		InterpLoML:   lo,
+		InterpHiML:   hi,
+		PhaseDeg:     actFold.phase,
+		UpMM:         actFold.up,
+		DownMirror:   actFold.downM,
+		MaxUpMM:      actFold.maxUp,
+		MaxDownMM:    actFold.maxDown,
+		AI:           actFold.ai,
+		LinearAI:     linFold.ai,
+		LinearUpMM:   linFold.maxUp,
+		LinearDown:   linFold.maxDown,
+		MeanGapMM:    actFold.meanGap,
 	}, nil
 }
 
@@ -181,13 +198,17 @@ type SweepCell struct {
 
 // SweepMap holds a 2D grid of frequency x excitation amplitude response.
 type SweepMap struct {
-	VolumeML  float64       `json:"volume_ml"`
-	Condition string        `json:"condition"`
-	Axis      string        `json:"axis"`
-	Freqs     []float64     `json:"freqs_hz"`
-	Amps      []float64     `json:"amps_ms2"`
-	Grid      [][]SweepCell `json:"grid"`           // [ampIdx][freqIdx]
-	RidgeIdx  []int         `json:"ridge_freq_idx"` // peak gain frequency index per amp
+	VolumeML     float64       `json:"volume_ml"`
+	Condition    string        `json:"condition"`
+	Axis         string        `json:"axis"`
+	Evidence     EvidenceLevel `json:"evidence"`
+	Interpolated bool          `json:"interpolated,omitempty"`
+	InterpLoML   float64       `json:"interp_lo_ml,omitempty"`
+	InterpHiML   float64       `json:"interp_hi_ml,omitempty"`
+	Freqs        []float64     `json:"freqs_hz"`
+	Amps         []float64     `json:"amps_ms2"`
+	Grid         [][]SweepCell `json:"grid"`           // [ampIdx][freqIdx]
+	RidgeIdx     []int         `json:"ridge_freq_idx"` // peak gain frequency index per amp
 }
 
 func validateSweepInputs(freqs, amps []float64) error {
@@ -267,14 +288,19 @@ func RunSweepMap(vol float64, cond string, adult bool, axis string, freqs, amps 
 		ridge[ai] = bestIdx
 	}
 
+	ev, interpolated, lo, hi := interpMeta(normVol)
 	return &SweepMap{
-		VolumeML:  normVol,
-		Condition: normCond,
-		Axis:      ax,
-		Freqs:     slices.Clone(freqs),
-		Amps:      slices.Clone(amps),
-		Grid:      grid,
-		RidgeIdx:  ridge,
+		VolumeML:     normVol,
+		Condition:    normCond,
+		Axis:         ax,
+		Evidence:     ev,
+		Interpolated: interpolated,
+		InterpLoML:   lo,
+		InterpHiML:   hi,
+		Freqs:        slices.Clone(freqs),
+		Amps:         slices.Clone(amps),
+		Grid:         grid,
+		RidgeIdx:     ridge,
 	}, nil
 }
 
@@ -332,21 +358,7 @@ func jacobiEigenvalues5(a [5][5]float64) [5]float64 {
 	return eigs
 }
 
-// NaturalFrequencies returns the 5 ascending rest eigenfrequencies (Hz) derived from the
-// symmetric 5x5 rest tangent stiffness matrix K_rest = K_0 + sum(h_s * d_s * d_s^T).
-func NaturalFrequencies(volumeML float64, cond string) ([]float64, error) {
-	normCond, err := NormalizeCondition(cond)
-	if err != nil {
-		return nil, err
-	}
-	normVol, err := ValidateVolume(volumeML)
-	if err != nil {
-		return nil, err
-	}
-	c, err := loadCoeff(normVol, normCond)
-	if err != nil {
-		return nil, err
-	}
+func naturalFrequenciesFromCoeff(c *modelCoeff) []float64 {
 	var kMat [5][5]float64
 	for i := range dof {
 		for j := range dof {
@@ -373,7 +385,25 @@ func NaturalFrequencies(volumeML float64, cond string) ([]float64, error) {
 	for i, eig := range eigs {
 		freqs[i] = math.Sqrt(max(0.0, eig)) / (2.0 * math.Pi)
 	}
-	return freqs, nil
+	return freqs
+}
+
+// NaturalFrequencies returns the 5 ascending rest eigenfrequencies (Hz) derived from the
+// symmetric 5x5 rest tangent stiffness matrix K_rest = K_0 + sum(h_s * d_s * d_s^T).
+func NaturalFrequencies(volumeML float64, cond string) ([]float64, error) {
+	normCond, err := NormalizeCondition(cond)
+	if err != nil {
+		return nil, err
+	}
+	normVol, err := ValidateVolume(volumeML)
+	if err != nil {
+		return nil, err
+	}
+	c, err := loadCoeff(normVol, normCond)
+	if err != nil {
+		return nil, err
+	}
+	return naturalFrequenciesFromCoeff(c), nil
 }
 
 // SweepDiffAxis holds signed Gain delta percentages ((compare - base) / base * 100) for one axis.
@@ -387,12 +417,16 @@ type SweepDiffAxis struct {
 
 // SweepDiffMap holds multi-axis garment suppression sweep differences.
 type SweepDiffMap struct {
-	VolumeML    float64         `json:"volume_ml"`
-	BaseCond    string          `json:"base_condition"`
-	CompareCond string          `json:"compare_condition"`
-	Freqs       []float64       `json:"freqs_hz"`
-	Amps        []float64       `json:"amps_ms2"`
-	Axes        []SweepDiffAxis `json:"axes"`
+	VolumeML     float64         `json:"volume_ml"`
+	BaseCond     string          `json:"base_condition"`
+	CompareCond  string          `json:"compare_condition"`
+	Evidence     EvidenceLevel   `json:"evidence"`
+	Interpolated bool            `json:"interpolated,omitempty"`
+	InterpLoML   float64         `json:"interp_lo_ml,omitempty"`
+	InterpHiML   float64         `json:"interp_hi_ml,omitempty"`
+	Freqs        []float64       `json:"freqs_hz"`
+	Amps         []float64       `json:"amps_ms2"`
+	Axes         []SweepDiffAxis `json:"axes"`
 }
 
 func validateSweepAxes(axes []string) ([]string, error) {
@@ -489,12 +523,17 @@ func RunSweepDiff(volumeML float64, baseCond, compareCond string, adult bool, ax
 		diffAxes[i] = diffSweepMaps(ax, baseMap, cmpMap)
 	}
 
+	ev, interpolated, lo, hi := interpMeta(normVol)
 	return &SweepDiffMap{
-		VolumeML:    normVol,
-		BaseCond:    normBase,
-		CompareCond: normCmp,
-		Freqs:       slices.Clone(freqs),
-		Amps:        slices.Clone(amps),
-		Axes:        diffAxes,
+		VolumeML:     normVol,
+		BaseCond:     normBase,
+		CompareCond:  normCmp,
+		Evidence:     ev,
+		Interpolated: interpolated,
+		InterpLoML:   lo,
+		InterpHiML:   hi,
+		Freqs:        slices.Clone(freqs),
+		Amps:         slices.Clone(amps),
+		Axes:         diffAxes,
 	}, nil
 }

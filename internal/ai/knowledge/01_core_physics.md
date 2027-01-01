@@ -24,11 +24,12 @@
 - 注意: 共振ピークやGainは条件・体積・軸依存。GROUNDED METRICSの値を正とする。
 
 ### 空間モード・左右対称性・根拠レベル
-<!-- aliases: pca, svd, 空間モード, 左右対称, evidence level, 根拠レベル, fem, model, doubtful, doubtful fem + model, 弦長, chord-length, 皮膚ひずみ -->
+<!-- aliases: pca, svd, 空間モード, 左右対称, evidence level, 根拠レベル, fem, model, doubtful, doubtful fem + model, interpolated, 補間, 弦長, chord-length, 皮膚ひずみ -->
 - 正規ID: NatuPy spatial modes & Evidence Levels
 - 状態: [一次資料] 解釈規約・4段階根拠
 - 要点: 19点×3軸はPCA上位3モードで大部分を説明でき位相差は小さい。純鉛直加振では左右対称だが横加速度・回旋で差が出る。根拠はFEM/MODEL/DOUBTFUL/DOUBTFUL FEM + MODELの4種。
 - 注意: 点間距離は弦長変化で皮膚ひずみではない。対FEM検証で人体実測未比較。
+- 補間: yureは隣接離散2体積の線形補間にINTERPOLATED(FEM未検証)を付与。
 
 ### 公開前 FEM 研究と BPM 168 (2.8Hz) 固有振動数
 <!-- aliases: bpm, 168, 2.8hz, 固有振動数, natural frequency, 歩調, 公開前, @ru__ru__ru__ru, 162, 180, k_rest, ブラ比較, スポブラ比較 -->

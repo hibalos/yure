@@ -35,8 +35,22 @@ func (e Experiment) viewSpec() render.ViewSpec {
 	}
 }
 
+func interpEvidenceText(lo, hi float64, doubtful bool) string {
+	base := fmt.Sprintf("INTERPOLATED (linearly interpolated from %s–%s mL; not directly FEM-verified)",
+		physics.FormatVolume(lo), physics.FormatVolume(hi))
+	if doubtful {
+		return base[:len(base)-1] + "; adjacent FEM endpoint is DOUBTFUL)"
+	}
+	return base
+}
+
 func (e Experiment) formatTOML() string {
 	spec := e.viewSpec()
+	interpFields := ""
+	if lo, hi, interp := physics.InterpolationBounds(e.VolumeML); interp {
+		interpFields = fmt.Sprintf("\ninterpolated = true\ninterp_lo_ml = %s\ninterp_hi_ml = %s\nevidence = %q",
+			physics.FormatVolume(lo), physics.FormatVolume(hi), interpEvidenceText(lo, hi, false))
+	}
 	return fmt.Sprintf(`[experiment]
 name = %q
 created_at = %q
@@ -47,7 +61,7 @@ adult = true
 volume_ml = %s
 condition = %q
 softness = %.3f
-damping = %.3f
+damping = %.3f%s
 
 [motion]
 preset = %q
@@ -68,6 +82,7 @@ readout400 = %t
 		e.Condition,
 		e.Softness,
 		e.Damping,
+		interpFields,
 		string(e.Motion),
 		string(spec.Mode),
 		string(spec.Plane),
@@ -166,9 +181,22 @@ func ExportBundle(dir string, exp Experiment, active, twin *physics.Trace, curso
 		rmseTwinStr = fmt.Sprintf("%.3f mm", tRMSE)
 	}
 
+	evidenceDesc := fmt.Sprintf("`%s`", active.Evidence)
+	if active.Interpolated {
+		lo, hi := active.InterpLoML, active.InterpHiML
+		if lo == 0 && hi == 0 {
+			lo, hi, _ = physics.InterpolationBounds(active.VolumeML)
+		}
+		if active.IsDoubtful() {
+			evidenceDesc = "`INTERP/DOUBT` — " + interpEvidenceText(lo, hi, true)
+		} else {
+			evidenceDesc = interpEvidenceText(lo, hi, false)
+		}
+	}
+
 	md := fmt.Sprintf(`# yure Experiment Report — %s
 
-- **Evidence Level:** `+"`%s`"+` (Note: NatuPy is calibrated against FEM simulations, not direct human measurements.)
+- **Evidence Level:** %s (Note: NatuPy is calibrated against FEM simulations, not direct human measurements.)
 - **Model:** %s mL / %s / motion=%s / softness=%.2f / damping=%.2f
 - **Parts:** strap=%s, quad=%t, velocity=%t, force=%t, history=%t
 - **Reproduce:** `+"`yure fig --adult --volume %s --condition %s --motion %s --view %s --plane %s`"+`
@@ -184,7 +212,7 @@ func ExportBundle(dir string, exp Experiment, active, twin *physics.Trace, curso
 
 `+"```text\n%s```\n",
 		exp.Name,
-		active.Evidence,
+		evidenceDesc,
 		physics.FormatVolume(exp.VolumeML), exp.Condition, exp.Motion, exp.Softness, exp.Damping,
 		exp.Parts.Strap.String(), exp.Parts.Quad, exp.Parts.Velocity, exp.Parts.Force, exp.Parts.History,
 		physics.FormatVolume(exp.VolumeML), exp.Condition, exp.Motion, spec.Mode, spec.Plane,

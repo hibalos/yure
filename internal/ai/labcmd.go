@@ -86,8 +86,19 @@ const LabCommandSystemPrompt = "yure lab の操作コマンド変換器として
 
 // LabExplainSystemPrompt is the system prompt used for grounded yure lab explanations.
 const LabExplainSystemPrompt = "あなたは yure lab の OpenOPPAI 生き字引です。" +
-	"STATE の実測値と EVIDENCE (FEM/MODEL/DOUBTFUL) に忠実に、日本語で3〜4文で簡潔に解説してください。" +
+	"STATE の実測値と EVIDENCE (FEM/MODEL/DOUBTFUL/INTERPOLATED) に忠実に、日本語で3〜4文で簡潔に解説してください。" +
 	"FEM結果と人体実測は混同しないでください。"
+
+// LabExplainSystemPromptEN is the English system prompt used for grounded yure lab explanations.
+const LabExplainSystemPromptEN = "You are the yure lab physics & OpenOPPAI guide. " +
+	"Answer concisely in 3-4 English sentences grounded strictly in STATE metrics and EVIDENCE (FEM/MODEL/DOUBTFUL/INTERPOLATED). " +
+	"Never confuse FEM results with direct human measurements."
+
+// EncyclopediaSystemPromptEN is the English system prompt used for card-grounded encyclopedia answers.
+const EncyclopediaSystemPromptEN = "You are the yure soft-tissue physics & ecosystem reference. " +
+	"Rely strictly on the provided knowledge cards; never invent facts, numbers, or links. " +
+	"Preserve exact names, @handles, repo names, and caveats (vs FEM only, not compared with human data). " +
+	"Answer concisely in English."
 
 // LabCommand is the official target schema for direct yure lab TUI control and explanation routing.
 type LabCommand struct {
@@ -190,6 +201,9 @@ type LabSnapshot struct {
 	Lens           string
 	Parts          physics.PartsConfig
 	Evidence       physics.EvidenceLevel
+	Interpolated   bool
+	InterpLoML     float64
+	InterpHiML     float64
 	FEMQuality     string
 	ValidationRole string
 	N3MaxYMM       float64
@@ -253,7 +267,15 @@ func (s LabSnapshot) CompactJSON() string {
 		}
 	}
 	if s.FEMQuality != "" {
-		m["fem_quality"] = s.FEMQuality
+		m[keyFEMQuality] = s.FEMQuality
+	}
+	if s.Interpolated {
+		lo, hi := s.InterpLoML, s.InterpHiML
+		if lo == 0 && hi == 0 {
+			lo, hi, _ = physics.InterpolationBounds(s.VolumeML)
+		}
+		m[keyInterpLoML] = lo
+		m[keyInterpHiML] = hi
 	}
 	if s.HasFEM {
 		m["rmse_mm"] = round2(s.RMSEMM)
@@ -396,8 +418,8 @@ func parseOrbitView(q string, hasOrbit, hasSide, hasFront bool) string {
 
 func parseLabView(q string) string {
 	hasOrbit := containsAny(q, "軌道") || hasASCIIWord(q, "orbit")
-	hasSide := containsAny(q, "側面", "断面", "横")
-	hasFront := containsAny(q, "正面", "メッシュ", "格子")
+	hasSide := containsAny(q, "側面", "断面", "横") || hasASCIIWord(q, "side")
+	hasFront := containsAny(q, "正面", "メッシュ", "格子") || hasASCIIWord(q, "front")
 	if orbit := parseOrbitView(q, hasOrbit, hasSide, hasFront); orbit != "" {
 		return orbit
 	}
@@ -453,11 +475,20 @@ func hasExplainCue(q string) bool {
 		hasAnyASCIIWord(q, "why", "how", "what", "explain", "compare")
 }
 
-func parseLabFEMJump(q string, cmd *LabCommand) (matched, forceBoth bool) {
-	if !containsAny(q, "fem比較", "fem照合", "femと比", "femあり", "femある", "正解データ", "正解シミュレーション") {
-		return false, false
+func isFEMJumpQuery(q string) bool {
+	if containsAny(q, "fem比較", "fem照合", "femと比", "femあり", "femある", "正解データ", "正解シミュレーション") &&
+		containsAny(q, "見たい", "見せて", "比較して", "比べて", "比べたい", "切替", "切り替", "にして", "出して", "表示") {
+		return true
 	}
-	if !containsAny(q, "見たい", "見せて", "比較して", "比べて", "比べたい", "切替", "切り替", "にして", "出して", "表示") {
+	if containsAny(q, "compare with fem", "jump to fem", "show fem", "switch to fem", "go to fem") {
+		return true
+	}
+	return containsAny(q, "fem comparison", "fem compare", "fem reference") &&
+		hasAnyASCIIWord(q, "show", "switch", "jump", "compare", "go", "view")
+}
+
+func parseLabFEMJump(q string, cmd *LabCommand) (matched, forceBoth bool) {
+	if !isFEMJumpQuery(q) {
 		return false, false
 	}
 	cmd.Lens = LabLensAblation
@@ -472,10 +503,10 @@ func parseLabFEMJump(q string, cmd *LabCommand) (matched, forceBoth bool) {
 
 func parseLabLensGarmentOrPhysBone(q string, cmd *LabCommand) (matched, forceBoth bool) {
 	if containsAny(q, "physbone", "springbone") &&
-		containsAny(q, "硬さ", "硬く", "見せて", "比較", "レンズ", "切替", "にして", "再現") {
+		containsAny(q, "硬さ", "硬く", "見せて", "比較", "レンズ", "切替", "にして", "再現", "compare", "show", "switch", "lens") {
 		cmd.Lens = LabLensPhysBone
 		cmd.Strap = ""
-		return true, hasExplainCue(q) || containsAny(q, "硬さ", "見せて")
+		return true, hasExplainCue(q) || containsAny(q, "硬さ", "見せて", "show")
 	}
 	if containsAny(q, "ブラあり", "着衣比較", "ブラ比較", "garment") ||
 		(containsAny(q, "ブラ") && containsAny(q, "スポ") && containsAny(q, "並べ", "比較", "見せて", "一覧")) {
@@ -492,17 +523,17 @@ func parseLabLensAndPreset(q string, cmd *LabCommand) (forceBoth bool) {
 	}
 	if containsAny(q, "-39%", "39%", "-38.7%", "38.7%") &&
 		containsAny(q, "スポ", "sport") &&
-		containsAny(q, "見せて", "表示", "確認", "出し") {
+		containsAny(q, "見せて", "表示", "確認", "出し", "show") {
 		cmd.Lens = LabLensAblation
 		cmd.VolumeML = 400
 		cmd.Condition = physics.CondSports
 		cmd.Motion = string(physics.MotionRunUnseen)
 		return true
 	}
-	if containsAny(q, "30fps", "60fps", "fps比較", "fpsレンズ") &&
-		containsAny(q, "比較", "見せて", "レンズ", "切替", "にして", "並べ", "縮小") {
+	if containsAny(q, "30fps", "60fps", "30 fps", "60 fps", "fps比較", "fpsレンズ", "fps lens", "fps compare", "fps comparison") &&
+		containsAny(q, "比較", "見せて", "レンズ", "切替", "にして", "並べ", "縮小", "compare", "comparison", "show", "switch", "lens") {
 		cmd.Lens = LabLensFPS
-		return hasExplainCue(q) || containsAny(q, "縮小", "見せて")
+		return hasExplainCue(q) || containsAny(q, "縮小", "見せて", "show")
 	}
 	_, both := parseLabLensGarmentOrPhysBone(q, cmd)
 	return both
@@ -525,6 +556,9 @@ func DetectQueryLens(query string) string {
 // when llama-server is offline or returns invalid output.
 func ParseLabCommandFallback(query string) LabCommand {
 	q := strings.ToLower(norm.NFC.String(strings.TrimSpace(query)))
+	if hasNoChangeNegation(q) {
+		return LabCommand{Intent: IntentExplain}
+	}
 	var cmd LabCommand
 	if vol, ok := extractVolumeML(q); ok {
 		cmd.VolumeML = vol
@@ -590,7 +624,14 @@ func (c *Client) ResolveLabCommand(ctx context.Context, query string) LabCommand
 			FallbackReason: fmt.Sprintf("invalid command output: %v", err),
 		}
 	}
-	enrichLabCommandLens(query, &cmd)
+	if cmd.Intent != IntentExplain && !hasNoChangeNegation(query) {
+		if vol, ok := extractSingleInterpolatedVolumeML(query); ok {
+			cmd.VolumeML = vol
+		}
+	}
+	if !hasNoChangeNegation(query) {
+		enrichLabCommandLens(query, &cmd)
+	}
 	return LabCommandResult{Command: cmd, FromLLM: true}
 }
 
@@ -624,13 +665,56 @@ func enrichLabCommandLens(query string, cmd *LabCommand) {
 	}
 }
 
-func formatOfflineExplain(snapshot LabSnapshot, chunks []Chunk) string {
+func isEnglishLang(lang string) bool {
+	return strings.EqualFold(strings.TrimSpace(lang), langEN)
+}
+
+func offlineExplainPrefix(snapshot LabSnapshot, lang string) (prefix, evLabel string) {
+	isInterp := snapshot.Interpolated || snapshot.Evidence == physics.EvidenceInterpolated
+	lo, hi := snapshot.InterpLoML, snapshot.InterpHiML
+	if isInterp && lo == 0 && hi == 0 {
+		lo, hi, _ = physics.InterpolationBounds(snapshot.VolumeML)
+	}
+	evLabel = string(snapshot.Evidence)
+	if isInterp && snapshot.FEMQuality == "doubtful" {
+		evLabel = "INTERP/DOUBT"
+	}
+	if isEnglishLang(lang) {
+		if isInterp {
+			return fmt.Sprintf("Interpolated estimate (%s–%s mL, not FEM-verified): ", physics.FormatVolume(lo), physics.FormatVolume(hi)), evLabel
+		}
+		return "Model estimate: ", evLabel
+	}
+	if isInterp {
+		return "補間推定: ", evLabel
+	}
+	return "実測: ", evLabel
+}
+
+func formatOfflineSummary(snapshot LabSnapshot, en bool) string {
+	lang := langJA
+	if en {
+		lang = langEN
+	}
+	isInterp := snapshot.Interpolated || snapshot.Evidence == physics.EvidenceInterpolated
+	prefix, evLabel := offlineExplainPrefix(snapshot, lang)
 	summary := fmt.Sprintf(
-		"実測: %smL/%s/%s [%s] strap=%s N3y=%+.1f/%+.1fmm AI=%+.3f",
+		"%s%smL/%s/%s [%s]",
+		prefix,
 		physics.FormatVolume(snapshot.VolumeML),
 		snapshot.Condition,
 		snapshot.Motion,
-		snapshot.Evidence,
+		evLabel,
+	)
+	if !en && isInterp {
+		lo, hi := snapshot.InterpLoML, snapshot.InterpHiML
+		if lo == 0 && hi == 0 {
+			lo, hi, _ = physics.InterpolationBounds(snapshot.VolumeML)
+		}
+		summary += fmt.Sprintf(" (%s–%s mL・FEM未検証)", physics.FormatVolume(lo), physics.FormatVolume(hi))
+	}
+	summary += fmt.Sprintf(
+		" strap=%s N3y=%+.1f/%+.1fmm AI=%+.3f",
 		snapshot.Parts.Strap.String(),
 		snapshot.N3MaxYMM,
 		snapshot.N3MinYMM,
@@ -649,11 +733,19 @@ func formatOfflineExplain(snapshot LabSnapshot, chunks []Chunk) string {
 	if snapshot.LensSummary != "" {
 		summary += "\n" + snapshot.LensSummary
 	}
+	return summary
+}
 
+func formatOfflineExplainWithLang(snapshot LabSnapshot, chunks []Chunk, lang string) string {
+	en := isEnglishLang(lang)
 	var out strings.Builder
-	out.WriteString(summary)
+	out.WriteString(formatOfflineSummary(snapshot, en))
 	if len(chunks) == 0 {
-		out.WriteString("\n知識: 該当する RAG セクションなし（別表現で質問できます）")
+		if en {
+			out.WriteString("\nNo matching RAG card.")
+		} else {
+			out.WriteString("\n知識: 該当する RAG セクションなし（別表現で質問できます）")
+		}
 		return out.String()
 	}
 
@@ -699,8 +791,11 @@ func IsKnowledgeQuery(query string) bool {
 	)
 }
 
-func formatOfflineKnowledge(chunks []Chunk) string {
+func formatOfflineKnowledgeWithLang(chunks []Chunk, lang string) string {
 	if len(chunks) == 0 {
+		if isEnglishLang(lang) {
+			return "No matching RAG card."
+		}
 		return "知識: 該当する RAG セクションなし（別表現で質問できます）"
 	}
 	var out strings.Builder
@@ -727,9 +822,14 @@ func formatOfflineKnowledge(chunks []Chunk) string {
 	return out.String()
 }
 
-// ExplainKnowledge answers pure OpenOPPAI encyclopedia questions using only RAG chunks
-// (matching the openoppai_encyclopedia training format without injecting unrelated frame metrics).
+// ExplainKnowledge answers pure OpenOPPAI encyclopedia questions using only RAG chunks in Japanese.
 func (c *Client) ExplainKnowledge(ctx context.Context, query string) LabExplainResult {
+	return c.ExplainKnowledgeWithLang(ctx, query, langJA)
+}
+
+// ExplainKnowledgeWithLang answers pure OpenOPPAI encyclopedia questions using only RAG chunks
+// localized to lang ("ja" or "en").
+func (c *Client) ExplainKnowledgeWithLang(ctx context.Context, query, lang string) LabExplainResult {
 	chunks := RetrieveTopK(query, EncyclopediaTopK(query))
 	titles := make([]string, len(chunks))
 	for i, ch := range chunks {
@@ -737,7 +837,7 @@ func (c *Client) ExplainKnowledge(ctx context.Context, query string) LabExplainR
 	}
 	if c == nil {
 		return LabExplainResult{
-			Text:           formatOfflineKnowledge(chunks),
+			Text:           formatOfflineKnowledgeWithLang(chunks, lang),
 			FallbackReason: "LLM client disabled",
 			MatchedTitles:  titles,
 		}
@@ -745,15 +845,20 @@ func (c *Client) ExplainKnowledge(ctx context.Context, query string) LabExplainR
 	online, healthReason := c.healthStatus(ctx)
 	if !online {
 		return LabExplainResult{
-			Text:           formatOfflineKnowledge(chunks),
+			Text:           formatOfflineKnowledgeWithLang(chunks, lang),
 			FallbackReason: healthReason,
 			MatchedTitles:  titles,
 		}
 	}
 
+	sysPrompt := EncyclopediaSystemPrompt
 	userPrompt := FormatEncyclopediaPrompt(query, chunks)
+	if isEnglishLang(lang) {
+		sysPrompt = EncyclopediaSystemPromptEN
+		userPrompt = fmt.Sprintf("Question: %s\nKnowledge:\n%s", query, FormatRAGContextBudget(chunks, EncyclopediaRAGRunes))
+	}
 	ans, err := c.complete(ctx, []chatMsg{
-		{Role: roleSystem, Content: EncyclopediaSystemPrompt},
+		{Role: roleSystem, Content: sysPrompt},
 		{Role: roleUser, Content: userPrompt},
 	}, completeOpts{
 		temperature:   encyclopediaTemp,
@@ -763,7 +868,7 @@ func (c *Client) ExplainKnowledge(ctx context.Context, query string) LabExplainR
 	})
 	if err != nil {
 		return LabExplainResult{
-			Text:           formatOfflineKnowledge(chunks),
+			Text:           formatOfflineKnowledgeWithLang(chunks, lang),
 			FallbackReason: fmt.Sprintf("explain error: %v", err),
 			MatchedTitles:  titles,
 		}
@@ -783,6 +888,12 @@ func FormatLabExplainPrompt(query string, snapshot LabSnapshot, chunks []Chunk) 
 // ExplainLabState generates a concise grounded Japanese explanation using the live lab snapshot
 // and embedded OpenOPPAI RAG chunks, or returns a RAG + live metrics summary when offline.
 func (c *Client) ExplainLabState(ctx context.Context, query string, snapshot LabSnapshot) LabExplainResult {
+	return c.ExplainLabStateWithLang(ctx, query, snapshot, langJA)
+}
+
+// ExplainLabStateWithLang generates a concise grounded explanation localized to lang ("ja" or "en")
+// using the live lab snapshot and embedded OpenOPPAI RAG chunks.
+func (c *Client) ExplainLabStateWithLang(ctx context.Context, query string, snapshot LabSnapshot, lang string) LabExplainResult {
 	chunks := RetrieveTopK(query, 2)
 	titles := make([]string, len(chunks))
 	for i, ch := range chunks {
@@ -791,7 +902,7 @@ func (c *Client) ExplainLabState(ctx context.Context, query string, snapshot Lab
 
 	if c == nil {
 		return LabExplainResult{
-			Text:           formatOfflineExplain(snapshot, chunks),
+			Text:           formatOfflineExplainWithLang(snapshot, chunks, lang),
 			FallbackReason: "LLM client disabled",
 			MatchedTitles:  titles,
 		}
@@ -799,15 +910,20 @@ func (c *Client) ExplainLabState(ctx context.Context, query string, snapshot Lab
 	online, healthReason := c.healthStatus(ctx)
 	if !online {
 		return LabExplainResult{
-			Text:           formatOfflineExplain(snapshot, chunks),
+			Text:           formatOfflineExplainWithLang(snapshot, chunks, lang),
 			FallbackReason: healthReason,
 			MatchedTitles:  titles,
 		}
 	}
 
+	sysPrompt := LabExplainSystemPrompt
 	userPrompt := FormatLabExplainPrompt(query, snapshot, chunks)
+	if isEnglishLang(lang) {
+		sysPrompt = LabExplainSystemPromptEN
+		userPrompt = fmt.Sprintf("Question: %s\nSTATE: %s\nKnowledge:\n%s", query, snapshot.CompactJSON(), FormatRAGContext(chunks))
+	}
 	ans, err := c.complete(ctx, []chatMsg{
-		{Role: roleSystem, Content: LabExplainSystemPrompt},
+		{Role: roleSystem, Content: sysPrompt},
 		{Role: roleUser, Content: userPrompt},
 	}, completeOpts{
 		temperature:   0.15,
@@ -817,7 +933,7 @@ func (c *Client) ExplainLabState(ctx context.Context, query string, snapshot Lab
 	})
 	if err != nil {
 		return LabExplainResult{
-			Text:           formatOfflineExplain(snapshot, chunks),
+			Text:           formatOfflineExplainWithLang(snapshot, chunks, lang),
 			FallbackReason: fmt.Sprintf("explain error: %v", err),
 			MatchedTitles:  titles,
 		}

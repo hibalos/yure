@@ -43,6 +43,8 @@ const (
 	ColorRed ColorCode = 196
 	// ColorBlue renders subtle secondary ribs and accents.
 	ColorBlue ColorCode = 39
+	// ColorMagenta renders interpolated-volume evidence badges.
+	ColorMagenta ColorCode = 177
 )
 
 // NoColor reports whether ANSI color output is disabled via NO_COLOR.

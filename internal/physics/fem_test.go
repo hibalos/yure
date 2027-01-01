@@ -250,3 +250,36 @@ func TestTraceMetadataAndRightSide(t *testing.T) {
 		})
 	}
 }
+
+func TestInterpolatedDoubtfulPropagation(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		vol          float64
+		cond         string
+		motion       MotionPreset
+		wantQual     string
+		wantDoubtful bool
+	}{
+		{name: "500_sports_run_fitted", vol: 500, cond: CondSports, motion: MotionRunFitted, wantQual: femQualityDoubt, wantDoubtful: true},
+		{name: "500_sports_run_unseen", vol: 500, cond: CondSports, motion: MotionRunUnseen, wantQual: femQualityDoubt, wantDoubtful: true},
+		{name: "500_sports_dance", vol: 500, cond: CondSports, motion: MotionDance, wantQual: "", wantDoubtful: false},
+		{name: "500_none_run_fitted", vol: 500, cond: CondNone, motion: MotionRunFitted, wantQual: "", wantDoubtful: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tr, err := SimulatePreset(Options{VolumeML: tc.vol, Condition: tc.cond, Adult: true}, tc.motion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tr.Evidence != EvidenceInterpolated || !tr.Interpolated {
+				t.Fatalf("expected INTERPOLATED evidence, got ev=%q interp=%t", tr.Evidence, tr.Interpolated)
+			}
+			if tr.FEMQuality != tc.wantQual || tr.IsDoubtful() != tc.wantDoubtful {
+				t.Fatalf("got qual=%q doubtful=%t, want qual=%q doubtful=%t",
+					tr.FEMQuality, tr.IsDoubtful(), tc.wantQual, tc.wantDoubtful)
+			}
+		})
+	}
+}

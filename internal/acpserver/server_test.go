@@ -29,8 +29,9 @@ type recordedToolStart struct {
 }
 
 type recordedToolUpdate struct {
-	id     acp.ToolCallId
-	status acp.ToolCallStatus
+	id        acp.ToolCallId
+	status    acp.ToolCallStatus
+	rawOutput map[string]any
 }
 
 type recordingClient struct {
@@ -130,9 +131,14 @@ func (c *recordingClient) SessionUpdate(_ context.Context, n acp.SessionNotifica
 		})
 	case u.ToolCallUpdate != nil:
 		status, _ := u.ToolCallUpdate.Status.Value()
+		var rawOut map[string]any
+		if rawJSON, ok := u.ToolCallUpdate.RawOutput.Value(); ok && len(rawJSON) > 0 {
+			_ = json.Unmarshal(rawJSON, &rawOut)
+		}
 		c.toolUpdates[id] = append(c.toolUpdates[id], recordedToolUpdate{
-			id:     u.ToolCallUpdate.ToolCallId,
-			status: status,
+			id:        u.ToolCallUpdate.ToolCallId,
+			status:    status,
+			rawOutput: rawOut,
 		})
 	}
 	return nil
@@ -409,6 +415,7 @@ func TestAdultCommandsAndEncyclopedia(t *testing.T) {
 		wantText string
 		wantTool string
 	}{
+		{name: "fig_interpolated_500", blocks: []acp.ContentBlock{acp.TextBlock("/fig 500 none run_fitted")}, wantText: "[INTERPOLATED]", wantTool: "yure_fig"},
 		{name: "fps", blocks: []acp.ContentBlock{acp.TextBlock("/fps")}, wantText: "30 FPS", wantTool: "yure_fps"},
 		{name: "physbone", blocks: []acp.ContentBlock{acp.TextBlock("/physbone")}, wantText: "PB PHASE", wantTool: "yure_physbone"},
 		{name: "garment", blocks: []acp.ContentBlock{acp.TextBlock("/garment")}, wantText: "SPORTS", wantTool: "yure_garment"},
@@ -542,4 +549,59 @@ func TestServerCloseCleansUpManagedLLM(t *testing.T) {
 	if got := cleanups.Load(); got != 1 {
 		t.Fatalf("cleanup calls = %d, want 1", got)
 	}
+}
+
+func assertInterpRawOutput(t *testing.T, label string, raw map[string]any) {
+	t.Helper()
+	if raw["evidence"] != "INTERPOLATED" || raw["interp_lo_ml"] != 400.0 || raw["interp_hi_ml"] != 534.21 {
+		t.Fatalf("unexpected %s rawOutput: %#v", label, raw)
+	}
+}
+
+func assertSanitizedModelCommand(t *testing.T, h *wireHarness, sid acp.SessionId) {
+	t.Helper()
+	_, modelMsg, _, modelUpdates := mustPromptText(t, h, sid, "/model")
+	for _, secret := range []string{"user:secret", "secret", "token=xyz"} {
+		if strings.Contains(modelMsg, secret) {
+			t.Fatalf("/model markdown leaked %q:\n%s", secret, modelMsg)
+		}
+		if got, _ := modelUpdates[0].rawOutput["llm_url"].(string); strings.Contains(got, secret) {
+			t.Fatalf("/model rawOutput llm_url leaked %q: %q", secret, got)
+		}
+	}
+	if got := modelUpdates[0].rawOutput["llm_url"]; got != "http://127.0.0.1:8080" {
+		t.Fatalf("unexpected sanitized llm_url: %#v", got)
+	}
+}
+
+func TestInterpolatedRawOutputDefaultsAndSanitizedModel(t *testing.T) {
+	t.Parallel()
+	h := startWireHarness(t, Options{
+		Adult:            true,
+		DefaultVolume:    500,
+		DefaultCondition: "bra",
+		LLMClient:        ai.NewClient("http://user:secret@127.0.0.1:8080?token=xyz"),
+	})
+	if _, err := h.conn.Initialize(t.Context(), acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber}); err != nil {
+		t.Fatal(err)
+	}
+	sid := mustNewSession(t, h, t.TempDir())
+
+	// /garment 500 should report [INTERPOLATED] and [INTERP/DOUBT] without contradictory [DOUBTFUL].
+	_, msg, _, updates := mustPromptText(t, h, sid, "/garment 500")
+	if !strings.Contains(msg, "[INTERPOLATED]") || !strings.Contains(msg, "[INTERP/DOUBT]") || strings.Contains(msg, "[DOUBTFUL]") {
+		t.Fatalf("unexpected /garment 500 badges:\n%s", msg)
+	}
+	assertInterpRawOutput(t, "/garment 500", updates[0].rawOutput)
+
+	// /fps, /physbone, /fold, /sweep at 500 mL carry evidence and interpolation bounds.
+	for _, cmd := range []string{"/fps 500", "/physbone 500", "/fold", "/sweep --freqs 2,3 --amps 5"} {
+		_, _, _, upd := mustPromptText(t, h, sid, cmd)
+		ro := upd[0].rawOutput
+		assertInterpRawOutput(t, cmd, ro)
+		if (cmd == "/fold" || cmd == "/sweep --freqs 2,3 --amps 5") && (ro["volume_ml"] != 500.0 || ro["condition"] != "bra") {
+			t.Fatalf("%s did not inherit session defaults (500, bra): %#v", cmd, ro)
+		}
+	}
+	assertSanitizedModelCommand(t, h, sid)
 }

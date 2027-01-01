@@ -32,6 +32,25 @@ func TestFallbackPlan(t *testing.T) {
 		{name: "round_743", query: "743mL 走行", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "round_635", query: "635mL 走行", wantAction: actionFig, wantVol: 635.07, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "round_534", query: "534mL 走行", wantAction: actionFig, wantVol: 534.21, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "interp_500ml", query: "500mL 走行", wantAction: actionFig, wantVol: 500, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "interp_680_ml", query: "680 mL bra", wantAction: actionFig, wantVol: 680, wantCond: physics.CondBra, wantAxis: "y"},
+		{name: "interp_450ml", query: "450ml sweep", wantAction: actionSweep, wantVol: 450, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "interp_400_5ml", query: "400.5mL 走行", wantAction: actionFig, wantVol: 400.5, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "interp_399ml", query: "399mL 走行", wantAction: actionFig, wantVol: 399, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "interp_535ml", query: "535mL 走行", wantAction: actionFig, wantVol: 535, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_99ml_out_of_range", query: "99mL 走行", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_985_5ml_out_of_range", query: "985.5mL 走行", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_negative_500ml", query: "-500mL 走行", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_negative_100", query: "-100 走行", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_200_bpm", query: "200 bpm 走行", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_100_percent", query: "100 percent force", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_300_frames", query: "300 frames trace", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_200_steps", query: "200 steps sim", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "cue_volume_en_no_unit", query: "set volume to 500", wantAction: actionFig, wantVol: 500, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "cue_volume_jp_no_unit", query: "体積を500にして", wantAction: actionFig, wantVol: 500, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "cue_volume_not_next_number", query: "体積と歩調168の関係", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_interp_under_98ml", query: "98mL 走行", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_interp_over_1000ml", query: "1000mL 走行", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "ignore_percent_100", query: "100%の力で走る", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "ignore_year_2009", query: "Scurr 2009年の論文", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "ignore_hz_200", query: "200Hzの振動", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
@@ -71,7 +90,7 @@ func TestExperimentPlanValidate(t *testing.T) {
 		mutate func(*ExperimentPlan)
 	}{
 		{name: "bad_action", mutate: func(p *ExperimentPlan) { p.Action = "bogus" }},
-		{name: "bad_volume", mutate: func(p *ExperimentPlan) { p.VolumeML = 450 }},
+		{name: "bad_volume", mutate: func(p *ExperimentPlan) { p.VolumeML = 50 }},
 		{name: "bad_cond", mutate: func(p *ExperimentPlan) { p.Condition = "corset" }},
 		{name: "bad_motion", mutate: func(p *ExperimentPlan) { p.Motion = "jump" }},
 		{name: "bad_axis", mutate: func(p *ExperimentPlan) { p.Axis = "w" }},
@@ -160,7 +179,7 @@ func TestAskOnlineAndInvalidPlanFallback(t *testing.T) {
 		},
 		{
 			name:       "invalid_plan_fields_falls_back",
-			planJSON:   `{"action":"fig","volume_ml":450,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`,
+			planJSON:   `{"action":"fig","volume_ml":50,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`,
 			wantHeader: fallbackHeaderPrefix,
 			wantOut:    profileHeader,
 		},
@@ -303,5 +322,86 @@ func TestIsKnowledgeQueryAndExplainKnowledge(t *testing.T) {
 	offline := (*Client)(nil).ExplainKnowledge(t.Context(), "Scurr 2009の論文について")
 	if offline.FromLLM || !strings.Contains(offline.Text, "Scurr") {
 		t.Fatalf("unexpected offline ExplainKnowledge result: %+v", offline)
+	}
+}
+
+func TestSingleInterpolatedVolumeAndSanitizedOfflineURL(t *testing.T) {
+	t.Parallel()
+	if vol, ok := extractSingleInterpolatedVolumeML("500mLにして"); !ok || vol != 500 {
+		t.Fatalf("expected single interpolated 500, got (%g, %t)", vol, ok)
+	}
+	if _, ok := extractSingleInterpolatedVolumeML("400mLと500mLを比較して"); ok {
+		t.Fatal("expected multiple volume mentions to return false")
+	}
+	if _, ok := extractSingleInterpolatedVolumeML("400.5mL"); !ok {
+		t.Fatal("expected 400.5mL to be treated as interpolated")
+	}
+	if _, ok := extractSingleInterpolatedVolumeML("400mL"); ok {
+		t.Fatal("expected discrete 400mL to return false")
+	}
+
+	c := NewClient("http://user:secret@127.0.0.1:1?token=abc")
+	out, err := c.Ask(t.Context(), "400mL 走行", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"user:secret", "secret", "token=abc"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("offline Ask leaked %q:\n%s", secret, out)
+		}
+	}
+}
+
+func TestResolvePlanPreservesExplainAndNegation(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == healthPath {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		encodeFakeChoice(w, testFinishStop, `{"action":"explain","volume_ml":743.54,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	res := c.resolvePlan(t.Context(), "500mLとは？", true, "")
+	if res.plan.Action != actionExplain || res.plan.VolumeML != 743.54 {
+		t.Fatalf("expected explain plan untouched for 500mL question, got %+v", res.plan)
+	}
+	resNeg := c.resolvePlan(t.Context(), "500mLに変更しないで説明して", true, "")
+	if resNeg.plan.VolumeML != 743.54 {
+		t.Fatalf("expected negation query not to rewrite VolumeML, got %+v", resNeg.plan)
+	}
+}
+
+func TestLensGroundedMetricsIncludeEvidenceAndInterpBounds(t *testing.T) {
+	t.Parallel()
+	for _, lens := range []string{"garment", "fps", "physbone"} {
+		_, mj, err := executePlan(ExperimentPlan{
+			Action:    actionFig,
+			VolumeML:  500,
+			Condition: physics.CondNone,
+			Motion:    string(physics.MotionRunFitted),
+			Axis:      "y",
+			AmpMS2:    20,
+			FreqHz:    2.7,
+			Lens:      lens,
+		}, false)
+		if err != nil {
+			t.Fatalf("lens %s failed: %v", lens, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(mj), &m); err != nil {
+			t.Fatalf("lens %s invalid json %q: %v", lens, mj, err)
+		}
+		if m["evidence"] != string(physics.EvidenceInterpolated) {
+			t.Fatalf("lens %s expected evidence=INTERPOLATED, got %#v", lens, m)
+		}
+		if m["interp_lo_ml"] != 400.0 || m["interp_hi_ml"] != 534.21 {
+			t.Fatalf("lens %s expected interp bounds 400..534.21, got %#v", lens, m)
+		}
+		if lens == "garment" && m["sports_evidence"] != string(physics.EvidenceInterpolated) {
+			t.Fatalf("garment lens expected sports_evidence=INTERPOLATED, got %#v", m)
+		}
 	}
 }

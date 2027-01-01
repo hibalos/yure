@@ -14,6 +14,35 @@ import (
 	"github.com/hibalos/yure/internal/physics"
 )
 
+func TestMain(m *testing.M) {
+	tmpCfg, err := os.MkdirTemp("", "yure-cmd-test-cfg-*")
+	if err != nil {
+		panic(err)
+	}
+	origXDG, hadXDG := os.LookupEnv("XDG_CONFIG_HOME")
+	origLang, hadLang := os.LookupEnv("YURE_LANG")
+	origURL, hadURL := os.LookupEnv("YURE_LLM_URL")
+	origModel, hadModel := os.LookupEnv("YURE_MODEL")
+	_ = os.Setenv("XDG_CONFIG_HOME", tmpCfg)
+	_ = os.Unsetenv("YURE_LANG")
+	_ = os.Unsetenv("YURE_LLM_URL")
+	_ = os.Unsetenv("YURE_MODEL")
+	code := m.Run()
+	restore := func(k, v string, ok bool) {
+		if ok {
+			_ = os.Setenv(k, v)
+		} else {
+			_ = os.Unsetenv(k)
+		}
+	}
+	restore("XDG_CONFIG_HOME", origXDG, hadXDG)
+	restore("YURE_LANG", origLang, hadLang)
+	restore("YURE_LLM_URL", origURL, hadURL)
+	restore("YURE_MODEL", origModel, hadModel)
+	_ = os.RemoveAll(tmpCfg)
+	os.Exit(code)
+}
+
 func TestParseRange(t *testing.T) {
 	t.Parallel()
 	tooMany := strings.TrimSuffix(strings.Repeat("1,", 201), ",")
@@ -78,12 +107,20 @@ func TestRunSubcommands(t *testing.T) {
 	const (
 		cmdFig     = "fig"
 		cmdLab     = "lab"
+		cmdFold    = "fold"
+		cmdAsk     = "ask"
+		cmdACP     = "acp"
 		cmdDoctor  = "doctor"
 		cmdModel   = "model"
+		cmdConfig  = "config"
+		subPath    = "path"
 		flagAdult  = "--adult"
 		flagVolume = "--volume"
+		flagCond   = "--condition"
+		flagMotion = "--motion"
 		flagLens   = "--lens"
 		flagModel  = "--model"
+		flagHelp   = "--help"
 		volRef     = "743.54"
 	)
 
@@ -95,7 +132,7 @@ func TestRunSubcommands(t *testing.T) {
 		wantErr    bool
 	}{
 		{name: "help", args: []string{"help"}, wantOut: "yure acp"},
-		{name: "acp_help", args: []string{"acp", "--help"}, wantStderr: "confirm adult-body model scope"},
+		{name: "acp_help", args: []string{cmdACP, flagHelp}, wantStderr: "confirm adult-body model scope"},
 		{name: "unknown", args: []string{"bogus"}, wantErr: true},
 		{name: "fig_missing_adult", args: []string{cmdFig}, wantErr: true},
 		{name: "fig_default_profile", args: []string{cmdFig, flagAdult, flagVolume, "400"}, wantOut: "SIDE PROFILE (Z-Y projected, virtual chest wall)"},
@@ -103,22 +140,27 @@ func TestRunSubcommands(t *testing.T) {
 		{name: "fig_lens_fps", args: []string{cmdFig, flagAdult, flagVolume, volRef, flagLens, "fps"}, wantOut: "30 FPS"},
 		{name: "fig_lens_physbone", args: []string{cmdFig, flagAdult, flagVolume, volRef, flagLens, "physbone"}, wantOut: "PB PHASE"},
 		{name: "fig_invalid_lens", args: []string{cmdFig, flagAdult, flagLens, "bogus"}, wantErr: true},
-		{name: "sweep_compare_axes", args: []string{"sweep", flagAdult, flagVolume, volRef, "--condition", "none", "--compare", "bra", "--axes", "x,y", "--freqs", "2,3", "--amps", "5"}, wantOut: "SWEEP DIFF"},
+		{name: "sweep_compare_axes", args: []string{"sweep", flagAdult, flagVolume, volRef, flagCond, physics.CondNone, "--compare", "bra", "--axes", "x,y", "--freqs", "2,3", "--amps", "5"}, wantOut: "SWEEP DIFF"},
 		{name: "fig_mesh", args: []string{cmdFig, flagAdult, flagVolume, "400", "--view", "mesh"}, wantOut: "FRONT MESH (X-Y)"},
 		{name: "fig_orbit_front", args: []string{cmdFig, flagAdult, flagVolume, "400", "--view", "orbit", "--plane", "front"}, wantOut: "ORBIT FRONT (X-Y)"},
 		{name: "fig_plane_phase", args: []string{cmdFig, flagAdult, flagVolume, "400", "--plane", "phase"}, wantOut: "PHASE (Y-Vy)"},
 		{name: "fig_invalid_view", args: []string{cmdFig, flagAdult, "--view", "bad"}, wantErr: true},
-		{name: "lab_invalid_motion", args: []string{cmdLab, flagAdult, "--motion", "jump"}, wantErr: true},
-		{name: "lab_accepts_llm_url", args: []string{cmdLab, flagAdult, "--llm-url", "http://127.0.0.1:1", "--motion", "jump"}, wantErr: true},
-		{name: "fold", args: []string{"fold", flagAdult, flagVolume, "400"}, wantOut: "FOLD (Half-Cycle Overlay)"},
+		{name: "lab_invalid_motion", args: []string{cmdLab, flagAdult, flagMotion, "jump"}, wantErr: true},
+		{name: "lab_accepts_llm_url", args: []string{cmdLab, flagAdult, "--llm-url", "http://127.0.0.1:1", flagMotion, "jump"}, wantErr: true},
+		{name: cmdFold, args: []string{cmdFold, flagAdult, flagVolume, "400"}, wantOut: "FOLD (Half-Cycle Overlay)"},
+		{name: "fig_interp_500", args: []string{cmdFig, flagAdult, flagVolume, "500", flagCond, physics.CondNone, flagMotion, "run_fitted"}, wantOut: "[INTERPOLATED]"},
+		{name: "fold_interp_500", args: []string{cmdFold, flagAdult, flagVolume, "500", flagCond, physics.CondNone}, wantOut: "[INTERPOLATED]"},
+		{name: "sweep_interp_500", args: []string{"sweep", flagAdult, flagVolume, "500", flagCond, physics.CondNone, "--axis", "y", "--freqs", "2,3", "--amps", "5"}, wantOut: "[INTERPOLATED]"},
+		{name: "global_lang_invalid", args: []string{"--lang", "fr", "help"}, wantErr: true},
+		{name: "config_usage_error", args: []string{cmdConfig}, wantStderr: "yure config show", wantErr: true},
 		{name: cmdDoctor, args: []string{cmdDoctor, csvPath}, wantOut: "yure doctor"},
 		{name: "doctor_error_exit", args: []string{cmdDoctor, badCSVPath}, wantOut: "[ERROR]", wantErr: true},
-		{name: "doctor_help", args: []string{cmdDoctor, "--help"}, wantStderr: "Usage: yure doctor"},
-		{name: "ask_flag_after_positional", args: []string{"ask", "400mL ストラップ", flagAdult, "--llm-url", "http://127.0.0.1:1"}, wantOut: "PLAN: FALLBACK"},
-		{name: "ask_no_auto_llm", args: []string{"ask", flagAdult, "--no-auto-llm", "--llm-url", "http://127.0.0.1:1", "400mL ストラップ"}, wantOut: "PLAN: FALLBACK"},
-		{name: "ask_missing_adult_skips_sidecar", args: []string{"ask", flagModel, "/nonexistent/model.gguf", "test"}, wantErr: true},
+		{name: "doctor_help", args: []string{cmdDoctor, flagHelp}, wantStderr: "Usage: yure doctor"},
+		{name: "ask_flag_after_positional", args: []string{cmdAsk, "400mL ストラップ", flagAdult, "--llm-url", "http://127.0.0.1:1"}, wantOut: "PLAN: FALLBACK"},
+		{name: "ask_no_auto_llm", args: []string{cmdAsk, flagAdult, "--no-auto-llm", "--llm-url", "http://127.0.0.1:1", "400mL ストラップ"}, wantOut: "PLAN: FALLBACK"},
+		{name: "ask_missing_adult_skips_sidecar", args: []string{cmdAsk, flagModel, "/nonexistent/model.gguf", "test"}, wantErr: true},
 		{name: "model_usage_error", args: []string{cmdModel}, wantStderr: "yure model status", wantErr: true},
-		{name: "model_path_missing", args: []string{cmdModel, "path", flagModel, "/nonexistent/model.gguf"}, wantErr: true},
+		{name: "model_path_missing", args: []string{cmdModel, subPath, flagModel, "/nonexistent/model.gguf"}, wantErr: true},
 		{name: "model_pull_missing_url", args: []string{cmdModel, "pull"}, wantStderr: "YURE_MODEL_URL", wantErr: true},
 		{name: "dataset_missing_adult", args: []string{"dataset"}, wantErr: true},
 	}
@@ -195,9 +237,12 @@ func TestRunModelCommands(t *testing.T) {
 
 func TestReorderAskArgsWithModel(t *testing.T) {
 	t.Parallel()
-	const flagModel = "--model"
-	got := reorderAskArgs([]string{"NatuRust とは", "--adult", flagModel, "/tmp/m.gguf", "--no-auto-llm"})
-	want := []string{"--adult", flagModel, "/tmp/m.gguf", "--no-auto-llm", "NatuRust とは"}
+	const (
+		flagAdult = "--adult"
+		flagModel = "--model"
+	)
+	got := reorderAskArgs([]string{"NatuRust とは", flagAdult, flagModel, "/tmp/m.gguf", "--no-auto-llm"})
+	want := []string{flagAdult, flagModel, "/tmp/m.gguf", "--no-auto-llm", "NatuRust とは"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("reorderAskArgs = %v, want %v", got, want)
 	}
@@ -285,8 +330,12 @@ func TestRunLabYesRequiresAdult(t *testing.T) {
 
 func TestRunInteractiveAdultPromptForOneShot(t *testing.T) {
 	t.Parallel()
+	const (
+		cmdFig     = "fig"
+		flagVolume = "--volume"
+	)
 	var stdout, stderr bytes.Buffer
-	err := runWithIO(t.Context(), []string{"fig", "--volume", "400"}, cliIO{
+	err := runWithIO(t.Context(), []string{cmdFig, flagVolume, "400"}, cliIO{
 		in:       strings.NewReader("y\n"),
 		out:      &stdout,
 		err:      &stderr,
@@ -302,7 +351,7 @@ func TestRunInteractiveAdultPromptForOneShot(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	err = runWithIO(t.Context(), []string{"fig", "--volume", "400"}, cliIO{
+	err = runWithIO(t.Context(), []string{cmdFig, flagVolume, "400"}, cliIO{
 		in:       strings.NewReader("n\n"),
 		out:      &stdout,
 		err:      &stderr,
@@ -335,4 +384,155 @@ func TestRunACPHelpStdoutClean(t *testing.T) {
 	if stdout.Len() != 0 {
 		t.Fatalf("expected 0 bytes on stdout for invalid acp flag, got %q", stdout.String())
 	}
+}
+
+func mustRunCapture(t *testing.T, args []string) string {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	if err := run(t.Context(), args, &stdout, &stderr, false); err != nil {
+		t.Fatalf("run(%v) err = %v (stderr=%s)", args, err, stderr.String())
+	}
+	return stdout.String()
+}
+
+func assertContainsStrings(t *testing.T, got string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(got, want) {
+			t.Fatalf("output missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestRunConfigSubcommandsAndDefaults(t *testing.T) {
+	const (
+		cmdConfig  = "config"
+		cmdFig     = "fig"
+		cmdFold    = "fold"
+		subPath    = "path"
+		subSet     = "set"
+		flagAdult  = "--adult"
+		flagVolume = "--volume"
+	)
+	cfgHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("YURE_LANG", "")
+	wantPath := filepath.Join(cfgHome, "yure", "config.toml")
+
+	if got := strings.TrimSpace(mustRunCapture(t, []string{cmdConfig, subPath})); got != wantPath {
+		t.Fatalf("config path = %q, want %q", got, wantPath)
+	}
+	mustRunCapture(t, []string{cmdConfig, subSet, "lang", "en"})
+	mustRunCapture(t, []string{cmdConfig, subSet, "default_volume", "500"})
+
+	showOut := mustRunCapture(t, []string{cmdConfig, "show"})
+	assertContainsStrings(t, showOut, wantPath, "effective_lang    : en", "lang              : en", "default_volume    : 500")
+
+	// Global --lang ja overrides config.toml lang=en.
+	overrideOut := mustRunCapture(t, []string{"--lang", "ja", cmdConfig, "show"})
+	assertContainsStrings(t, overrideOut, "effective_lang    : ja")
+
+	// Default volume=500 propagates to fig; explicit --volume 400 overrides it.
+	defFigOut := mustRunCapture(t, []string{cmdFig, flagAdult})
+	assertContainsStrings(t, defFigOut, "500 mL", "[INTERPOLATED]")
+
+	expFigOut := mustRunCapture(t, []string{cmdFig, flagAdult, flagVolume, "400"})
+	assertContainsStrings(t, expFigOut, "400 mL")
+	if strings.Contains(expFigOut, "[INTERPOLATED]") {
+		t.Fatalf("expected explicit --volume 400 to override config:\n%s", expFigOut)
+	}
+
+	// Default volume=500 and condition=bra propagate to fold; explicit flags override.
+	mustRunCapture(t, []string{cmdConfig, subSet, "default_condition", "bra"})
+	defFoldOut := mustRunCapture(t, []string{cmdFold, flagAdult})
+	assertContainsStrings(t, defFoldOut, "500 mL / bra", "[INTERPOLATED]")
+	expFoldOut := mustRunCapture(t, []string{cmdFold, flagAdult, flagVolume, "400", "--condition", "none"})
+	assertContainsStrings(t, expFoldOut, "400 mL / none")
+}
+
+func TestConfigPrecedenceAndBrokenConfigRecovery(t *testing.T) {
+	const (
+		cmdConfig = "config"
+		cmdFold   = "fold"
+		cmdAsk    = "ask"
+		cmdACP    = "acp"
+		cmdModel  = "model"
+		subPath   = "path"
+		subSet    = "set"
+		flagHelp  = "--help"
+	)
+	cfgHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("YURE_MODEL", "")
+	t.Setenv("YURE_LLM_URL", "")
+	t.Setenv("YURE_LANG", "")
+
+	dir := t.TempDir()
+	cfgModel := filepath.Join(dir, "cfg.gguf")
+	envModel := filepath.Join(dir, "env.gguf")
+	flagModel := filepath.Join(dir, "flag.gguf")
+	for _, p := range []string{cfgModel, envModel, flagModel} {
+		if err := os.WriteFile(p, []byte("GGUF"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// model path & status respect flag > env > config.toml.
+	mustRunCapture(t, []string{cmdConfig, subSet, cmdModel, cfgModel})
+	if got := strings.TrimSpace(mustRunCapture(t, []string{cmdModel, subPath})); got != cfgModel {
+		t.Fatalf("model path from config = %q, want %q", got, cfgModel)
+	}
+	assertContainsStrings(t, mustRunCapture(t, []string{cmdModel, "status"}), cfgModel)
+
+	t.Setenv("YURE_MODEL", envModel)
+	if got := strings.TrimSpace(mustRunCapture(t, []string{cmdModel, subPath})); got != envModel {
+		t.Fatalf("model path from env = %q, want %q", got, envModel)
+	}
+	if got := strings.TrimSpace(mustRunCapture(t, []string{cmdModel, subPath, "--model", flagModel})); got != flagModel {
+		t.Fatalf("model path from flag = %q, want %q", got, flagModel)
+	}
+
+	// resolveFlagEnvConfig honors flag > env > config.
+	t.Setenv("YURE_LLM_URL", "http://127.0.0.1:9001")
+	if got := resolveFlagEnvConfig("http://127.0.0.1:9002", true, "YURE_LLM_URL", "http://127.0.0.1:9000"); got != "http://127.0.0.1:9002" {
+		t.Fatalf("flag precedence failed: %q", got)
+	}
+	if got := resolveFlagEnvConfig("", false, "YURE_LLM_URL", "http://127.0.0.1:9000"); got != "http://127.0.0.1:9001" {
+		t.Fatalf("env precedence failed: %q", got)
+	}
+	t.Setenv("YURE_LLM_URL", "")
+	if got := resolveFlagEnvConfig("", false, "YURE_LLM_URL", "http://127.0.0.1:9000"); got != "http://127.0.0.1:9000" {
+		t.Fatalf("config precedence failed: %q", got)
+	}
+
+	// Broken config.toml must not break --help or `yure config set` recovery.
+	cfgPath := filepath.Join(cfgHome, "yure", "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("lang = \"broken\"\nlang = \"dup\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, helpArgs := range [][]string{
+		{"fig", flagHelp},
+		{"lab", flagHelp},
+		{cmdFold, flagHelp},
+		{"sweep", flagHelp},
+		{cmdAsk, flagHelp},
+		{cmdACP, flagHelp},
+		{cmdModel, "status", flagHelp},
+		{cmdModel, subPath, flagHelp},
+		{cmdConfig, subSet, flagHelp},
+	} {
+		var stdout, stderr bytes.Buffer
+		if err := run(t.Context(), helpArgs, &stdout, &stderr, false); err != nil {
+			t.Fatalf("help %v failed with broken config: %v", helpArgs, err)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := run(t.Context(), []string{cmdConfig, subSet, "lang", "en"}, &stdout, &stderr, false); err != nil {
+		t.Fatalf("config set recovery failed: %v (stderr=%s)", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "warning:") {
+		t.Fatalf("expected recovery warning on stderr, got %q", stderr.String())
+	}
+	assertContainsStrings(t, mustRunCapture(t, []string{cmdConfig, "show"}), "lang              : en")
 }

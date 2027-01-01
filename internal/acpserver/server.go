@@ -30,11 +30,13 @@ const (
 
 // Options configures the yure ACP stdio server.
 type Options struct {
-	Adult          bool
-	AutoClientOpts ai.AutoClientOptions
-	LLMClient      *ai.Client
-	Stderr         io.Writer
-	Version        string
+	Adult            bool
+	DefaultVolume    float64
+	DefaultCondition string
+	AutoClientOpts   ai.AutoClientOptions
+	LLMClient        *ai.Client
+	Stderr           io.Writer
+	Version          string
 }
 
 type sessionState struct {
@@ -310,6 +312,18 @@ func (s *Server) Logout(_ context.Context, _ acp.LogoutRequest) (acp.LogoutRespo
 
 // NewSession creates an isolated biomechanics session and advertises yure slash commands.
 func (s *Server) NewSession(ctx context.Context, params acp.NewSessionRequest) (acp.NewSessionResponse, error) {
+	defVol := physics.ReferenceVolumeML
+	if s.opts.DefaultVolume != 0 {
+		if v, err := physics.ValidateVolume(s.opts.DefaultVolume); err == nil {
+			defVol = v
+		}
+	}
+	defCond := physics.CondNone
+	if s.opts.DefaultCondition != "" {
+		if c, err := physics.NormalizeCondition(s.opts.DefaultCondition); err == nil {
+			defCond = c
+		}
+	}
 	s.mu.Lock()
 	s.nextSess++
 	seq := s.nextSess
@@ -319,8 +333,8 @@ func (s *Server) NewSession(ctx context.Context, params acp.NewSessionRequest) (
 		cwd:            params.Cwd,
 		seq:            seq,
 		adultConfirmed: s.opts.Adult,
-		volumeML:       physics.ReferenceVolumeML,
-		condition:      physics.CondNone,
+		volumeML:       defVol,
+		condition:      defCond,
 		motion:         physics.MotionRunFitted,
 		view:           render.DefaultView(),
 		lens:           render.LensAblation,

@@ -11,6 +11,8 @@ import (
 const (
 	// Gravity is standard gravitational acceleration (m/s^2).
 	Gravity = 9.80665
+	// MinVolumeML is the smallest supported single-side adult volume (mL).
+	MinVolumeML = 100.0
 	// MaxVolumeML is the largest supported single-side adult volume (mL).
 	MaxVolumeML = 984.55
 	dof         = 5
@@ -128,6 +130,8 @@ const (
 	EvidenceDoubtful EvidenceLevel = "DOUBTFUL"
 	// EvidenceDoubtfulModel indicates a modified/ablated run compared against doubtful FEM data.
 	EvidenceDoubtfulModel EvidenceLevel = "DOUBTFUL FEM + MODEL"
+	// EvidenceInterpolated indicates coefficients linearly interpolated between two adjacent discrete volumes.
+	EvidenceInterpolated EvidenceLevel = "INTERPOLATED"
 )
 
 // Vec3 is a 3D vector in thorax coordinates (x = body's left, y = up, z = forward).
@@ -161,14 +165,52 @@ func NormalizeCondition(cond string) (string, error) {
 	return "", fmt.Errorf("condition must be one of %v: %q", Conditions, cond)
 }
 
-// ValidateVolume snaps v within tolerance to one of the 9 discrete supported volumes.
-func ValidateVolume(v float64) (float64, error) {
+// IsDiscreteVolume reports whether v matches one of the 9 discrete supported volumes within 1e-6 mL.
+func IsDiscreteVolume(v float64) (canonical float64, ok bool) {
+	if !isFinite(v) {
+		return 0, false
+	}
 	for _, allowed := range VolumesML {
 		if math.Abs(v-allowed) < 1e-6 {
-			return allowed, nil
+			return allowed, true
 		}
 	}
+	return 0, false
+}
+
+// ValidateDiscreteVolume snaps v within tolerance to one of the 9 discrete supported volumes.
+func ValidateDiscreteVolume(v float64) (float64, error) {
+	if canonical, ok := IsDiscreteVolume(v); ok {
+		return canonical, nil
+	}
 	return 0, fmt.Errorf("volume_ml must be one of %v (largest %g mL): %g", VolumesML, MaxVolumeML, v)
+}
+
+// ValidateVolume accepts any finite volume in [MinVolumeML, MaxVolumeML], snapping discrete matches.
+func ValidateVolume(v float64) (float64, error) {
+	if canonical, ok := IsDiscreteVolume(v); ok {
+		return canonical, nil
+	}
+	if !isFinite(v) || v < MinVolumeML || v > MaxVolumeML {
+		return 0, fmt.Errorf("volume_ml must be finite and within [%.1f, %g] mL: %g", MinVolumeML, MaxVolumeML, v)
+	}
+	return v, nil
+}
+
+// InterpolationBounds returns the adjacent discrete volume pair bracketing v when v is an interpolated volume.
+func InterpolationBounds(v float64) (lo, hi float64, interpolated bool) {
+	if !isFinite(v) || v < MinVolumeML || v > MaxVolumeML {
+		return 0, 0, false
+	}
+	if _, ok := IsDiscreteVolume(v); ok {
+		return 0, 0, false
+	}
+	for i := range len(VolumesML) - 1 {
+		if v > VolumesML[i] && v < VolumesML[i+1] {
+			return VolumesML[i], VolumesML[i+1], true
+		}
+	}
+	return 0, 0, false
 }
 
 func cross3(a, b [3]float64) [3]float64 {
@@ -588,13 +630,16 @@ type Options struct {
 
 // SwayModel is the Pure Go port of NatuPy's 19-point soft-tissue model.
 type SwayModel struct {
-	VolumeML  float64
-	Condition string
-	Side      string
-	Softness  float64
-	Damping   float64
-	Parts     PartsConfig
-	Rest      [NumPoints]Vec3
+	VolumeML     float64
+	Condition    string
+	Side         string
+	Softness     float64
+	Damping      float64
+	Parts        PartsConfig
+	Rest         [NumPoints]Vec3
+	Interpolated bool
+	InterpLoML   float64
+	InterpHiML   float64
 
 	c       *modelCoeff
 	points  [NumPoints]pointCoeff
@@ -644,6 +689,34 @@ func validateModelOptions(opts Options) (vol float64, cond, side string, softnes
 	return vol, cond, side, softness, damping, nil
 }
 
+func buildSwayModel(c *modelCoeff, vol float64, cond, side string, softness, damping float64, parts PartsConfig) *SwayModel {
+	sign := 1.0
+	if side == "R" {
+		sign = -1.0
+	}
+
+	m := &SwayModel{
+		VolumeML:     vol,
+		Condition:    cond,
+		Side:         side,
+		Softness:     softness,
+		Damping:      damping,
+		Parts:        parts,
+		Interpolated: c.Interpolated,
+		InterpLoML:   c.InterpLoML,
+		InterpHiML:   c.InterpHiML,
+		c:            c,
+		sign:         sign,
+	}
+	for i, name := range PointNames {
+		pt := c.Readout.Points[name]
+		m.points[i] = pt
+		m.Rest[i] = Vec3{sign * pt.Rest[0], pt.Rest[1], pt.Rest[2]}
+	}
+	m.Reset()
+	return m
+}
+
 // NewSwayModel constructs a validated SwayModel initialized at standing rest.
 func NewSwayModel(opts Options) (*SwayModel, error) {
 	vol, cond, side, softness, damping, err := validateModelOptions(opts)
@@ -661,28 +734,7 @@ func NewSwayModel(opts Options) (*SwayModel, error) {
 		parts = *opts.Parts
 	}
 
-	sign := 1.0
-	if side == "R" {
-		sign = -1.0
-	}
-
-	m := &SwayModel{
-		VolumeML:  vol,
-		Condition: cond,
-		Side:      side,
-		Softness:  softness,
-		Damping:   damping,
-		Parts:     parts,
-		c:         c,
-		sign:      sign,
-	}
-	for i, name := range PointNames {
-		pt := c.Readout.Points[name]
-		m.points[i] = pt
-		m.Rest[i] = Vec3{sign * pt.Rest[0], pt.Rest[1], pt.Rest[2]}
-	}
-	m.Reset()
-	return m, nil
+	return buildSwayModel(c, vol, cond, side, softness, damping, parts), nil
 }
 
 // Reset restores standing rest state using the current Softness, Damping, and Parts.
@@ -738,7 +790,7 @@ func (m *SwayModel) Step(dt float64, drive [9]float64, arm float64) (Displacemen
 
 	if m.hasLast {
 		m.dyn.step(dt, m.lastD, d, m.lastArm, p)
-		if m.VolumeML != referenceML {
+		if m.HasVelForceTerms() {
 			f0 := m.forceAtRest(m.lastD)
 			f1 := m.forceAtRest(d)
 			var next [3]float64
@@ -752,7 +804,14 @@ func (m *SwayModel) Step(dt float64, drive [9]float64, arm float64) (Displacemen
 
 	out := m.read(p)
 	if m.extra != nil && m.Parts.Readout400 {
-		out = m.extra.step(dt, d, p, m.dyn.z, m.dyn.v, out)
+		extraOut := m.extra.step(dt, d, p, m.dyn.z, m.dyn.v, out)
+		if w := m.c.Readout400Weight; w >= 1.0 {
+			out = extraOut
+		} else if w > 0 {
+			for i := range 57 {
+				out[i] += w * (extraOut[i] - out[i])
+			}
+		}
 	}
 	histVec := m.hist.step(dt, d, p)
 	if m.Parts.History {
@@ -805,7 +864,7 @@ func (m *SwayModel) read(p float64) [57]float64 {
 		}
 	}
 	nFeat := 21
-	if m.VolumeML != referenceML {
+	if m.HasVelForceTerms() {
 		fBuf[21] = p * math.Abs(p)
 		fBuf[22] = p * p
 		if m.Parts.Velocity {

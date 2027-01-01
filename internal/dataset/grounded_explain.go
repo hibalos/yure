@@ -69,6 +69,8 @@ func evidenceNote(ev physics.EvidenceLevel) string {
 		return "根拠レベルは DOUBTFUL で、元検証データに品質上の懸念が記録されています。"
 	case physics.EvidenceDoubtfulModel:
 		return "根拠レベルは DOUBTFUL FEM + MODEL で、懸念記録のある FEM 条件に対するアブレーション比較です。"
+	case physics.EvidenceInterpolated:
+		return "根拠レベルは INTERPOLATED で、隣接する離散 2 体積の係数から線形補間された推定予測です（FEM 未検証）。"
 	case physics.EvidenceModel:
 		return "根拠レベルは MODEL で、同梱 FEM 比較ペア外の縮約モデル予測です。"
 	default:

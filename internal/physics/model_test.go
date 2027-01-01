@@ -186,9 +186,17 @@ func TestValidateVolume(t *testing.T) {
 	}{
 		{name: "exact_100", in: 100.0, want: 100.0},
 		{name: "exact_743", in: 743.54, want: 743.54},
+		{name: "exact_984", in: 984.55, want: 984.55},
 		{name: "within_tol", in: 400.0 + 1e-7, want: 400.0},
-		{name: "invalid_mid", in: 450.0, wantErr: true},
-		{name: "invalid_over", in: 1200.0, wantErr: true},
+		{name: "within_tol_min", in: 100.0 - 1e-7, want: 100.0},
+		{name: "within_tol_max", in: 984.55 + 1e-7, want: 984.55},
+		{name: "valid_mid", in: 450.0, want: 450.0},
+		{name: "valid_500", in: 500.0, want: 500.0},
+		{name: "invalid_under", in: 99.9, wantErr: true},
+		{name: "invalid_over", in: 985.0, wantErr: true},
+		{name: "invalid_nan", in: math.NaN(), wantErr: true},
+		{name: "invalid_pos_inf", in: math.Inf(1), wantErr: true},
+		{name: "invalid_neg_inf", in: math.Inf(-1), wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -201,6 +209,25 @@ func TestValidateVolume(t *testing.T) {
 				t.Fatalf("ValidateVolume(%g) = %g, want %g", tt.in, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestIsAndValidateDiscreteVolume(t *testing.T) {
+	t.Parallel()
+	if got, ok := IsDiscreteVolume(743.54 + 1e-7); !ok || got != 743.54 {
+		t.Fatalf("IsDiscreteVolume(743.54+1e-7) = (%g, %t), want (743.54, true)", got, ok)
+	}
+	if _, ok := IsDiscreteVolume(500.0); ok {
+		t.Fatal("expected IsDiscreteVolume(500.0) == false")
+	}
+	if _, ok := IsDiscreteVolume(math.NaN()); ok {
+		t.Fatal("expected IsDiscreteVolume(NaN) == false")
+	}
+	if got, err := ValidateDiscreteVolume(400.0); err != nil || got != 400.0 {
+		t.Fatalf("ValidateDiscreteVolume(400.0) = (%g, %v)", got, err)
+	}
+	if _, err := ValidateDiscreteVolume(450.0); err == nil {
+		t.Fatal("expected error from ValidateDiscreteVolume(450.0)")
 	}
 }
 

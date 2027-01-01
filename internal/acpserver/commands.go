@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/acp-go-sdk"
 	"github.com/hibalos/yure/internal/ai"
+	"github.com/hibalos/yure/internal/config"
 	"github.com/hibalos/yure/internal/doctor"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
@@ -464,14 +465,15 @@ func renderFigOutput(cfg simArgs) (toolOutput, error) {
 		_, _, fPtP, hasFEM := act.FEMTipRangeMM()
 		rmse, hasRMSE := act.RMSE19MM()
 		summary := fmt.Sprintf(
-			"**条件**: %s mL / `%s` / `%s` / `%s`  `[%s]`\n- **NatuPy N3 y**: `%+.1f / %+.1f mm` (PtP `%.1f mm`, AI `%+.3f`)",
-			physics.FormatVolume(act.VolumeML), act.Condition, act.Motion, cfg.view.ShortLabel(), act.Evidence,
+			"**条件**: %s mL / `%s` / `%s` / `%s`  `[%s]`%s\n- **NatuPy N3 y**: `%+.1f / %+.1f mm` (PtP `%.1f mm`, AI `%+.3f`)",
+			physics.FormatVolume(act.VolumeML), act.Condition, act.Motion, cfg.view.ShortLabel(), traceEvidenceTag(act), interpRangeSuffix(act),
 			aMax, aMin, aPtP, physics.AsymmetryIndex(aMax, aMin),
 		)
 		raw := map[string]any{
 			keyVolumeML: act.VolumeML, keyCondition: act.Condition, keyMotion: act.Motion,
-			"evidence": act.Evidence, "natupy_ptp_mm": aPtP,
+			"natupy_ptp_mm": aPtP,
 		}
+		attachTraceRawOutput(raw, act)
 		if hasFEM && fPtP > 1e-9 {
 			deltaPct := (aPtP - fPtP) / fPtP * 100.0
 			summary += fmt.Sprintf("\n- **FEM PtP**: `%.1f mm` (vs FEM `%+.1f%%`)", fPtP, deltaPct)
@@ -491,6 +493,55 @@ func renderFigOutput(cfg simArgs) (toolOutput, error) {
 	}
 }
 
+func traceEvidenceTag(tr *physics.Trace) string {
+	if tr == nil {
+		return string(physics.EvidenceModel)
+	}
+	if tr.Evidence == physics.EvidenceInterpolated && tr.IsDoubtful() {
+		return "INTERP/DOUBT"
+	}
+	if tr.Evidence == "" {
+		return string(physics.EvidenceModel)
+	}
+	return string(tr.Evidence)
+}
+
+func interpRangeSuffix(tr *physics.Trace) string {
+	if tr != nil && tr.Interpolated {
+		return fmt.Sprintf(" (%s–%s mL)", physics.FormatVolume(tr.InterpLoML), physics.FormatVolume(tr.InterpHiML))
+	}
+	return ""
+}
+
+func interpBadgeMarkdown(tr *physics.Trace) string {
+	if tr != nil && tr.Interpolated {
+		return fmt.Sprintf("  `[%s]`%s", traceEvidenceTag(tr), interpRangeSuffix(tr))
+	}
+	return ""
+}
+
+func attachInterpRawOutput(raw map[string]any, ev physics.EvidenceLevel, interpolated bool, lo, hi float64) {
+	if ev == "" {
+		ev = physics.EvidenceModel
+	}
+	raw["evidence"] = ev
+	if interpolated {
+		raw["interp_lo_ml"] = lo
+		raw["interp_hi_ml"] = hi
+	}
+}
+
+func attachTraceRawOutput(raw map[string]any, tr *physics.Trace) {
+	if tr == nil {
+		raw["evidence"] = physics.EvidenceModel
+		return
+	}
+	attachInterpRawOutput(raw, tr.Evidence, tr.Interpolated, tr.InterpLoML, tr.InterpHiML)
+	if tr.FEMQuality != "" {
+		raw["fem_quality"] = tr.FEMQuality
+	}
+}
+
 func runFPSSim(cfg simArgs, opts render.FigureOptions) (toolOutput, error) {
 	res, err := physics.SimulateFPSComparison(cfg.volumeML, cfg.condition, cfg.motion, true)
 	if err != nil {
@@ -498,16 +549,18 @@ func runFPSSim(cfg simArgs, opts render.FigureOptions) (toolOutput, error) {
 	}
 	fig := render.FigureFPS(res, opts)
 	summary := fmt.Sprintf(
-		"**FPS 比較**: %s mL / `%s` / `%s`\n- **Native (%.0f fps)**: PtP `%.1f mm`\n- **60 fps**: PtP `%.1f mm` (`%+.1f%%`)\n- **30 fps**: PtP `%.1f mm` (`%+.1f%%`)",
-		physics.FormatVolume(res.VolumeML), res.Condition, res.Motion,
+		"**FPS 比較**: %s mL / `%s` / `%s`%s\n- **Native (%.0f fps)**: PtP `%.1f mm`\n- **60 fps**: PtP `%.1f mm` (`%+.1f%%`)\n- **30 fps**: PtP `%.1f mm` (`%+.1f%%`)",
+		physics.FormatVolume(res.VolumeML), res.Condition, res.Motion, interpBadgeMarkdown(res.Native),
 		res.NativeFPS, res.NativePtPMM, res.FPS60PtPMM, res.Delta60Pct, res.FPS30PtPMM, res.Delta30Pct,
 	)
+	raw := map[string]any{
+		keyVolumeML: res.VolumeML, keyCondition: res.Condition, keyMotion: res.Motion,
+		"native_fps": res.NativeFPS, "delta_60_pct": res.Delta60Pct, "delta_30_pct": res.Delta30Pct,
+	}
+	attachTraceRawOutput(raw, res.Native)
 	return toolOutput{
-		markdown: codeFence("text", fig) + "\n\n" + summary,
-		rawOutput: map[string]any{
-			keyVolumeML: res.VolumeML, keyCondition: res.Condition, keyMotion: res.Motion,
-			"native_fps": res.NativeFPS, "delta_60_pct": res.Delta60Pct, "delta_30_pct": res.Delta30Pct,
-		},
+		markdown:  codeFence("text", fig) + "\n\n" + summary,
+		rawOutput: raw,
 	}, nil
 }
 
@@ -518,18 +571,20 @@ func runPhysBoneSim(cfg simArgs, opts render.FigureOptions) (toolOutput, error) 
 	}
 	fig := render.FigurePhysBone(res, opts)
 	summary := fmt.Sprintf(
-		"**PhysBone 比較**: %s mL / `%s` / `%s`\n- **振幅一致 (PB AMP)**: `k=%.1fx`, PtP 比 `%.0f%%`, lag `%+.0f ms`\n- **位相一致 (PB PHASE)**: `k=%.1fx`, PtP 比 `%.0f%%`, lag `%+.0f ms`",
-		physics.FormatVolume(res.VolumeML), res.Condition, res.Motion,
+		"**PhysBone 比較**: %s mL / `%s` / `%s`%s\n- **振幅一致 (PB AMP)**: `k=%.1fx`, PtP 比 `%.0f%%`, lag `%+.0f ms`\n- **位相一致 (PB PHASE)**: `k=%.1fx`, PtP 比 `%.0f%%`, lag `%+.0f ms`",
+		physics.FormatVolume(res.VolumeML), res.Condition, res.Motion, interpBadgeMarkdown(res.NatuPy),
 		res.AmpKScale, res.AmpPtPRatio*100.0, res.AmpLagMS,
 		res.PhaseKScale, res.PhasePtPRatio*100.0, res.PhaseLagMS,
 	)
+	raw := map[string]any{
+		keyVolumeML: res.VolumeML, keyCondition: res.Condition, keyMotion: res.Motion,
+		"amp_k_scale": res.AmpKScale, "amp_lag_ms": res.AmpLagMS,
+		"phase_k_scale": res.PhaseKScale, "phase_lag_ms": res.PhaseLagMS,
+	}
+	attachTraceRawOutput(raw, res.NatuPy)
 	return toolOutput{
-		markdown: codeFence("text", fig) + "\n\n" + summary,
-		rawOutput: map[string]any{
-			keyVolumeML: res.VolumeML, keyCondition: res.Condition, keyMotion: res.Motion,
-			"amp_k_scale": res.AmpKScale, "amp_lag_ms": res.AmpLagMS,
-			"phase_k_scale": res.PhaseKScale, "phase_lag_ms": res.PhaseLagMS,
-		},
+		markdown:  codeFence("text", fig) + "\n\n" + summary,
+		rawOutput: raw,
 	}, nil
 }
 
@@ -539,18 +594,31 @@ func runGarmentSim(cfg simArgs, opts render.FigureOptions) (toolOutput, error) {
 		return toolOutput{}, err
 	}
 	fig := render.FigureGarment(res, opts)
+	sportsNote := ""
+	if res.Sports.IsDoubtful() {
+		sportsNote = "（NatuPy v0.1.0 未検証/要確認条件）"
+	}
 	summary := fmt.Sprintf(
-		"**着衣比較 (NONE | BRA | SPORTS)**: %s mL / `%s`\n- **NONE**: PtP `%.1f mm`\n- **BRA**: PtP `%.1f mm` (`%+.1f%%`)\n- **SPORTS**: PtP `%.1f mm` (`%+.1f%%`) — `[DOUBTFUL]`（NatuPy v0.1.0 未検証条件）",
-		physics.FormatVolume(res.VolumeML), res.Motion,
+		"**着衣比較 (NONE | BRA | SPORTS)**: %s mL / `%s`%s\n- **NONE**: PtP `%.1f mm`\n- **BRA**: PtP `%.1f mm` (`%+.1f%%`)\n- **SPORTS**: PtP `%.1f mm` (`%+.1f%%`) — `[%s]`%s",
+		physics.FormatVolume(res.VolumeML), res.Motion, interpBadgeMarkdown(res.None),
 		res.NonePtPMM, res.BraPtPMM, res.BraDeltaPct, res.SportsPtPMM, res.SportsDeltaPct,
+		traceEvidenceTag(res.Sports), sportsNote,
 	)
+	raw := map[string]any{
+		keyVolumeML: res.VolumeML, keyMotion: res.Motion,
+		"none_ptp_mm": res.NonePtPMM, "bra_ptp_mm": res.BraPtPMM, "sports_ptp_mm": res.SportsPtPMM,
+		"bra_delta_pct": res.BraDeltaPct, "sports_delta_pct": res.SportsDeltaPct,
+	}
+	attachTraceRawOutput(raw, res.None)
+	if res.Sports != nil {
+		raw["sports_evidence"] = res.Sports.Evidence
+		if res.Sports.FEMQuality != "" {
+			raw["sports_fem_quality"] = res.Sports.FEMQuality
+		}
+	}
 	return toolOutput{
-		markdown: codeFence("text", fig) + "\n\n" + summary,
-		rawOutput: map[string]any{
-			keyVolumeML: res.VolumeML, keyMotion: res.Motion,
-			"none_ptp_mm": res.NonePtPMM, "bra_ptp_mm": res.BraPtPMM, "sports_ptp_mm": res.SportsPtPMM,
-			"bra_delta_pct": res.BraDeltaPct, "sports_delta_pct": res.SportsDeltaPct,
-		},
+		markdown:  codeFence("text", fig) + "\n\n" + summary,
+		rawOutput: raw,
 	}, nil
 }
 
@@ -757,9 +825,10 @@ func parseMustOrZero(s string) float64 {
 }
 
 func (s *Server) handleFoldCommand(ctx context.Context, sess *sessionState, args []string) error {
+	vol, cond, _, _ := s.snapshotDefaults(sess)
 	cfg, err := parseFoldArgs(args, foldArgs{
-		volumeML:  400.0,
-		condition: physics.CondNone,
+		volumeML:  vol,
+		condition: cond,
 		axis:      "y",
 		freqHz:    2.7,
 		ampMS2:    20.0,
@@ -779,18 +848,24 @@ func (s *Server) handleFoldCommand(ctx context.Context, sess *sessionState, args
 			return toolOutput{}, err
 		}
 		fig := render.Fold(res, defaultFoldW, defaultFoldH, false)
+		ev := res.Evidence
+		if ev == "" {
+			ev = physics.EvidenceModel
+		}
 		summary := fmt.Sprintf(
-			"**半周期反転解析**: %s mL / `%s` / axis=`%s` / `%.2f Hz` / `%.1f m/s²` `[MODEL]`\n- **NatuPy**: 上死点 `%+.2f mm` / 下死点 `%+.2f mm` / AI `%+.3f`（平均差 `%.2f mm`）\n- **Linear Twin**: 上死点 `%+.2f mm` / 下死点 `%+.2f mm` / AI `%+.3f`",
-			physics.FormatVolume(res.VolumeML), res.Condition, res.Axis, res.FreqHz, res.AmpMS2,
+			"**半周期反転解析**: %s mL / `%s` / axis=`%s` / `%.2f Hz` / `%.1f m/s²` `[%s]`\n- **NatuPy**: 上死点 `%+.2f mm` / 下死点 `%+.2f mm` / AI `%+.3f`（平均差 `%.2f mm`）\n- **Linear Twin**: 上死点 `%+.2f mm` / 下死点 `%+.2f mm` / AI `%+.3f`",
+			physics.FormatVolume(res.VolumeML), res.Condition, res.Axis, res.FreqHz, res.AmpMS2, ev,
 			res.MaxUpMM, -res.MaxDownMM, res.AI, res.MeanGapMM,
 			res.LinearUpMM, -res.LinearDown, res.LinearAI,
 		)
+		raw := map[string]any{
+			keyVolumeML: res.VolumeML, keyCondition: res.Condition, keyAxis: res.Axis,
+			"ai": res.AI, "linear_ai": res.LinearAI, "mean_gap_mm": res.MeanGapMM,
+		}
+		attachInterpRawOutput(raw, ev, res.Interpolated, res.InterpLoML, res.InterpHiML)
 		return toolOutput{
-			markdown: codeFence("text", fig) + "\n\n" + summary,
-			rawOutput: map[string]any{
-				keyVolumeML: res.VolumeML, keyCondition: res.Condition, keyAxis: res.Axis,
-				"ai": res.AI, "linear_ai": res.LinearAI, "mean_gap_mm": res.MeanGapMM,
-			},
+			markdown:  codeFence("text", fig) + "\n\n" + summary,
+			rawOutput: raw,
 		}, nil
 	})
 }
@@ -959,10 +1034,10 @@ func defaultSweepFreqs() []float64 {
 }
 
 func (s *Server) handleSweepCommand(ctx context.Context, sess *sessionState, args []string) error {
-	vol, _, _, _ := s.snapshotDefaults(sess)
+	vol, cond, _, _ := s.snapshotDefaults(sess)
 	cfg, err := parseSweepArgs(args, sweepArgs{
 		volumeML:  vol,
-		condition: physics.CondNone,
+		condition: cond,
 		axis:      "y",
 		axes:      []string{"x", "y", "z"},
 		freqs:     defaultSweepFreqs(),
@@ -984,18 +1059,24 @@ func (s *Server) handleSweepCommand(ctx context.Context, sess *sessionState, arg
 				return toolOutput{}, err
 			}
 			fig := render.SweepDiff(sd, false)
+			ev := sd.Evidence
+			if ev == "" {
+				ev = physics.EvidenceModel
+			}
 			var b strings.Builder
-			fmt.Fprintf(&b, "**軸別抑制率スイープ**: %s mL / `%s` vs `%s` `[MODEL]`",
-				physics.FormatVolume(sd.VolumeML), sd.CompareCond, sd.BaseCond)
+			fmt.Fprintf(&b, "**軸別抑制率スイープ**: %s mL / `%s` vs `%s` `[%s]`",
+				physics.FormatVolume(sd.VolumeML), sd.CompareCond, sd.BaseCond, ev)
 			for _, ax := range sd.Axes {
 				fmt.Fprintf(&b, "\n- **AXIS %s**: min `%+.1f%%`, mean `%+.1f%%`, max `%+.1f%%`",
 					strings.ToUpper(ax.Axis), ax.MinDeltaPct, ax.MeanDeltaPct, ax.MaxDeltaPct)
 			}
+			raw := map[string]any{
+				keyVolumeML: sd.VolumeML, "base_condition": sd.BaseCond, "compare_condition": sd.CompareCond,
+			}
+			attachInterpRawOutput(raw, ev, sd.Interpolated, sd.InterpLoML, sd.InterpHiML)
 			return toolOutput{
-				markdown: codeFence("text", fig) + "\n\n" + b.String(),
-				rawOutput: map[string]any{
-					keyVolumeML: sd.VolumeML, "base_condition": sd.BaseCond, "compare_condition": sd.CompareCond,
-				},
+				markdown:  codeFence("text", fig) + "\n\n" + b.String(),
+				rawOutput: raw,
 			}, nil
 		})
 	}
@@ -1013,17 +1094,23 @@ func (s *Server) handleSweepCommand(ctx context.Context, sess *sessionState, arg
 		fig := render.Sweep(sm, false)
 		topIdx := len(sm.Amps) - 1
 		peak := sm.Grid[topIdx][sm.RidgeIdx[topIdx]]
+		ev := sm.Evidence
+		if ev == "" {
+			ev = physics.EvidenceModel
+		}
 		summary := fmt.Sprintf(
-			"**非線形共振マップ**: %s mL / `%s` / axis=`%s` `[MODEL]`\n- 最大加振（`%.1f m/s²`）のピーク: `%.2f Hz`（`%.0f BPM`）, gain `%.1f`, AI `%+.2f`",
-			physics.FormatVolume(sm.VolumeML), sm.Condition, sm.Axis,
+			"**非線形共振マップ**: %s mL / `%s` / axis=`%s` `[%s]`\n- 最大加振（`%.1f m/s²`）のピーク: `%.2f Hz`（`%.0f BPM`）, gain `%.1f`, AI `%+.2f`",
+			physics.FormatVolume(sm.VolumeML), sm.Condition, sm.Axis, ev,
 			sm.Amps[topIdx], peak.FreqHz, physics.HzToBPM(peak.FreqHz), peak.Gain, peak.AI,
 		)
+		raw := map[string]any{
+			keyVolumeML: sm.VolumeML, keyCondition: sm.Condition, keyAxis: sm.Axis,
+			"peak_freq_hz": peak.FreqHz, "peak_gain": peak.Gain,
+		}
+		attachInterpRawOutput(raw, ev, sm.Interpolated, sm.InterpLoML, sm.InterpHiML)
 		return toolOutput{
-			markdown: codeFence("text", fig) + "\n\n" + summary,
-			rawOutput: map[string]any{
-				keyVolumeML: sm.VolumeML, keyCondition: sm.Condition, keyAxis: sm.Axis,
-				"peak_freq_hz": peak.FreqHz, "peak_gain": peak.Gain,
-			},
+			markdown:  codeFence("text", fig) + "\n\n" + summary,
+			rawOutput: raw,
 		}, nil
 	})
 }
@@ -1090,7 +1177,8 @@ func (s *Server) handleModelCommand(ctx context.Context, sess *sessionState) err
 			serverLine = "`" + sp + "`"
 		}
 		baseURL, note, ready := s.currentLLMInfo()
-		connLine := cmp.Or(baseURL, "(not connected)")
+		safeURL := config.SanitizeURL(baseURL)
+		connLine := cmp.Or(safeURL, "(not connected)")
 		if note != "" {
 			connLine += " — " + note
 		}
@@ -1101,7 +1189,7 @@ func (s *Server) handleModelCommand(ctx context.Context, sess *sessionState) err
 		return toolOutput{
 			markdown: md,
 			rawOutput: map[string]any{
-				"cache_dir": cacheDir, "llm_url": baseURL, "llm_ready": ready,
+				"cache_dir": cacheDir, "llm_url": safeURL, "llm_ready": ready,
 			},
 		}, nil
 	})

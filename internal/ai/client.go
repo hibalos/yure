@@ -11,12 +11,14 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/hibalos/yure/internal/config"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
 	"golang.org/x/text/unicode/norm"
@@ -32,6 +34,11 @@ const (
 	keyCondition          = "condition"
 	keyMotion             = "motion"
 	keyEvidence           = "evidence"
+	keyFEMQuality         = "fem_quality"
+	keyInterpLoML         = "interp_lo_ml"
+	keyInterpHiML         = "interp_hi_ml"
+	langEN                = "en"
+	langJA                = "ja"
 	roleSystem            = "system"
 	roleUser              = "user"
 	healthPath            = "/health"
@@ -75,7 +82,7 @@ const PlannerSystemPrompt = "yure の実験プランナーとして文法に従�
 
 // AskExplainSystemPrompt is the system prompt used for grounded yure ask explanations.
 const AskExplainSystemPrompt = "あなたは yure の生体力学・OpenOPPAI専門助手です。" +
-	"GROUNDED METRICS の数値と EVIDENCE (FEM/MODEL/DOUBTFUL) に忠実に、日本語で3〜5文で簡潔に解説してください。" +
+	"GROUNDED METRICS の数値と EVIDENCE (FEM/MODEL/DOUBTFUL/INTERPOLATED) に忠実に、日本語で3〜5文で簡潔に解説してください。" +
 	"FEM結果と人体実測は混同しないでください。"
 
 // EncyclopediaSystemPrompt is the system prompt used for card-grounded living-encyclopedia answers.
@@ -157,6 +164,15 @@ func NewClient(baseURL string) *Client {
 	}
 }
 
+func sanitizeNetErr(err error) string {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		safe := *ue
+		safe.URL = config.SanitizeURL(ue.URL)
+		return safe.Error()
+	}
+	return err.Error()
+}
+
 func (c *Client) healthStatus(ctx context.Context) (online bool, reason string) {
 	hc := c.HealthHTTP
 	if hc == nil {
@@ -164,11 +180,11 @@ func (c *Client) healthStatus(ctx context.Context) (online bool, reason string) 
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+healthPath, nil)
 	if err != nil {
-		return false, fmt.Sprintf("health request failed: %v", err)
+		return false, "health request failed: " + sanitizeNetErr(err)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return false, fmt.Sprintf("llama-server offline: %v", err)
+		return false, "llama-server offline: " + sanitizeNetErr(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
@@ -255,7 +271,7 @@ func (c *Client) complete(ctx context.Context, messages []chatMsg, opts complete
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return "", err
+		return "", errors.New(sanitizeNetErr(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
@@ -332,7 +348,7 @@ func hasDisallowedUnitSuffix(afterRaw, afterTrim string) bool {
 			return true
 		}
 	}
-	for _, bad := range []string{"%", "hz", "fps", "mm", "cm", "m/s", "ms", "deg", "rad", "年", "秒", "回", "倍"} {
+	for _, bad := range []string{"%", "hz", "fps", "bpm", "percent", "frame", "frames", "step", "steps", "mm", "cm", "m/s", "ms", "deg", "rad", "年", "秒", "回", "倍"} {
 		if strings.HasPrefix(afterTrim, bad) {
 			return true
 		}
@@ -340,53 +356,147 @@ func hasDisallowedUnitSuffix(afterRaw, afterTrim string) bool {
 	return false
 }
 
-func snapDiscreteVolume(v float64) (float64, bool) {
-	bestVol := 0.0
-	bestDiff := 1.0 + 1e-9
-	matched := false
-	for _, allowed := range physics.VolumesML {
-		diff := math.Abs(v - allowed)
-		if diff <= 1.0 && diff < bestDiff {
-			bestDiff = diff
-			bestVol = allowed
-			matched = true
+var discreteIntShorthand = map[string]float64{
+	"534": 534.21,
+	"635": 635.07,
+	"743": 743.54,
+	"744": 743.54,
+	"860": 859.93,
+	"985": 984.55,
+}
+
+func snapDiscreteVolume(rawTok string, v float64) (float64, bool) {
+	if canonical, ok := physics.IsDiscreteVolume(v); ok {
+		return canonical, true
+	}
+	if !strings.Contains(rawTok, ".") {
+		if snapped, ok := discreteIntShorthand[rawTok]; ok {
+			return snapped, true
 		}
 	}
-	return bestVol, matched
+	return 0, false
+}
+
+func endsWithASCIIWord(s, word string) bool {
+	if !strings.HasSuffix(s, word) {
+		return false
+	}
+	idx := len(s) - len(word)
+	if idx == 0 {
+		return true
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:idx])
+	return !isASCIIIdentChar(r)
+}
+
+func hasVolumeContextCue(before string) bool {
+	s := strings.TrimRight(before, " \t=:：をはがにの→/")
+	for _, prep := range []string{"to", "is", "at", "of"} {
+		if endsWithASCIIWord(s, prep) {
+			s = strings.TrimRight(s[:len(s)-len(prep)], " \t=:：")
+			break
+		}
+	}
+	return strings.HasSuffix(s, "体積") || endsWithASCIIWord(s, "volume") || endsWithASCIIWord(s, "vol")
+}
+
+func hasNoChangeNegation(query string) bool {
+	q := strings.ToLower(norm.NFC.String(query))
+	return containsAny(q,
+		"変更しないで", "変えないで", "変えずに", "変更せず",
+		"don't change", "dont change", "do not change", "without changing",
+	)
+}
+
+type extractedVolume struct {
+	vol      float64
+	explicit bool
+}
+
+func hasInvalidVolPrefix(before string) bool {
+	if before == "" {
+		return false
+	}
+	prev, _ := utf8.DecodeLastRuneInString(before)
+	return prev == '.' || prev == '-' || prev == '−' || isASCIIAlpha(prev)
+}
+
+func parseVolumeCandidate(q string, start, end int) (extractedVolume, bool) {
+	if hasInvalidVolPrefix(q[:start]) {
+		return extractedVolume{}, false
+	}
+	rawTok := q[start:end]
+	var v float64
+	if _, err := fmt.Sscanf(rawTok, "%f", &v); err != nil {
+		return extractedVolume{}, false
+	}
+	afterRaw := q[end:]
+	afterTrim := strings.TrimSpace(afterRaw)
+	hasUnit := hasVolumeUnitPrefix(afterTrim)
+	explicit := hasUnit || hasVolumeContextCue(q[:start])
+	badSuffix := hasDisallowedUnitSuffix(afterRaw, afterTrim)
+
+	if vol, ok := snapDiscreteVolume(rawTok, v); ok {
+		if explicit {
+			return extractedVolume{vol: vol, explicit: true}, true
+		}
+		if !badSuffix {
+			return extractedVolume{vol: vol, explicit: false}, true
+		}
+		return extractedVolume{}, false
+	}
+	if explicit && v >= physics.MinVolumeML && v <= physics.MaxVolumeML && (hasUnit || !badSuffix) {
+		return extractedVolume{vol: v, explicit: true}, true
+	}
+	return extractedVolume{}, false
+}
+
+func extractVolumeCandidates(q string) []extractedVolume {
+	matches := volNumRe.FindAllStringIndex(q, -1)
+	var out []extractedVolume
+	for _, loc := range matches {
+		if cand, ok := parseVolumeCandidate(q, loc[0], loc[1]); ok {
+			out = append(out, cand)
+		}
+	}
+	return out
 }
 
 func extractVolumeML(q string) (float64, bool) {
-	matches := volNumRe.FindAllStringIndex(q, -1)
-	bareCandidate := 0.0
-	hasBare := false
-
-	for _, loc := range matches {
-		start, end := loc[0], loc[1]
-		if start > 0 {
-			prev, _ := utf8.DecodeLastRuneInString(q[:start])
-			if prev == '.' || isASCIIAlpha(prev) {
-				continue
-			}
-		}
-		var v float64
-		if _, err := fmt.Sscanf(q[start:end], "%f", &v); err != nil {
-			continue
-		}
-		vol, ok := snapDiscreteVolume(v)
-		if !ok {
-			continue
-		}
-		afterRaw := q[end:]
-		afterTrim := strings.TrimSpace(afterRaw)
-		if hasVolumeUnitPrefix(afterTrim) {
-			return vol, true
-		}
-		if !hasBare && !hasDisallowedUnitSuffix(afterRaw, afterTrim) {
-			bareCandidate = vol
-			hasBare = true
+	cands := extractVolumeCandidates(q)
+	for _, c := range cands {
+		if c.explicit {
+			return c.vol, true
 		}
 	}
-	return bareCandidate, hasBare
+	if len(cands) > 0 {
+		return cands[0].vol, true
+	}
+	return 0, false
+}
+
+func extractSingleInterpolatedVolumeML(query string) (float64, bool) {
+	cands := extractVolumeCandidates(strings.ToLower(norm.NFC.String(query)))
+	var distinct []float64
+	for _, c := range cands {
+		dup := false
+		for _, prev := range distinct {
+			if math.Abs(prev-c.vol) < 1e-6 {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			distinct = append(distinct, c.vol)
+		}
+	}
+	if len(distinct) != 1 {
+		return 0, false
+	}
+	if _, disc := physics.IsDiscreteVolume(distinct[0]); disc {
+		return 0, false
+	}
+	return distinct[0], true
 }
 
 func hasExplicitExperimentCue(q string) bool {
@@ -527,6 +637,11 @@ func (c *Client) resolvePlan(ctx context.Context, query string, online bool, hea
 	if err := plan.Validate(); err != nil {
 		return planResolution{plan: FallbackPlan(query), fallbackReason: fmt.Sprintf("invalid planner output: %v", err)}
 	}
+	if plan.Action != actionExplain && !hasNoChangeNegation(query) {
+		if vol, ok := extractSingleInterpolatedVolumeML(query); ok {
+			plan.VolumeML = vol
+		}
+	}
 	plan.Condition, _ = physics.NormalizeCondition(plan.Condition)
 	plan.Axis, _ = physics.ValidateAxis(plan.Axis)
 	return planResolution{plan: plan, fromLLM: true}
@@ -544,27 +659,68 @@ func DefaultSweepAmps() []float64 {
 
 // BuildFoldMetricsJSON encodes the GROUNDED METRICS JSON for a fold experiment.
 func BuildFoldMetricsJSON(res *physics.FoldResult) (string, error) {
-	b, err := json.Marshal(map[string]any{
-		keyMode: actionFold, keyEvidence: physics.EvidenceModel, keyVolumeML: res.VolumeML, keyCondition: res.Condition,
+	ev := res.Evidence
+	if ev == "" {
+		ev = physics.EvidenceModel
+	}
+	m := map[string]any{
+		keyMode: actionFold, keyEvidence: ev, keyVolumeML: res.VolumeML, keyCondition: res.Condition,
 		"axis": res.Axis, "freq_hz": res.FreqHz, "amp_ms2": res.AmpMS2,
 		"natupy_upper_mm": res.MaxUpMM, "natupy_lower_mm": -res.MaxDownMM, "natupy_ai": res.AI,
 		"linear_upper_mm": res.LinearUpMM, "linear_lower_mm": -res.LinearDown, "linear_ai": res.LinearAI,
-	})
+	}
+	if res.Interpolated {
+		m[keyInterpLoML] = res.InterpLoML
+		m[keyInterpHiML] = res.InterpHiML
+	}
+	b, err := json.Marshal(m)
 	return string(b), err
 }
 
 // BuildSweepMetricsJSON encodes the GROUNDED METRICS JSON for a sweep resonance map.
 func BuildSweepMetricsJSON(sm *physics.SweepMap) (string, error) {
+	ev := sm.Evidence
+	if ev == "" {
+		ev = physics.EvidenceModel
+	}
 	peaks := make([]map[string]any, len(sm.Amps))
 	for i, a := range sm.Amps {
 		cell := sm.Grid[i][sm.RidgeIdx[i]]
 		peaks[i] = map[string]any{"amp_ms2": a, "peak_freq_hz": cell.FreqHz, "gain": cell.Gain, "ai": cell.AI}
 	}
-	b, err := json.Marshal(map[string]any{
-		keyMode: actionSweep, keyEvidence: physics.EvidenceModel, keyVolumeML: sm.VolumeML, keyCondition: sm.Condition,
+	m := map[string]any{
+		keyMode: actionSweep, keyEvidence: ev, keyVolumeML: sm.VolumeML, keyCondition: sm.Condition,
 		"axis": sm.Axis, "peaks": peaks,
-	})
+	}
+	if sm.Interpolated {
+		m[keyInterpLoML] = sm.InterpLoML
+		m[keyInterpHiML] = sm.InterpHiML
+	}
+	b, err := json.Marshal(m)
 	return string(b), err
+}
+
+func attachTraceEvidence(m map[string]any, tr *physics.Trace) {
+	if tr == nil {
+		m[keyEvidence] = physics.EvidenceModel
+		return
+	}
+	ev := tr.Evidence
+	if ev == "" {
+		ev = physics.EvidenceModel
+	}
+	m[keyEvidence] = ev
+	if tr.FEMQuality != "" {
+		m[keyFEMQuality] = tr.FEMQuality
+	}
+	if tr.Interpolated {
+		lo, hi := tr.InterpLoML, tr.InterpHiML
+		if lo == 0 && hi == 0 {
+			lo, hi, _ = physics.InterpolationBounds(tr.VolumeML)
+		}
+		m[keyInterpLoML] = lo
+		m[keyInterpHiML] = hi
+	}
 }
 
 // BuildFigMetricsJSON encodes the GROUNDED METRICS JSON for an active vs linear-twin simulation pair.
@@ -580,11 +736,12 @@ func BuildFigMetricsJSON(act, tw *physics.Trace) (string, error) {
 		strapNames[i] = fmt.Sprintf("S%02d", idx+1)
 	}
 	m := map[string]any{
-		keyMode: actionFig, keyEvidence: act.Evidence, keyVolumeML: act.VolumeML, keyCondition: act.Condition, keyMotion: act.Motion,
+		keyMode: actionFig, keyVolumeML: act.VolumeML, keyCondition: act.Condition, keyMotion: act.Motion,
 		"natupy_n3_y_mm": [2]float64{aMax, aMin}, "natupy_ai": physics.AsymmetryIndex(aMax, aMin),
 		"linear_n3_y_mm": [2]float64{tMax, tMin}, "linear_ai": physics.AsymmetryIndex(tMax, tMin),
 		"top_straps": strapNames,
 	}
+	attachTraceEvidence(m, act)
 	if hasFEM {
 		m["natupy_rmse_mm"] = aRMSE
 		m["linear_rmse_mm"] = tRMSE
@@ -593,9 +750,6 @@ func BuildFigMetricsJSON(act, tw *physics.Trace) (string, error) {
 		m["fem_ptp_mm"] = round3(fPtP)
 		m["natupy_ptp_mm"] = round3(aPtP)
 		m["delta_ptp_pct"] = round2((aPtP - fPtP) / fPtP * 100.0)
-	}
-	if act.FEMQuality != "" {
-		m["fem_quality"] = act.FEMQuality
 	}
 	if act.ValidationRole != "" {
 		m["validation_role"] = act.ValidationRole
@@ -610,21 +764,25 @@ func marshalJSONMap(m map[string]any) (string, error) {
 }
 
 func buildFPSMetrics(res *physics.FPSComparisonResult) map[string]any {
-	return map[string]any{
+	m := map[string]any{
 		keyMode: "fig_fps", keyVolumeML: res.VolumeML, keyCondition: res.Condition, keyMotion: res.Motion,
 		"native_fps": round2(res.NativeFPS), "native_ptp_mm": round2(res.NativePtPMM),
 		"fps60_ptp_mm": round2(res.FPS60PtPMM), "fps60_delta_pct": round2(res.Delta60Pct),
 		"fps30_ptp_mm": round2(res.FPS30PtPMM), "fps30_delta_pct": round2(res.Delta30Pct),
 	}
+	attachTraceEvidence(m, res.Native)
+	return m
 }
 
 func buildPhysBoneMetrics(res *physics.PhysBoneComparisonResult) map[string]any {
-	return map[string]any{
+	m := map[string]any{
 		keyMode: "fig_physbone", keyVolumeML: res.VolumeML, keyCondition: res.Condition, keyMotion: res.Motion,
 		"amp_k_scale": round2(res.AmpKScale), "amp_lag_ms": round2(res.AmpLagMS),
 		"amp_ptp_ratio": round3(res.AmpPtPRatio), "phase_k_scale": round2(res.PhaseKScale),
 		"phase_lag_ms": round2(res.PhaseLagMS), "phase_ptp_ratio": round3(res.PhasePtPRatio),
 	}
+	attachTraceEvidence(m, res.NatuPy)
+	return m
 }
 
 func executeFigLens(plan ExperimentPlan, opts render.FigureOptions) (visual, metricsJSON string, err error) {
@@ -635,12 +793,20 @@ func executeFigLens(plan ExperimentPlan, opts render.FigureOptions) (visual, met
 		if err != nil {
 			return "", "", err
 		}
-		mj, err := marshalJSONMap(map[string]any{
+		gm := map[string]any{
 			keyMode: "fig_garment", keyVolumeML: res.VolumeML, keyMotion: res.Motion,
 			"none_ptp_mm": round2(res.NonePtPMM), "bra_ptp_mm": round2(res.BraPtPMM),
 			"sports_ptp_mm": round2(res.SportsPtPMM), "bra_delta_pct": round2(res.BraDeltaPct),
 			"sports_delta_pct": round2(res.SportsDeltaPct),
-		})
+		}
+		attachTraceEvidence(gm, res.None)
+		if res.Sports != nil {
+			gm["sports_evidence"] = res.Sports.Evidence
+			if res.Sports.FEMQuality != "" {
+				gm["sports_fem_quality"] = res.Sports.FEMQuality
+			}
+		}
+		mj, err := marshalJSONMap(gm)
 		return render.FigureGarment(res, opts), mj, err
 	case render.LensFPS:
 		res, err := physics.SimulateFPSComparison(plan.VolumeML, plan.Condition, motion, true)
@@ -747,7 +913,7 @@ func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON st
 	}
 
 	if !online {
-		out.WriteString("─── LOCAL RAG CONTEXT (llama-server offline at " + c.BaseURL + ") ──────────\n")
+		out.WriteString("─── LOCAL RAG CONTEXT (llama-server offline at " + config.SanitizeURL(c.BaseURL) + ") ──────────\n")
 		if len(chunks) == 0 {
 			out.WriteString("• (no matching knowledge chunks)\n")
 		} else {

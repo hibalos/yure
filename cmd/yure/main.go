@@ -21,6 +21,7 @@ import (
 
 	"github.com/hibalos/yure/internal/acpserver"
 	"github.com/hibalos/yure/internal/ai"
+	"github.com/hibalos/yure/internal/config"
 	"github.com/hibalos/yure/internal/dataset"
 	"github.com/hibalos/yure/internal/doctor"
 	"github.com/hibalos/yure/internal/physics"
@@ -39,20 +40,22 @@ func usage(w io.Writer) {
 
 	Usage:
   yure fig    --adult [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--lens ablation|garment|fps|physbone]
-  yure lab     [--adult] [--yes] [--no-splash] [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm]
-  yure fold    --adult [--volume 400] [--condition none] [--axis y] [--freq 2.7] [--amp 20]
+  yure lab     [--adult] [--yes] [--no-splash] [--lang auto|ja|en] [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm]
+  yure fold    --adult [--volume 743.54] [--condition none] [--axis y] [--freq 2.7] [--amp 20]
   yure sweep   --adult [--volume 743.54] [--condition none] [--axis y] [--compare bra|sports|bikini] [--axes x,y,z] [--freqs 1:5.5:0.25] [--amps 1,5,10,20]
   yure doctor  <motion.csv>
   yure ask     --adult [--lens ablation|garment|fps|physbone] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm] "<question>"
   yure model   status|path|pull [--url <url>] [--out <path>] [--model <path>]
+  yure config  show|path|set <key> <value>
   yure dataset --adult [-o train/data] [--seed 42]
   yure acp     [--adult] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm]
 
 Notes:
-  • Volumes (mL, one side, discrete 9 values): 100, 200, 300, 400, 534.21, 635.07, 743.54, 859.93, 984.55
+  • Volumes (mL, one side): 100.0–984.55 (discrete FEM-anchored: 100, 200, 300, 400, 534.21, 635.07, 743.54, 859.93, 984.55; intermediate values are [INTERPOLATED])
   • Conditions: none, bra, bikini, sports (sports is UNVERIFIED in NatuPy v0.1.0)
   • Views: profile (default, side cross-section Z-Y), mesh (front 19-pt lattice X-Y), orbit (N3 trace/phase)
   • Lenses: ablation (default), garment (NONE|BRA|SPORTS), fps (Native|60|30), physbone (Amp vs Phase)
+  • Language: --lang auto|ja|en > YURE_LANG > ~/.config/yure/config.toml > OS locale (LC_ALL/LC_MESSAGES/LANG)
   • --adult confirms adult-body scope (matching upstream NatuPy). In interactive TTY sessions, one-shot commands prompt if omitted.
   • yure lab starts with an 18+ age gate and NatuPy impulse splash; use --adult --yes to skip the gate or --no-splash to skip the animation.
 `)
@@ -62,9 +65,14 @@ func main() {
 	os.Exit(mainCode())
 }
 
-const adultConfirmPrompt = "yure simulates adult soft-tissue biomechanics (NatuPy adult=True; model estimate, not direct human measurement).\n" +
-	"yure は成人の軟組織モデル（NatuPy adult=True・モデル推定、人体実測ではない）を使用します。\n" +
-	"Are you 18 or older? / あなたは 18 歳以上ですか？ [y/N]: "
+const (
+	flagHelp = "--help"
+	cmdHelp  = "help"
+
+	adultConfirmPrompt = "yure simulates adult soft-tissue biomechanics (NatuPy adult=True; model estimate, not direct human measurement).\n" +
+		"yure は成人の軟組織モデル（NatuPy adult=True・モデル推定、人体実測ではない）を使用します。\n" +
+		"Are you 18 or older? / あなたは 18 歳以上ですか？ [y/N]: "
+)
 
 type cliIO struct {
 	in       io.Reader
@@ -72,6 +80,7 @@ type cliIO struct {
 	err      io.Writer
 	isTTY    bool
 	useColor bool
+	langFlag string
 }
 
 func isTerminalFile(f *os.File) bool {
@@ -138,19 +147,95 @@ func run(ctx context.Context, argv []string, stdout, stderr io.Writer, useColor 
 	})
 }
 
+func extractGlobalLang(argv []string) (lang string, rest []string, err error) {
+	i := 0
+	for i < len(argv) {
+		arg := argv[i]
+		if arg == "--lang" || arg == "-lang" {
+			if i+1 >= len(argv) {
+				return "", nil, errors.New("missing value for --lang (expected auto|ja|en)")
+			}
+			v, vErr := config.ValidateLangSetting(argv[i+1])
+			if vErr != nil {
+				return "", nil, vErr
+			}
+			lang = v
+			i += 2
+			continue
+		}
+		if raw, ok := strings.CutPrefix(arg, "--lang="); ok {
+			v, vErr := config.ValidateLangSetting(raw)
+			if vErr != nil {
+				return "", nil, vErr
+			}
+			lang = v
+			i++
+			continue
+		}
+		if raw, ok := strings.CutPrefix(arg, "-lang="); ok {
+			v, vErr := config.ValidateLangSetting(raw)
+			if vErr != nil {
+				return "", nil, vErr
+			}
+			lang = v
+			i++
+			continue
+		}
+		break
+	}
+	return lang, argv[i:], nil
+}
+
+func loadRuntimeConfig() (config.Config, string, error) {
+	path, err := config.DefaultPath()
+	if err != nil {
+		return config.Default(), "", err
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return config.Default(), path, err
+	}
+	return cfg, path, nil
+}
+
+func visitedMap(fs *flag.FlagSet) map[string]bool {
+	seen := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		seen[f.Name] = true
+	})
+	return seen
+}
+
+func resolveEffectiveLang(subFlag, globalFlag string) (string, error) {
+	if strings.TrimSpace(subFlag) != "" {
+		return config.ValidateLangSetting(subFlag)
+	}
+	return globalFlag, nil
+}
+
 func runWithIO(ctx context.Context, argv []string, ioCfg cliIO) error {
-	if len(argv) < 1 {
+	langFlag, rest, err := extractGlobalLang(argv)
+	if err != nil {
+		return err
+	}
+	if langFlag != "" {
+		ioCfg.langFlag = langFlag
+	}
+	if len(rest) < 1 {
 		usage(ioCfg.out)
 		return errors.New("missing subcommand")
 	}
-	cmd := argv[0]
-	args := argv[1:]
+	cmd := rest[0]
+	args := rest[1:]
+	return dispatchCommand(ctx, cmd, args, ioCfg)
+}
 
+func dispatchCommand(ctx context.Context, cmd string, args []string, ioCfg cliIO) error {
 	switch cmd {
 	case "fig":
 		return runFig(args, ioCfg)
 	case "lab":
-		return runLab(ctx, args, ioCfg.err)
+		return runLab(ctx, args, ioCfg)
 	case "fold":
 		return runFold(args, ioCfg)
 	case "sweep":
@@ -161,11 +246,13 @@ func runWithIO(ctx context.Context, argv []string, ioCfg cliIO) error {
 		return runAsk(ctx, args, ioCfg)
 	case "model":
 		return runModel(ctx, args, ioCfg.out, ioCfg.err)
+	case "config":
+		return runConfig(args, ioCfg)
 	case "dataset":
 		return runDataset(args, ioCfg)
 	case "acp":
 		return runACP(ctx, args, ioCfg)
-	case "-h", "--help", "help":
+	case "-h", flagHelp, cmdHelp:
 		usage(ioCfg.out)
 		return nil
 	default:
@@ -187,12 +274,28 @@ func visitedFlags(fs *flag.FlagSet) (viewSet, planeSet bool) {
 	return viewSet, planeSet
 }
 
+func resolveFlagEnvConfig(flagVal string, flagSet bool, envKey, cfgVal string) string {
+	if flagSet {
+		return strings.TrimSpace(flagVal)
+	}
+	if envVal := strings.TrimSpace(os.Getenv(envKey)); envVal != "" {
+		return envVal
+	}
+	return strings.TrimSpace(cfgVal)
+}
+
+func isHelpArg(s string) bool {
+	return s == "-h" || s == flagHelp || s == cmdHelp
+}
+
 func runFig(args []string, ioCfg cliIO) error {
+	defCfg := config.Default()
 	fs := flag.NewFlagSet("fig", flag.ContinueOnError)
 	fs.SetOutput(ioCfg.err)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
-	vol := fs.Float64("volume", 743.54, "volume in mL")
-	cond := fs.String("condition", physics.CondNone, "support condition (none|bra|bikini|sports)")
+	langFlag := fs.String("lang", "", "UI language (auto|ja|en)")
+	vol := fs.Float64("volume", defCfg.DefaultVolume, "volume in mL (100.0–984.55)")
+	cond := fs.String("condition", defCfg.DefaultCondition, "support condition (none|bra|bikini|sports)")
 	motionFlag := fs.String("motion", string(physics.MotionRunFitted), "motion preset (run_fitted|run_unseen|dance|sine_y)")
 	viewFlag := fs.String("view", string(render.ViewProfile), "view mode (profile|mesh|orbit)")
 	planeFlag := fs.String("plane", "", "projection plane (side|front|phase)")
@@ -201,6 +304,20 @@ func runFig(args []string, ioCfg cliIO) error {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
+		return err
+	}
+	cfg, _, err := loadRuntimeConfig()
+	if err != nil {
+		return err
+	}
+	seen := visitedMap(fs)
+	if !seen["volume"] {
+		*vol = cfg.DefaultVolume
+	}
+	if !seen["condition"] {
+		*cond = cfg.DefaultCondition
+	}
+	if _, err := resolveEffectiveLang(*langFlag, ioCfg.langFlag); err != nil {
 		return err
 	}
 
@@ -280,31 +397,53 @@ func renderFigLens(vol float64, cond string, motion physics.MotionPreset, adult 
 	}
 }
 
-func runLab(ctx context.Context, args []string, stderr io.Writer) error {
+func runLab(ctx context.Context, args []string, ioCfg cliIO) error {
+	defCfg := config.Default()
 	fs := flag.NewFlagSet("lab", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(ioCfg.err)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
 	yes := fs.Bool("yes", false, "skip TUI age confirmation gate (requires --adult)")
 	noSplash := fs.Bool("no-splash", false, "skip physics-driven startup splash animation")
-	vol := fs.Float64("volume", 743.54, "volume in mL")
-	cond := fs.String("condition", physics.CondNone, "support condition")
+	langFlag := fs.String("lang", "", "UI language (auto|ja|en)")
+	vol := fs.Float64("volume", defCfg.DefaultVolume, "volume in mL (100.0–984.55)")
+	cond := fs.String("condition", defCfg.DefaultCondition, "support condition")
 	motionFlag := fs.String("motion", string(physics.MotionRunFitted), "motion preset")
 	viewFlag := fs.String("view", string(render.ViewProfile), "view mode (profile|mesh|orbit)")
 	planeFlag := fs.String("plane", "", "projection plane (side|front|phase)")
-	llmURL := fs.String("llm-url", "", "local llama-server base URL (default http://127.0.0.1:8080)")
-	modelPath := fs.String("model", "", "explicit local edama-yure GGUF model path")
-	noAutoLLM := fs.Bool("no-auto-llm", false, "disable automatic llama-server sidecar startup")
+	llmURL := fs.String("llm-url", defCfg.LLMURL, "local llama-server base URL (default http://127.0.0.1:8080)")
+	modelPath := fs.String("model", defCfg.Model, "explicit local edama-yure GGUF model path")
+	noAutoLLM := fs.Bool("no-auto-llm", !defCfg.AutoLLM, "disable automatic llama-server sidecar startup")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
+	cfg, cfgPath, err := loadRuntimeConfig()
+	if err != nil {
+		return err
+	}
+	seen := visitedMap(fs)
+	if !seen["volume"] {
+		*vol = cfg.DefaultVolume
+	}
+	if !seen["condition"] {
+		*cond = cfg.DefaultCondition
+	}
+	effLLMURL := resolveFlagEnvConfig(*llmURL, seen["llm-url"], "YURE_LLM_URL", cfg.LLMURL)
+	effModel := resolveFlagEnvConfig(*modelPath, seen["model"], "YURE_MODEL", cfg.Model)
+	effNoAutoLLM := !cfg.AutoLLM
+	if seen["no-auto-llm"] {
+		effNoAutoLLM = *noAutoLLM
+	}
 	if *yes && !*adult {
 		return errors.New("--yes requires --adult to skip the age confirmation gate")
 	}
-	viewSet, planeSet := visitedFlags(fs)
-	spec, err := render.ResolveView(*viewFlag, *planeFlag, viewSet, planeSet)
+	effLang, err := resolveEffectiveLang(*langFlag, ioCfg.langFlag)
+	if err != nil {
+		return err
+	}
+	spec, err := render.ResolveView(*viewFlag, *planeFlag, seen["view"], seen["plane"])
 	if err != nil {
 		return err
 	}
@@ -320,27 +459,35 @@ func runLab(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	showSplash := cfg.Splash
+	if seen["no-splash"] {
+		showSplash = !*noSplash
+	}
 	return tui.RunLabWithOptions(ctx, tui.LabOptions{
 		VolumeML:    v,
 		Condition:   c,
 		Motion:      motion,
 		View:        spec,
+		Lang:        config.ResolveLangFromEnv(effLang, cfg),
+		ConfigPath:  cfgPath,
 		ShowAgeGate: !*yes,
-		ShowSplash:  !*noSplash,
+		ShowSplash:  showSplash,
 		AutoClientOpts: &ai.AutoClientOptions{
-			LLMURL:    *llmURL,
-			ModelPath: *modelPath,
-			NoAutoLLM: *noAutoLLM,
+			LLMURL:    effLLMURL,
+			ModelPath: effModel,
+			NoAutoLLM: effNoAutoLLM,
 		},
 	})
 }
 
 func runFold(args []string, ioCfg cliIO) error {
+	defCfg := config.Default()
 	fs := flag.NewFlagSet("fold", flag.ContinueOnError)
 	fs.SetOutput(ioCfg.err)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
-	vol := fs.Float64("volume", 400.0, "volume in mL")
-	cond := fs.String("condition", physics.CondNone, "support condition")
+	langFlag := fs.String("lang", "", "UI language (auto|ja|en)")
+	vol := fs.Float64("volume", defCfg.DefaultVolume, "volume in mL (100.0–984.55)")
+	cond := fs.String("condition", defCfg.DefaultCondition, "support condition")
 	axis := fs.String("axis", "y", "excitation axis (x|y|z)")
 	freq := fs.Float64("freq", 2.7, "sine frequency in Hz")
 	amp := fs.Float64("amp", 20.0, "acceleration amplitude in m/s^2")
@@ -348,6 +495,20 @@ func runFold(args []string, ioCfg cliIO) error {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
+		return err
+	}
+	cfg, _, err := loadRuntimeConfig()
+	if err != nil {
+		return err
+	}
+	seen := visitedMap(fs)
+	if !seen["volume"] {
+		*vol = cfg.DefaultVolume
+	}
+	if !seen["condition"] {
+		*cond = cfg.DefaultCondition
+	}
+	if _, err := resolveEffectiveLang(*langFlag, ioCfg.langFlag); err != nil {
 		return err
 	}
 	confirmedAdult, err := resolveAdult(*adult, ioCfg)
@@ -442,11 +603,13 @@ func resolveDiffAxes(axis, axesSpec string, axisSet bool) ([]string, error) {
 }
 
 func runSweep(args []string, ioCfg cliIO) error {
+	defCfg := config.Default()
 	fs := flag.NewFlagSet("sweep", flag.ContinueOnError)
 	fs.SetOutput(ioCfg.err)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
-	vol := fs.Float64("volume", 743.54, "volume in mL")
-	cond := fs.String("condition", physics.CondNone, "support condition")
+	langFlag := fs.String("lang", "", "UI language (auto|ja|en)")
+	vol := fs.Float64("volume", defCfg.DefaultVolume, "volume in mL (100.0–984.55)")
+	cond := fs.String("condition", defCfg.DefaultCondition, "support condition")
 	axis := fs.String("axis", "y", "excitation axis (x|y|z)")
 	compareCond := fs.String("compare", "", "compare condition (none|bra|bikini|sports) for axis suppression heatmap")
 	axesSpec := fs.String("axes", "", "comma-separated axes for --compare (e.g. x,y,z)")
@@ -458,12 +621,21 @@ func runSweep(args []string, ioCfg cliIO) error {
 		}
 		return err
 	}
-	axisSet := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "axis" {
-			axisSet = true
-		}
-	})
+	cfg, _, err := loadRuntimeConfig()
+	if err != nil {
+		return err
+	}
+	seen := visitedMap(fs)
+	if !seen["volume"] {
+		*vol = cfg.DefaultVolume
+	}
+	if !seen["condition"] {
+		*cond = cfg.DefaultCondition
+	}
+	if _, err := resolveEffectiveLang(*langFlag, ioCfg.langFlag); err != nil {
+		return err
+	}
+	axisSet := seen["axis"]
 	freqs, err := parseRange(*freqSpec)
 	if err != nil {
 		return err
@@ -526,7 +698,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 
 func isAskValueFlag(arg string) bool {
 	switch arg {
-	case "-llm-url", "--llm-url", "-lens", "--lens", "-model", "--model":
+	case "-llm-url", "--llm-url", "-lens", "--lens", "-model", "--model", "-lang", "--lang":
 		return true
 	default:
 		return false
@@ -555,17 +727,33 @@ func reorderAskArgs(args []string) []string {
 }
 
 func runAsk(ctx context.Context, args []string, ioCfg cliIO) error {
+	defCfg := config.Default()
 	fs := flag.NewFlagSet("ask", flag.ContinueOnError)
 	fs.SetOutput(ioCfg.err)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
+	langFlag := fs.String("lang", "", "UI language (auto|ja|en)")
 	lens := fs.String("lens", "", "optional Compare3 lens override (ablation|garment|fps|physbone)")
-	llmURL := fs.String("llm-url", "", "local llama-server base URL (default http://127.0.0.1:8080)")
-	modelPath := fs.String("model", "", "explicit local edama-yure GGUF model path")
-	noAutoLLM := fs.Bool("no-auto-llm", false, "disable automatic llama-server sidecar startup")
+	llmURL := fs.String("llm-url", defCfg.LLMURL, "local llama-server base URL (default http://127.0.0.1:8080)")
+	modelPath := fs.String("model", defCfg.Model, "explicit local edama-yure GGUF model path")
+	noAutoLLM := fs.Bool("no-auto-llm", !defCfg.AutoLLM, "disable automatic llama-server sidecar startup")
 	if err := fs.Parse(reorderAskArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
+		return err
+	}
+	cfg, _, err := loadRuntimeConfig()
+	if err != nil {
+		return err
+	}
+	seen := visitedMap(fs)
+	effLLMURL := resolveFlagEnvConfig(*llmURL, seen["llm-url"], "YURE_LLM_URL", cfg.LLMURL)
+	effModel := resolveFlagEnvConfig(*modelPath, seen["model"], "YURE_MODEL", cfg.Model)
+	effNoAutoLLM := !cfg.AutoLLM
+	if seen["no-auto-llm"] {
+		effNoAutoLLM = *noAutoLLM
+	}
+	if _, err := resolveEffectiveLang(*langFlag, ioCfg.langFlag); err != nil {
 		return err
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -582,9 +770,9 @@ func runAsk(ctx context.Context, args []string, ioCfg cliIO) error {
 		}
 	}
 	client, cleanup, note, err := ai.EnsureClient(ctx, ai.AutoClientOptions{
-		LLMURL:    *llmURL,
-		ModelPath: *modelPath,
-		NoAutoLLM: *noAutoLLM,
+		LLMURL:    effLLMURL,
+		ModelPath: effModel,
+		NoAutoLLM: effNoAutoLLM,
 	})
 	if err != nil {
 		return err
@@ -634,7 +822,7 @@ func runModel(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return runModelPath(args[1:], stdout, stderr)
 	case "pull":
 		return runModelPull(ctx, args[1:], stdout, stderr)
-	case "-h", "--help", "help":
+	case "-h", flagHelp, cmdHelp:
 		modelUsage(stdout)
 		return nil
 	default:
@@ -653,12 +841,18 @@ func runModelStatus(args []string, stdout, stderr io.Writer) error {
 		}
 		return err
 	}
+	cfg, _, err := loadRuntimeConfig()
+	if err != nil {
+		return err
+	}
+	seen := visitedMap(fs)
+	effModel := resolveFlagEnvConfig(*modelFlag, seen["model"], "YURE_MODEL", cfg.Model)
 	cacheDir, cacheErr := ai.DefaultModelDir()
 	if cacheErr != nil {
 		cacheDir = "(error: " + cacheErr.Error() + ")"
 	}
 	modelLine := "(not found) — run `yure model pull --url <gguf-url>`"
-	if mp, err := ai.ResolveModelPath(*modelFlag); err == nil {
+	if mp, err := ai.ResolveModelPath(effModel); err == nil {
 		if info, statErr := os.Stat(mp); statErr == nil {
 			modelLine = fmt.Sprintf("%s (%.1f MiB)", mp, float64(info.Size())/(1024*1024))
 		} else {
@@ -669,7 +863,7 @@ func runModelStatus(args []string, stdout, stderr io.Writer) error {
 	if sp, err := ai.ResolveLlamaServer(""); err == nil {
 		serverLine = sp
 	}
-	_, err := fmt.Fprintf(stdout, "Model       : %s\nllama-server: %s\nCache dir   : %s\n", modelLine, serverLine, cacheDir)
+	_, err = fmt.Fprintf(stdout, "Model       : %s\nllama-server: %s\nCache dir   : %s\n", modelLine, serverLine, cacheDir)
 	return err
 }
 
@@ -683,7 +877,13 @@ func runModelPath(args []string, stdout, stderr io.Writer) error {
 		}
 		return err
 	}
-	mp, err := ai.ResolveModelPath(*modelFlag)
+	cfg, _, err := loadRuntimeConfig()
+	if err != nil {
+		return err
+	}
+	seen := visitedMap(fs)
+	effModel := resolveFlagEnvConfig(*modelFlag, seen["model"], "YURE_MODEL", cfg.Model)
+	mp, err := ai.ResolveModelPath(effModel)
 	if err != nil {
 		return err
 	}
@@ -776,17 +976,136 @@ func runDataset(args []string, ioCfg cliIO) error {
 	return err
 }
 
+func configUsage(w io.Writer) {
+	_, _ = fmt.Fprint(w, `Usage:
+  yure config show
+  yure config path
+  yure config set <key> <value>
+
+Keys: lang (auto|ja|en), default_volume (100.0–984.55), default_condition (none|bra|bikini|sports),
+      splash (true|false), auto_llm (true|false), model (<path>), llm_url (<url>)
+`)
+}
+
+func runConfigPath(args []string, ioCfg cliIO) error {
+	if len(args) > 1 && isHelpArg(args[1]) {
+		configUsage(ioCfg.out)
+		return nil
+	}
+	cfgPath, err := config.DefaultPath()
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(ioCfg.out, cfgPath)
+	return err
+}
+
+func runConfigShow(args []string, ioCfg cliIO) error {
+	if len(args) > 1 && isHelpArg(args[1]) {
+		configUsage(ioCfg.out)
+		return nil
+	}
+	cfg, cfgPath, err := loadRuntimeConfig()
+	if err != nil {
+		return err
+	}
+	state := "loaded"
+	if _, statErr := os.Stat(cfgPath); errors.Is(statErr, os.ErrNotExist) {
+		state = "default (not created)"
+	}
+	effLang := config.ResolveLangFromEnv(ioCfg.langFlag, cfg)
+	modelStr := cfg.Model
+	if modelStr == "" {
+		modelStr = "(unset)"
+	}
+	urlStr := config.SanitizeURL(cfg.LLMURL)
+	if urlStr == "" {
+		urlStr = "(unset)"
+	}
+	_, err = fmt.Fprintf(
+		ioCfg.out,
+		"path              : %s (%s)\neffective_lang    : %s\nlang              : %s\ndefault_volume    : %s\ndefault_condition : %s\nsplash            : %t\nauto_llm          : %t\nmodel             : %s\nllm_url           : %s\n",
+		cfgPath, state, effLang, cfg.Lang, physics.FormatVolume(cfg.DefaultVolume), cfg.DefaultCondition, cfg.Splash, cfg.AutoLLM, modelStr, urlStr,
+	)
+	return err
+}
+
+func runConfigSet(args []string, ioCfg cliIO) error {
+	if len(args) == 2 && isHelpArg(args[1]) {
+		configUsage(ioCfg.out)
+		return nil
+	}
+	if len(args) != 3 {
+		configUsage(ioCfg.err)
+		return errors.New("usage: yure config set <key> <value>")
+	}
+	cfgPath, err := config.DefaultPath()
+	if err != nil {
+		return err
+	}
+	cfg, loadErr := config.Load(cfgPath)
+	if loadErr != nil {
+		_, _ = fmt.Fprintf(ioCfg.err, "warning: existing config could not be loaded (%v); rebuilding from defaults\n", loadErr)
+		cfg = config.Default()
+	}
+	if err := config.SetKey(&cfg, args[1], args[2]); err != nil {
+		return err
+	}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(ioCfg.out, "Set %s = %s (%s)\n", args[1], args[2], cfgPath)
+	return err
+}
+
+func runConfig(args []string, ioCfg cliIO) error {
+	if len(args) < 1 {
+		configUsage(ioCfg.err)
+		return errors.New("usage: yure config show|path|set <key> <value>")
+	}
+	switch args[0] {
+	case "path":
+		return runConfigPath(args, ioCfg)
+	case "show":
+		return runConfigShow(args, ioCfg)
+	case "set":
+		return runConfigSet(args, ioCfg)
+	case "-h", flagHelp, cmdHelp:
+		configUsage(ioCfg.out)
+		return nil
+	default:
+		configUsage(ioCfg.err)
+		return fmt.Errorf("unknown config subcommand: %s", args[0])
+	}
+}
+
 func runACP(ctx context.Context, args []string, ioCfg cliIO) error {
+	defCfg := config.Default()
 	fs := flag.NewFlagSet("acp", flag.ContinueOnError)
 	fs.SetOutput(ioCfg.err)
 	adult := fs.Bool("adult", false, "confirm adult-body model scope")
-	llmURL := fs.String("llm-url", "", "local llama-server base URL (default http://127.0.0.1:8080)")
-	modelPath := fs.String("model", "", "explicit local edama-yure GGUF model path")
-	noAutoLLM := fs.Bool("no-auto-llm", false, "disable automatic llama-server sidecar startup")
+	langFlag := fs.String("lang", "", "UI language (auto|ja|en)")
+	llmURL := fs.String("llm-url", defCfg.LLMURL, "local llama-server base URL (default http://127.0.0.1:8080)")
+	modelPath := fs.String("model", defCfg.Model, "explicit local edama-yure GGUF model path")
+	noAutoLLM := fs.Bool("no-auto-llm", !defCfg.AutoLLM, "disable automatic llama-server sidecar startup")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
+		return err
+	}
+	cfg, _, err := loadRuntimeConfig()
+	if err != nil {
+		return err
+	}
+	seen := visitedMap(fs)
+	effLLMURL := resolveFlagEnvConfig(*llmURL, seen["llm-url"], "YURE_LLM_URL", cfg.LLMURL)
+	effModel := resolveFlagEnvConfig(*modelPath, seen["model"], "YURE_MODEL", cfg.Model)
+	effNoAutoLLM := !cfg.AutoLLM
+	if seen["no-auto-llm"] {
+		effNoAutoLLM = *noAutoLLM
+	}
+	if _, err := resolveEffectiveLang(*langFlag, ioCfg.langFlag); err != nil {
 		return err
 	}
 	in := ioCfg.in
@@ -794,11 +1113,13 @@ func runACP(ctx context.Context, args []string, ioCfg cliIO) error {
 		in = os.Stdin
 	}
 	return acpserver.Run(ctx, in, ioCfg.out, acpserver.Options{
-		Adult: *adult,
+		Adult:            *adult,
+		DefaultVolume:    cfg.DefaultVolume,
+		DefaultCondition: cfg.DefaultCondition,
 		AutoClientOpts: ai.AutoClientOptions{
-			LLMURL:    *llmURL,
-			ModelPath: *modelPath,
-			NoAutoLLM: *noAutoLLM,
+			LLMURL:    effLLMURL,
+			ModelPath: effModel,
+			NoAutoLLM: effNoAutoLLM,
 			Stderr:    ioCfg.err,
 		},
 		Stderr:  ioCfg.err,

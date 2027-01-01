@@ -64,6 +64,13 @@ func newDynamicsLinearScaled(c *dynamicsCoeff, softness, damping, kScale float64
 	return d
 }
 
+func modelEvidence(m *SwayModel) EvidenceLevel {
+	if m.Interpolated {
+		return EvidenceInterpolated
+	}
+	return EvidenceModel
+}
+
 func pctDelta(val, base float64) float64 {
 	if math.Abs(base) < 1e-9 {
 		return 0.0
@@ -143,15 +150,18 @@ func simulateRunResampled(m *SwayModel, motion MotionPreset, targetFPS float64) 
 	last := all[len(all)-steps:]
 	fillTipVelocity(last, dt)
 	return &Trace{
-		VolumeML:  m.VolumeML,
-		Condition: m.Condition,
-		Motion:    motion,
-		Side:      m.Side,
-		Parts:     m.Parts,
-		Evidence:  EvidenceModel,
-		DT:        dt,
-		RestMM:    restMillimeters(m),
-		Frames:    last,
+		VolumeML:     m.VolumeML,
+		Condition:    m.Condition,
+		Motion:       motion,
+		Side:         m.Side,
+		Parts:        m.Parts,
+		Evidence:     modelEvidence(m),
+		Interpolated: m.Interpolated,
+		InterpLoML:   m.InterpLoML,
+		InterpHiML:   m.InterpHiML,
+		DT:           dt,
+		RestMM:       restMillimeters(m),
+		Frames:       last,
 	}, nil
 }
 
@@ -187,15 +197,18 @@ func simulateDanceResampled(m *SwayModel, targetFPS float64) (*Trace, error) {
 	}
 	fillTipVelocity(scored, dt)
 	return &Trace{
-		VolumeML:  m.VolumeML,
-		Condition: m.Condition,
-		Motion:    MotionDance,
-		Side:      m.Side,
-		Parts:     m.Parts,
-		Evidence:  EvidenceModel,
-		DT:        dt,
-		RestMM:    restMillimeters(m),
-		Frames:    scored,
+		VolumeML:     m.VolumeML,
+		Condition:    m.Condition,
+		Motion:       MotionDance,
+		Side:         m.Side,
+		Parts:        m.Parts,
+		Evidence:     modelEvidence(m),
+		Interpolated: m.Interpolated,
+		InterpLoML:   m.InterpLoML,
+		InterpHiML:   m.InterpHiML,
+		DT:           dt,
+		RestMM:       restMillimeters(m),
+		Frames:       scored,
 	}, nil
 }
 
@@ -234,15 +247,18 @@ func simulateSineWithModel(m *SwayModel, axis string, ampMS2, freqHz, sampleHz f
 	}
 	fillTipVelocity(frames, dt)
 	return &Trace{
-		VolumeML:  m.VolumeML,
-		Condition: m.Condition,
-		Motion:    MotionSineY,
-		Side:      m.Side,
-		Parts:     m.Parts,
-		Evidence:  EvidenceModel,
-		DT:        dt,
-		RestMM:    restMillimeters(m),
-		Frames:    frames,
+		VolumeML:     m.VolumeML,
+		Condition:    m.Condition,
+		Motion:       MotionSineY,
+		Side:         m.Side,
+		Parts:        m.Parts,
+		Evidence:     modelEvidence(m),
+		Interpolated: m.Interpolated,
+		InterpLoML:   m.InterpLoML,
+		InterpHiML:   m.InterpHiML,
+		DT:           dt,
+		RestMM:       restMillimeters(m),
+		Frames:       frames,
 	}, nil
 }
 
@@ -315,11 +331,12 @@ func simulateLinearScaled(opts Options, motion MotionPreset, kScale float64) (*T
 		return nil, err
 	}
 	m.dyn = newDynamicsLinearScaled(&m.c.Dynamics, m.Softness, m.Damping, kScale)
+	ev := modelEvidence(m)
 	switch motion {
 	case MotionRunFitted, MotionRunUnseen:
-		return simulateRun(m, motion, EvidenceModel, ValidationMeta{})
+		return simulateRun(m, motion, ev, ValidationMeta{})
 	case MotionDance:
-		return simulateDance(m, EvidenceModel, ValidationMeta{})
+		return simulateDance(m, ev, ValidationMeta{})
 	case MotionSineY:
 		return simulateSineWithModel(m, "y", 20.0, 2.7, 120.0, 4, 2)
 	default:

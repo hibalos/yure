@@ -73,3 +73,45 @@ func TestExportBundle(t *testing.T) {
 		}
 	}
 }
+
+func TestExportBundleInterpolated(t *testing.T) {
+	t.Parallel()
+	active, err := physics.SimulatePreset(physics.Options{VolumeML: 500, Condition: physics.CondNone, Adult: true}, physics.MotionRunFitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	twin, err := physics.SimulatePreset(physics.Options{VolumeML: 500, Condition: physics.CondNone, Adult: true, Parts: new(physics.LinearTwinParts())}, physics.MotionRunFitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := Experiment{
+		Name:      "interp-500-check",
+		VolumeML:  500,
+		Condition: physics.CondNone,
+		Motion:    physics.MotionRunFitted,
+		Softness:  1.0,
+		Damping:   1.0,
+		Parts:     physics.DefaultParts(),
+		View:      render.ViewProfile,
+		Plane:     render.PlaneSide,
+	}
+	tomlPath, mdPath, err := ExportBundle(t.TempDir(), exp, active, twin, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "INTERPOLATED (linearly interpolated from 400–534.21 mL; not directly FEM-verified)"
+	tomlBytes, err := os.ReadFile(filepath.Clean(tomlPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tomlBytes), want) || !strings.Contains(string(tomlBytes), "interpolated = true") {
+		t.Fatalf("expected interpolation note in TOML:\n%s", string(tomlBytes))
+	}
+	mdBytes, err := os.ReadFile(filepath.Clean(mdPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mdBytes), want) {
+		t.Fatalf("expected interpolation note in Markdown:\n%s", string(mdBytes))
+	}
+}

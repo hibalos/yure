@@ -207,7 +207,7 @@ func assertAcceptToSplash(t *testing.T, msgs []tea.KeyPressMsg) {
 	if m.stage != stageSplash || m.DeclinedAgeGate() || !m.llmWarming {
 		t.Fatalf("unexpected transition state: stage=%d declined=%t warming=%t", m.stage, m.DeclinedAgeGate(), m.llmWarming)
 	}
-	assertContainsAll(t, m.View().Content, "LLM: warming up...")
+	assertContainsAll(t, m.View().Content, "LLM: 起動中…")
 
 	if !runWarmupFromCmd(t, m, cmd) || ensureCalls.Load() != 1 {
 		t.Fatalf("expected ensureClient called once, got %d", ensureCalls.Load())
@@ -215,7 +215,7 @@ func assertAcceptToSplash(t *testing.T, msgs []tea.KeyPressMsg) {
 	if m.llm != fakeClient || !m.llmReady || m.llmWarming || !strings.Contains(m.statusMsg, "auto-started local LLM") {
 		t.Fatalf("unexpected warmup state: llm=%v ready=%t warming=%t status=%q", m.llm, m.llmReady, m.llmWarming, m.statusMsg)
 	}
-	assertContainsAll(t, m.View().Content, "LLM: ready")
+	assertContainsAll(t, m.View().Content, "LLM: 準備完了")
 
 	m.Cleanup()
 	m.Cleanup()
@@ -336,13 +336,13 @@ func TestSplashFits80x24AndTelemetry(t *testing.T) {
 			"N3 y:",
 			"f₁ =",
 			"LLM:",
-			"[press any key to skip]",
+			"[いずれかのキーでスキップ]",
 		)
 	}
 
 	m.splashFrame = peakIdx
 	m.llmWarming = true
-	assertContainsAll(t, m.View().Content, "LLM: warming up...")
+	assertContainsAll(t, m.View().Content, "LLM: 起動中…")
 }
 
 func TestSplashSkipAndAutoAdvance(t *testing.T) {

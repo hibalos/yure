@@ -86,7 +86,7 @@ func TestLabCommand_Validate(t *testing.T) {
 	}{
 		{name: "empty_intent", mutate: func(c *LabCommand) { c.Intent = "" }},
 		{name: "bad_intent", mutate: func(c *LabCommand) { c.Intent = "reset" }},
-		{name: "bad_volume", mutate: func(c *LabCommand) { c.VolumeML = 450 }},
+		{name: "bad_volume", mutate: func(c *LabCommand) { c.VolumeML = 50 }},
 		{name: "nan_volume", mutate: func(c *LabCommand) { c.VolumeML = math.NaN() }},
 		{name: "inf_volume", mutate: func(c *LabCommand) { c.VolumeML = math.Inf(1) }},
 		{name: "jp_condition_alias", mutate: func(c *LabCommand) { c.Condition = "ブラ" }},
@@ -273,6 +273,22 @@ func TestParseLabCommandFallback_Boundaries(t *testing.T) {
 		{name: "ground_truth_compare", query: "正解データと比較して", want: LabCommand{Intent: IntentBoth, Motion: string(physics.MotionDance), Lens: LabLensAblation}},
 		{name: "fem_vs_model_explain_only", query: "根拠レベルのFEMとMODELの違いは？", want: LabCommand{Intent: IntentExplain}},
 		{name: "display_offset_nonlinear_no_false_control", query: "explain display offset nonlinear response", want: LabCommand{Intent: IntentExplain}},
+		{name: "interp_500ml_jp", query: "500mLにして", want: LabCommand{Intent: IntentControl, VolumeML: 500}},
+		{name: "interp_680ml_en", query: "set volume to 680mL", want: LabCommand{Intent: IntentControl, VolumeML: 680}},
+		{name: "switch_sports_bra_en", query: "switch to sports bra", want: LabCommand{Intent: IntentControl, Condition: physics.CondSports}},
+		{name: "compare_fps_en", query: "compare 30fps and 60fps", want: LabCommand{Intent: IntentBoth, Lens: LabLensFPS}},
+		{name: "compare_fps_space_en", query: "compare 30 fps and 60 fps", want: LabCommand{Intent: IntentBoth, Lens: LabLensFPS}},
+		{name: "fps_lens_en", query: "fps lens", want: LabCommand{Intent: IntentControl, Lens: LabLensFPS}},
+		{name: "fps_compare_en", query: "fps compare", want: LabCommand{Intent: IntentBoth, Lens: LabLensFPS}},
+		{name: "side_orbit_en", query: "show side orbit", want: LabCommand{Intent: IntentControl, View: LabViewOrbitSide}},
+		{name: "compare_with_fem_en", query: "compare with fem", want: LabCommand{Intent: IntentBoth, Motion: string(physics.MotionDance), Lens: LabLensAblation}},
+		{name: "jump_to_fem_en", query: "jump to fem", want: LabCommand{Intent: IntentControl, Motion: string(physics.MotionDance), Lens: LabLensAblation}},
+		{name: "show_fem_en", query: "show fem", want: LabCommand{Intent: IntentControl, Motion: string(physics.MotionDance), Lens: LabLensAblation}},
+		{name: "negation_jp_henkou", query: "500mLに変更しないで", want: LabCommand{Intent: IntentExplain}},
+		{name: "negation_jp_kaenai", query: "スポーツブラに変えないで説明して", want: LabCommand{Intent: IntentExplain}},
+		{name: "negation_jp_kaezu", query: "体積を変えずに比較して", want: LabCommand{Intent: IntentExplain}},
+		{name: "negation_en_dont", query: "don't change volume to 500mL", want: LabCommand{Intent: IntentExplain}},
+		{name: "negation_en_do_not", query: "do not change to sports bra", want: LabCommand{Intent: IntentExplain}},
 	})
 }
 
@@ -451,7 +467,7 @@ func TestClient_ResolveLabCommand_Online(t *testing.T) {
 		},
 		{
 			name:        "invalid_field_falls_back",
-			content:     `{"intent":"control","volume_ml":450,"condition":"","motion":"","view":"","strap":"","seek":""}`,
+			content:     `{"intent":"control","volume_ml":50,"condition":"","motion":"","view":"","strap":"","seek":""}`,
 			wantFromLLM: false,
 			wantIntent:  IntentControl,
 			wantView:    LabViewProfile,
@@ -615,5 +631,94 @@ func TestDetectQueryLens(t *testing.T) {
 				t.Fatalf("DetectQueryLens(%q) = %q, want %q", tt.query, got, tt.want)
 			}
 		})
+	}
+	if got := DetectQueryLens("fps compare"); got != LabLensFPS {
+		t.Fatalf("DetectQueryLens(fps compare) = %q, want fps", got)
+	}
+}
+
+func TestResolveLabCommand_PreservesExplainAndNegation(t *testing.T) {
+	t.Parallel()
+	t.Run("explain_not_flipped_to_both", func(t *testing.T) {
+		t.Parallel()
+		srv := newLabCmdMockServer(t, `{"intent":"explain","volume_ml":0,"condition":"","motion":"","view":"","strap":"","seek":""}`, "", nil)
+		defer srv.Close()
+		c := NewClient(srv.URL)
+		res := c.ResolveLabCommand(t.Context(), "500mLと400mLの違いは？")
+		if res.Command.Intent != IntentExplain || res.Command.VolumeML != 0 {
+			t.Fatalf("expected IntentExplain untouched, got %+v", res.Command)
+		}
+		res2 := c.ResolveLabCommand(t.Context(), "500mLとは？")
+		if res2.Command.Intent != IntentExplain || res2.Command.VolumeML != 0 {
+			t.Fatalf("expected IntentExplain untouched for single interp mention, got %+v", res2.Command)
+		}
+	})
+
+	t.Run("control_refines_single_interp_volume", func(t *testing.T) {
+		t.Parallel()
+		srv := newLabCmdMockServer(t, `{"intent":"control","volume_ml":400,"condition":"","motion":"","view":"","strap":"","seek":""}`, "", nil)
+		defer srv.Close()
+		c := NewClient(srv.URL)
+		res := c.ResolveLabCommand(t.Context(), "500mLにして")
+		if res.Command.Intent != IntentControl || res.Command.VolumeML != 500 {
+			t.Fatalf("expected refined VolumeML=500, got %+v", res.Command)
+		}
+	})
+
+	t.Run("negation_blocks_volume_and_lens_rewrite", func(t *testing.T) {
+		t.Parallel()
+		srv := newLabCmdMockServer(t, `{"intent":"explain","volume_ml":0,"condition":"","motion":"","view":"","strap":"","seek":""}`, "", nil)
+		defer srv.Close()
+		c := NewClient(srv.URL)
+		res := c.ResolveLabCommand(t.Context(), "don't change to 500mL or compare 30 fps")
+		if res.Command.Intent != IntentExplain || res.Command.VolumeML != 0 || res.Command.Lens != "" {
+			t.Fatalf("expected negation to keep explain without mutation, got %+v", res.Command)
+		}
+	})
+}
+
+func TestLabSnapshotCompactJSONAndLocalizedExplains(t *testing.T) {
+	t.Parallel()
+	interpSnap := sampleLabSnapshot()
+	interpSnap.VolumeML = 500
+	interpSnap.Evidence = physics.EvidenceInterpolated
+	interpSnap.Interpolated = true
+	interpSnap.InterpLoML = 400
+	interpSnap.InterpHiML = 534.21
+	interpSnap.HasFEM = false
+
+	var decoded map[string]any
+	raw := interpSnap.CompactJSON()
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["interp_lo_ml"] != 400.0 || decoded["interp_hi_ml"] != 534.21 || decoded["evidence"] != "INTERPOLATED" {
+		t.Fatalf("unexpected interp CompactJSON: %s", raw)
+	}
+
+	var c *Client
+	jaInterp := c.ExplainLabStateWithLang(t.Context(), "zzzunrelatedquery999", interpSnap, "ja")
+	if !strings.Contains(jaInterp.Text, "補間推定:") || strings.Contains(jaInterp.Text, "実測:") {
+		t.Fatalf("expected JA interp prefix without 実測:, got:\n%s", jaInterp.Text)
+	}
+	enInterp := c.ExplainLabStateWithLang(t.Context(), "zzzunrelatedquery999", interpSnap, "en")
+	if !strings.Contains(enInterp.Text, "Interpolated estimate (400–534.21 mL, not FEM-verified):") || !strings.Contains(enInterp.Text, "No matching RAG card.") {
+		t.Fatalf("unexpected EN interp explain:\n%s", enInterp.Text)
+	}
+	enDiscrete := c.ExplainLabStateWithLang(t.Context(), "zzzunrelatedquery999", sampleLabSnapshot(), "en")
+	if !strings.Contains(enDiscrete.Text, "Model estimate:") || !strings.Contains(enDiscrete.Text, "No matching RAG card.") {
+		t.Fatalf("unexpected EN discrete explain:\n%s", enDiscrete.Text)
+	}
+	enKnow := c.ExplainKnowledgeWithLang(t.Context(), "zzzunrelatedquery999", "en")
+	if enKnow.Text != "No matching RAG card." {
+		t.Fatalf("unexpected EN no-match knowledge: %q", enKnow.Text)
+	}
+
+	var captured chatReq
+	srv := newLabCmdMockServer(t, "Concise English explanation.", "", &captured)
+	defer srv.Close()
+	onlineEN := NewClient(srv.URL).ExplainLabStateWithLang(t.Context(), "explain strap", sampleLabSnapshot(), "en")
+	if !onlineEN.FromLLM || captured.Messages[0].Content != LabExplainSystemPromptEN || !strings.HasPrefix(captured.Messages[1].Content, "Question:") {
+		t.Fatalf("expected EN online prompt, got sys=%q user=%q", captured.Messages[0].Content, captured.Messages[1].Content)
 	}
 }
