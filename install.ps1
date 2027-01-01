@@ -205,8 +205,8 @@ try {
     }
     Write-Host ''
     Write-Host 'Quick start:'
+    Write-Host '  yure'
     Write-Host '  yure --version'
-    Write-Host '  yure lab'
     Write-Host '  yure model status'
 } finally {
     if (Test-Path -Path $tempDir) {

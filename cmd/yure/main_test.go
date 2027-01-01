@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -13,7 +14,10 @@ import (
 	"testing"
 
 	"github.com/hibalos/yure/internal/physics"
+	"github.com/hibalos/yure/internal/tui"
 )
+
+const testFlagLang = "--lang"
 
 func TestMain(m *testing.M) {
 	tmpCfg, err := os.MkdirTemp("", "yure-cmd-test-cfg-*")
@@ -155,7 +159,7 @@ func TestRunSubcommands(t *testing.T) {
 		{name: "fig_interp_500", args: []string{cmdFig, flagAdult, flagVolume, "500", flagCond, physics.CondNone, flagMotion, "run_fitted"}, wantOut: "[INTERPOLATED]"},
 		{name: "fold_interp_500", args: []string{cmdFold, flagAdult, flagVolume, "500", flagCond, physics.CondNone}, wantOut: "[INTERPOLATED]"},
 		{name: "sweep_interp_500", args: []string{cmdSweep, flagAdult, flagVolume, "500", flagCond, physics.CondNone, "--axis", "y", "--freqs", "2,3", "--amps", "5"}, wantOut: "[INTERPOLATED]"},
-		{name: "global_lang_invalid", args: []string{"--lang", "fr", cmdHelp}, wantErr: true},
+		{name: "global_lang_invalid", args: []string{testFlagLang, "fr", cmdHelp}, wantErr: true},
 		{name: "config_usage_error", args: []string{cmdConfig}, wantStderr: "yure config show", wantErr: true},
 		{name: cmdDoctor, args: []string{cmdDoctor, csvPath}, wantOut: "yure doctor"},
 		{name: "doctor_error_exit", args: []string{cmdDoctor, badCSVPath}, wantOut: "[ERROR]", wantErr: true},
@@ -453,7 +457,7 @@ func TestRunConfigSubcommandsAndDefaults(t *testing.T) {
 	assertContainsStrings(t, showOut, wantPath, "effective_lang    : en", "lang              : en", "default_volume    : 500")
 
 	// Global --lang ja overrides config.toml lang=en.
-	overrideOut := mustRunCapture(t, []string{"--lang", "ja", cmdConfig, "show"})
+	overrideOut := mustRunCapture(t, []string{testFlagLang, "ja", cmdConfig, "show"})
 	assertContainsStrings(t, overrideOut, "effective_lang    : ja")
 
 	// Default volume=500 propagates to fig; explicit --volume 400 overrides it.
@@ -616,7 +620,7 @@ func TestAskLangENAndUsageAmps(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if err := run(t.Context(), []string{"ask", testFlagAdult, "--lang", "en", testFlagNoAutoLLM, testFlagLLMURL, testOfflineURL, "400mL running"}, &stdout, &stderr, false); err != nil {
+	if err := run(t.Context(), []string{"ask", testFlagAdult, testFlagLang, "en", testFlagNoAutoLLM, testFlagLLMURL, testOfflineURL, "400mL running"}, &stdout, &stderr, false); err != nil {
 		t.Fatalf("ask --lang en failed: %v (stderr=%s)", err, stderr.String())
 	}
 	assertContainsStrings(t, stdout.String(), "not a direct human measurement", "To connect a local model")
@@ -676,4 +680,38 @@ func TestVersionFlags(t *testing.T) {
 		t.Fatalf("help failed: %v", err)
 	}
 	assertContainsStrings(t, stdout.String(), "yure version | --version | -v")
+}
+
+func TestBareYureLaunchesLab(t *testing.T) {
+	t.Parallel()
+	var gotOpts tui.LabOptions
+	called := 0
+	var stdout, stderr bytes.Buffer
+	ioCfg := cliIO{
+		out: &stdout,
+		err: &stderr,
+		runLabFn: func(_ context.Context, opts tui.LabOptions) error {
+			called++
+			gotOpts = opts
+			return nil
+		},
+	}
+
+	if err := runWithIO(t.Context(), nil, ioCfg); err != nil {
+		t.Fatalf("bare yure failed: %v", err)
+	}
+	if called != 1 || !gotOpts.ShowAgeGate {
+		t.Fatalf("expected bare yure to invoke lab with age gate, called=%d opts=%+v", called, gotOpts)
+	}
+
+	if err := runWithIO(t.Context(), []string{testFlagLang, "en", testFlagAdult, "--yes", "--volume", "500"}, ioCfg); err != nil {
+		t.Fatalf("yure with root lab flags failed: %v", err)
+	}
+	if called != 2 || gotOpts.ShowAgeGate || gotOpts.VolumeML != 500 || gotOpts.Lang != "en" {
+		t.Fatalf("unexpected opts for root lab flags: called=%d opts=%+v", called, gotOpts)
+	}
+
+	if err := runWithIO(t.Context(), []string{"--yes"}, ioCfg); err == nil {
+		t.Fatal("expected error for root --yes without --adult")
+	}
 }

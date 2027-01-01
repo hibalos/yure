@@ -257,8 +257,8 @@ main() {
 		printf '%s\n' "$PATH_RC_NOTE"
 	fi
 	printf '\nQuick start:\n'
+	printf '  yure\n'
 	printf '  yure --version\n'
-	printf '  yure lab\n'
 	printf '  yure model status\n'
 }
 

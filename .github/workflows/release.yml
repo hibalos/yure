@@ -68,9 +68,9 @@ jobs:
             echo "Building ${GOOS}/${GOARCH}..."
             CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
               go build -trimpath -ldflags="$LDFLAGS" -o "${STAGING}/yure" ./cmd/yure
-            cp README.md LICENSE THIRD_PARTY_NOTICES.md "$STAGING/"
+            cp README.md README.ja.md LICENSE THIRD_PARTY_NOTICES.md "$STAGING/"
             tar -czf "dist/yure_${TAG}_${GOOS}_${GOARCH}.tar.gz" -C "$STAGING" \
-              yure README.md LICENSE THIRD_PARTY_NOTICES.md
+              yure README.md README.ja.md LICENSE THIRD_PARTY_NOTICES.md
           done
 
           for target in windows/amd64 windows/arm64; do
@@ -81,9 +81,9 @@ jobs:
             echo "Building ${GOOS}/${GOARCH}..."
             CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
               go build -trimpath -ldflags="$LDFLAGS" -o "${STAGING}/yure.exe" ./cmd/yure
-            cp README.md LICENSE THIRD_PARTY_NOTICES.md "$STAGING/"
+            cp README.md README.ja.md LICENSE THIRD_PARTY_NOTICES.md "$STAGING/"
             (cd "$STAGING" && zip -q "../../dist/yure_${TAG}_${GOOS}_${GOARCH}.zip" \
-              yure.exe README.md LICENSE THIRD_PARTY_NOTICES.md)
+              yure.exe README.md README.ja.md LICENSE THIRD_PARTY_NOTICES.md)
           done
 
           (cd dist && sha256sum yure_*.tar.gz yure_*.zip > checksums.txt)

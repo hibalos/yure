@@ -43,6 +43,7 @@ func usage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `yure — 2D TUI biomechanics workbench for soft-tissue motion physics (NatuPy Go port)
 
 Usage:
+  yure         [lab flags...]   (launch interactive 2D TUI workbench; same as "yure lab")
   yure fig     --adult [--lang auto|ja|en] [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--lens ablation|garment|fps|physbone]
   yure lab     [--adult] [--yes] [--no-splash] [--lang auto|ja|en] [--volume 743.54] [--condition none] [--motion run_fitted] [--view profile|mesh|orbit] [--plane side|front|phase] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm]
   yure fold    --adult [--lang auto|ja|en] [--volume 743.54] [--condition none] [--axis y] [--freq 2.7] [--amp 20]
@@ -86,6 +87,7 @@ type cliIO struct {
 	isTTY    bool
 	useColor bool
 	langFlag string
+	runLabFn func(context.Context, tui.LabOptions) error
 }
 
 func isTerminalFile(f *os.File) bool {
@@ -234,11 +236,13 @@ func runWithIO(ctx context.Context, argv []string, ioCfg cliIO) error {
 		ioCfg.langFlag = langFlag
 	}
 	if len(rest) < 1 {
-		usage(ioCfg.out)
-		return errors.New("missing subcommand")
+		return runLab(ctx, nil, ioCfg)
 	}
 	cmd := rest[0]
 	args := rest[1:]
+	if strings.HasPrefix(cmd, "-") && cmd != "-h" && cmd != flagHelp && cmd != "-v" && cmd != "--version" {
+		return runLab(ctx, rest, ioCfg)
+	}
 	return dispatchCommand(ctx, cmd, args, ioCfg)
 }
 
@@ -475,6 +479,9 @@ func runLab(ctx context.Context, args []string, ioCfg cliIO) error {
 	opts, err := buildLabOptions(*vol, *cond, *motionFlag, *viewFlag, *planeFlag, seen, cfg, cfgPath, effLang, *noSplash, effLLMURL, effModel, effNoAutoLLM, !*yes)
 	if err != nil {
 		return err
+	}
+	if ioCfg.runLabFn != nil {
+		return ioCfg.runLabFn(ctx, opts)
 	}
 	return tui.RunLabWithOptions(ctx, opts)
 }
