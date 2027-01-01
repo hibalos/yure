@@ -533,6 +533,96 @@ func formatOfflineExplain(snapshot LabSnapshot, chunks []Chunk) string {
 	return out.String()
 }
 
+// IsKnowledgeQuery reports whether a query asks about OpenOPPAI projects, papers, or general concepts
+// rather than the live frame metrics on screen.
+func IsKnowledgeQuery(query string) bool {
+	q := strings.ToLower(norm.NFC.String(query))
+	if containsAny(q, "この画面", "現在", "今の", "このフレーム", "なぜ止ま", "沈まない", "バネと比較") {
+		return false
+	}
+	return containsAny(q,
+		"naturust", "form-softbody", "softbody", "openoppai", "symplect3d", "comfyui",
+		"evolved bra", "tawawa", "scurr", "zhou", "論文", "エコシステム", "ライセンス",
+		"関連", "oss", "プロジェクト", "とは", "違い", "特徴", "使い分け", "まとめ",
+	)
+}
+
+func formatOfflineKnowledge(chunks []Chunk) string {
+	if len(chunks) == 0 {
+		return "知識: 該当する RAG セクションなし（別表現で質問できます）"
+	}
+	var out strings.Builder
+	for i, ch := range chunks {
+		if i > 0 {
+			out.WriteString("\n")
+		}
+		fmt.Fprintf(&out, "[%s]", ch.Title)
+		count := 0
+		for line := range strings.SplitSeq(ch.Body, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || trimmed == ch.Title {
+				continue
+			}
+			trimmed = strings.TrimPrefix(trimmed, "- ")
+			trimmed = strings.TrimPrefix(trimmed, "> ")
+			out.WriteString("\n" + trimmed)
+			count++
+			if count >= offlineRAGMaxLines {
+				break
+			}
+		}
+	}
+	return out.String()
+}
+
+// ExplainKnowledge answers pure OpenOPPAI encyclopedia questions using only RAG chunks
+// (matching the openoppai_encyclopedia training format without injecting unrelated frame metrics).
+func (c *Client) ExplainKnowledge(ctx context.Context, query string) LabExplainResult {
+	chunks := RetrieveTopK(query, 2)
+	titles := make([]string, len(chunks))
+	for i, ch := range chunks {
+		titles[i] = ch.Title
+	}
+	if c == nil {
+		return LabExplainResult{
+			Text:           formatOfflineKnowledge(chunks),
+			FallbackReason: "LLM client disabled",
+			MatchedTitles:  titles,
+		}
+	}
+	online, healthReason := c.healthStatus(ctx)
+	if !online {
+		return LabExplainResult{
+			Text:           formatOfflineKnowledge(chunks),
+			FallbackReason: healthReason,
+			MatchedTitles:  titles,
+		}
+	}
+
+	userPrompt := FormatAskExplainPrompt(query, "", chunks)
+	ans, err := c.complete(ctx, []chatMsg{
+		{Role: roleSystem, Content: AskExplainSystemPrompt},
+		{Role: roleUser, Content: userPrompt},
+	}, completeOpts{
+		temperature:   0.3,
+		maxTokens:     labExplainMaxTokens,
+		minP:          0.06,
+		dryMultiplier: 0.8,
+	})
+	if err != nil {
+		return LabExplainResult{
+			Text:           formatOfflineKnowledge(chunks),
+			FallbackReason: fmt.Sprintf("explain error: %v", err),
+			MatchedTitles:  titles,
+		}
+	}
+	return LabExplainResult{
+		Text:          ans,
+		FromLLM:       true,
+		MatchedTitles: titles,
+	}
+}
+
 // FormatLabExplainPrompt builds the user prompt for grounded yure lab explanations.
 func FormatLabExplainPrompt(query string, snapshot LabSnapshot, chunks []Chunk) string {
 	return fmt.Sprintf("質問: %s\nSTATE: %s\n知識:\n%s", query, snapshot.CompactJSON(), FormatRAGContext(chunks))

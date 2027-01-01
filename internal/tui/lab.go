@@ -247,6 +247,14 @@ func (m *LabModel) explainStateAsync(reqID int, query string, snap ai.LabSnapsho
 	}
 }
 
+func (m *LabModel) explainKnowledgeAsync(reqID int, query string) tea.Cmd {
+	client := m.llm
+	return func() tea.Msg {
+		res := client.ExplainKnowledge(context.Background(), query)
+		return labExplainDoneMsg{reqID: reqID, query: query, res: res}
+	}
+}
+
 func (m *LabModel) handleCmdResolved(msg labCmdResolvedMsg) tea.Cmd {
 	if msg.reqID != m.aiReqID {
 		return nil
@@ -260,12 +268,15 @@ func (m *LabModel) handleCmdResolved(msg labCmdResolvedMsg) tea.Cmd {
 		source = "fallback"
 	}
 	if msg.res.Command.NeedsExplain() {
-		snap := m.buildLabSnapshot()
 		m.aiLoading = true
 		m.aiStatus = "AI: generating explanation..."
 		if applied != "" {
 			m.statusMsg = fmt.Sprintf("AI (%s): %s", source, applied)
 		}
+		if msg.res.Command.Intent == ai.IntentExplain && !msg.res.Command.HasControl() && ai.IsKnowledgeQuery(msg.query) {
+			return m.explainKnowledgeAsync(msg.reqID, msg.query)
+		}
+		snap := m.buildLabSnapshot()
 		return m.explainStateAsync(msg.reqID, msg.query, snap)
 	}
 	m.aiLoading = false

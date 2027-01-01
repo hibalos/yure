@@ -33,8 +33,9 @@ func TestFallbackPlan(t *testing.T) {
 		{name: "round_635", query: "635mL 走行", wantAction: actionFig, wantVol: 635.07, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "round_534", query: "534mL 走行", wantAction: actionFig, wantVol: 534.21, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "ignore_percent_100", query: "100%の力で走る", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
-		{name: "ignore_year_2009", query: "Scurr 2009年の論文", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "ignore_year_2009", query: "Scurr 2009年の論文", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 		{name: "ignore_hz_200", query: "200Hzの振動", wantAction: actionFig, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
+		{name: "encyclopedia_naturust", query: "NatuRustやFORM-SoftBodyとの違いは？", wantAction: actionExplain, wantVol: 743.54, wantCond: physics.CondNone, wantAxis: "y"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -223,5 +224,66 @@ func TestAskOnlineAndInvalidPlanFallback(t *testing.T) {
 				t.Fatalf("unexpected explain sampling params: min_p=%g dry=%g", captured[1].MinP, captured[1].DryMultiplier)
 			}
 		})
+	}
+}
+
+func TestAskExplainEncyclopediaMode(t *testing.T) {
+	t.Parallel()
+	callCount := 0
+	var explainPrompt string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == healthPath {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var req chatReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		callCount++
+		content := "NatuRust は Rust 移植版で高速です。"
+		if callCount == 1 {
+			content = `{"action":"explain","volume_ml":743.54,"condition":"none","motion":"run_fitted","axis":"y","amp_ms2":20,"freq_hz":2.7}`
+		} else {
+			explainPrompt = req.Messages[1].Content
+		}
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{"finish_reason": "stop", "message": map[string]string{"content": content}},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	out, err := c.Ask(t.Context(), "NatuRustとNatuPyの違いは？", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "GROUNDED METRICS") || strings.Contains(out, "SIDE PROFILE") {
+		t.Fatalf("encyclopedia answer should not inject unrelated metrics or figure:\n%s", out)
+	}
+	if !strings.Contains(out, "action=explain (OpenOPPAI encyclopedia)") {
+		t.Fatalf("expected encyclopedia header:\n%s", out)
+	}
+	if strings.Contains(explainPrompt, "METRICS:") {
+		t.Fatalf("explain prompt should omit METRICS block, got:\n%s", explainPrompt)
+	}
+	if !strings.Contains(explainPrompt, "NatuRust") {
+		t.Fatalf("expected NatuRust RAG context in explain prompt, got:\n%s", explainPrompt)
+	}
+}
+
+func TestIsKnowledgeQueryAndExplainKnowledge(t *testing.T) {
+	t.Parallel()
+	if !IsKnowledgeQuery("NatuRustとsymplect3dの違いは？") {
+		t.Fatal("expected encyclopedia query to be detected")
+	}
+	if IsKnowledgeQuery("この画面ではなぜ下に沈まない？") {
+		t.Fatal("expected live-screen query not to be treated as pure encyclopedia")
+	}
+	offline := (*Client)(nil).ExplainKnowledge(t.Context(), "Scurr 2009の論文について")
+	if offline.FromLLM || !strings.Contains(offline.Text, "Scurr") {
+		t.Fatalf("unexpected offline ExplainKnowledge result: %+v", offline)
 	}
 }

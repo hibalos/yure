@@ -377,8 +377,10 @@ func FallbackPlan(query string) ExperimentPlan {
 		AmpMS2:    20.0,
 		FreqHz:    2.7,
 	}
+	hasVol := false
 	if vol, ok := extractVolumeML(q); ok {
 		plan.VolumeML = vol
+		hasVol = true
 	}
 	plan.Condition = matchRule(q, []keywordRule{
 		{terms: []string{"スポ", "sport"}, value: physics.CondSports},
@@ -389,6 +391,9 @@ func FallbackPlan(query string) ExperimentPlan {
 		{terms: []string{"共振", "周波数", actionSweep}, value: actionSweep},
 		{terms: []string{"反転", "非対称", actionFold}, value: actionFold},
 	}, plan.Action)
+	if plan.Action == actionFig && !hasVol && plan.Condition == physics.CondNone && IsKnowledgeQuery(q) {
+		plan.Action = actionExplain
+	}
 	plan.Axis = matchRule(q, []keywordRule{
 		{terms: []string{"横", "左右"}, value: "x"},
 	}, plan.Axis)
@@ -403,8 +408,13 @@ type planResolution struct {
 
 func formatPlanHeader(res planResolution) string {
 	p := res.plan
-	summary := fmt.Sprintf("action=%s volume=%s mL condition=%s motion=%s axis=%s amp=%.1f m/s² freq=%.2f Hz",
-		p.Action, physics.FormatVolume(p.VolumeML), p.Condition, p.Motion, p.Axis, p.AmpMS2, p.FreqHz)
+	var summary string
+	if p.Action == actionExplain {
+		summary = "action=explain (OpenOPPAI encyclopedia)"
+	} else {
+		summary = fmt.Sprintf("action=%s volume=%s mL condition=%s motion=%s axis=%s amp=%.1f m/s² freq=%.2f Hz",
+			p.Action, physics.FormatVolume(p.VolumeML), p.Condition, p.Motion, p.Axis, p.AmpMS2, p.FreqHz)
+	}
 	if res.fromLLM {
 		return "PLAN: LLM  |  " + summary + "\n"
 	}
@@ -519,6 +529,9 @@ func BuildFigMetricsJSON(act, tw *physics.Trace) (string, error) {
 
 func executePlan(plan ExperimentPlan, useColor bool) (visual, metricsJSON string, err error) {
 	switch plan.Action {
+	case actionExplain:
+		return "", "", nil
+
 	case actionFold:
 		res, err := physics.RunFoldExperiment(plan.VolumeML, plan.Condition, true, plan.Axis, plan.AmpMS2, plan.FreqHz)
 		if err != nil {
@@ -587,9 +600,13 @@ func FormatAskExplainPrompt(query, metricsJSON string, chunks []Chunk) string {
 
 func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON string, chunks []Chunk, online bool) string {
 	var out strings.Builder
-	out.WriteString(visual + "\n")
-	out.WriteString("─── GROUNDED METRICS ───────────────────────────────────────────────────────\n")
-	out.WriteString(metricsJSON + "\n\n")
+	if visual != "" {
+		out.WriteString(visual + "\n")
+	}
+	if metricsJSON != "" {
+		out.WriteString("─── GROUNDED METRICS ───────────────────────────────────────────────────────\n")
+		out.WriteString(metricsJSON + "\n\n")
+	}
 
 	if !online {
 		out.WriteString("─── LOCAL RAG CONTEXT (llama-server offline at " + c.BaseURL + ") ──────────\n")
@@ -598,10 +615,13 @@ func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON st
 		} else {
 			for _, ch := range chunks {
 				fmt.Fprintf(&out, "• %s\n", ch.Title)
+				if metricsJSON == "" {
+					writeChunkExcerpt(&out, ch, 4)
+				}
 			}
 		}
-		out.WriteString("\nローカル国産モデル（edama等）を繋ぐには別ターミナルで次を起動してください:\n")
-		out.WriteString("  llama-server -m /path/to/edama-petit-mobile-m29-bal-v2.gguf --port 8080\n")
+		out.WriteString("\nローカル国産モデル（edama-yure 等）を繋ぐには別ターミナルで次を起動してください:\n")
+		out.WriteString("  llama-server -m /path/to/edama-yure-m20-v1.gguf --port 8080\n")
 		return out.String()
 	}
 
@@ -617,4 +637,21 @@ func (c *Client) formatAnswer(ctx context.Context, query, visual, metricsJSON st
 	out.WriteString("─── yure AI (local llama-server) ───────────────────────────────────────────\n")
 	out.WriteString(ans + "\n")
 	return out.String()
+}
+
+func writeChunkExcerpt(out *strings.Builder, ch Chunk, maxLines int) {
+	count := 0
+	for line := range strings.SplitSeq(ch.Body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || trimmed == ch.Title {
+			continue
+		}
+		trimmed = strings.TrimPrefix(trimmed, "- ")
+		trimmed = strings.TrimPrefix(trimmed, "> ")
+		out.WriteString("  " + trimmed + "\n")
+		count++
+		if count >= maxLines {
+			break
+		}
+	}
 }
