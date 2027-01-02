@@ -22,7 +22,7 @@ import (
 
 const (
 	// DefaultVersion is reported in ACP AgentInfo when Options.Version is empty.
-	DefaultVersion = "0.1.0"
+	DefaultVersion = "0.1.1"
 
 	agentName  = "yure"
 	agentTitle = "yure — OpenOPPAI Biomechanics & Encyclopedia Agent"

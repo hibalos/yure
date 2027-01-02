@@ -18,6 +18,7 @@ import (
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/recipe"
 	"github.com/hibalos/yure/internal/render"
+	"github.com/hibalos/yure/internal/updater"
 	"github.com/mattn/go-runewidth"
 	"golang.org/x/text/unicode/norm"
 )
@@ -100,6 +101,26 @@ type LabModel struct {
 	llmWarmupStarted     bool
 	llmWarming           bool
 	llmReady             bool
+	currentVersion       string
+	autoUpdate           bool
+	autoUpdateStarted    bool
+	updateCheckFn        func(context.Context, string) updater.AutoUpdateResult
+	updateCancel         context.CancelFunc
+	updateNotice         string
+	installID            int
+	installActive        bool
+	installSess          *installSession
+	installCh            chan tea.Msg
+	installPhase         ai.InstallPhase
+	installMsg           string
+	installDoneBytes     int64
+	installTotalBytes    int64
+	installPercent       int
+	installErr           string
+	installModelFound    bool
+	installServerFound   bool
+	installBtnHit        rectHit
+	installFn            installLocalLLMFunc
 	lang                 config.Lang
 	configPath           string
 	volumeML             float64
@@ -318,6 +339,9 @@ func NewLabModelWithOptions(opts LabOptions) (*LabModel, error) {
 		autoClientOpts: autoOpts,
 		llmGuard:       &llmCleanupGuard{},
 		llmReady:       opts.LLM != nil && autoOpts == nil,
+		currentVersion: opts.CurrentVersion,
+		autoUpdate:     opts.AutoUpdate,
+		updateCheckFn:  opts.UpdateCheckFn,
 		lang:           lang,
 		configPath:     opts.ConfigPath,
 		volumeML:       initVol,
@@ -367,8 +391,13 @@ func (m *LabModel) DeclinedAgeGate() bool {
 	return m.declinedAgeGate
 }
 
-// Cleanup cancels any in-flight LLM warmup or AI request and shuts down any managed sidecar idempotently.
+// Cleanup cancels any in-flight LLM warmup, install, update check, or AI request and shuts down any managed sidecar idempotently.
 func (m *LabModel) Cleanup() {
+	if m.updateCancel != nil {
+		m.updateCancel()
+		m.updateCancel = nil
+	}
+	m.cancelInstallSessionAndWait()
 	m.cancelAICtx()
 	if m.llmGuard != nil {
 		m.llmGuard.Close()
@@ -491,15 +520,15 @@ func (m *LabModel) tickCmd() tea.Cmd {
 	})
 }
 
-// Init starts the initial stage ticker and deferred LLM warmup when past the age gate.
+// Init starts the initial stage ticker, deferred LLM warmup, and optional background update check when past the age gate.
 func (m *LabModel) Init() tea.Cmd {
 	switch m.stage {
 	case stageAgeGate:
 		return nil
 	case stageSplash:
-		return batchNonNil(m.splashTickCmd(), m.startLLMWarmupCmd())
+		return batchNonNil(m.splashTickCmd(), m.startLLMWarmupCmd(), m.startAutoUpdateCmd())
 	case stageLab:
-		return batchNonNil(m.tickCmd(), m.startLLMWarmupCmd())
+		return batchNonNil(m.tickCmd(), m.startLLMWarmupCmd(), m.startAutoUpdateCmd())
 	default:
 		return m.tickCmd()
 	}
@@ -542,8 +571,10 @@ func (m *LabModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.BlurMsg:
 		m.releaseDrag(false)
 		return m, nil
-	case llmWarmupDoneMsg:
-		m.handleLLMWarmupDone(msg)
+	case llmWarmupDoneMsg, installProgressMsg, installDoneMsg:
+		return m, m.handleAsyncLLMMsg(msg)
+	case autoUpdateDoneMsg:
+		m.handleAutoUpdateDone(msg)
 		return m, nil
 	case splashTickMsg:
 		return m, m.handleSplashTick()
@@ -555,20 +586,40 @@ func (m *LabModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.handleExplainDone(msg)
 	case tea.PasteMsg:
 		return m, m.handlePaste(msg)
-	case tea.MouseClickMsg:
-		return m, m.handleMouseClick(msg)
-	case tea.MouseMotionMsg:
-		m.handleLabMouseMotion(msg)
-		return m, nil
-	case tea.MouseReleaseMsg:
-		m.handleLabMouseRelease(msg)
-		return m, nil
-	case tea.MouseWheelMsg:
-		return m, m.handleMouseWheel(msg)
+	case tea.MouseClickMsg, tea.MouseMotionMsg, tea.MouseReleaseMsg, tea.MouseWheelMsg:
+		return m, m.handleMouseMsg(msg)
 	case tea.KeyPressMsg:
 		return m, m.handleStageKey(msg)
 	}
 	return m, nil
+}
+
+func (m *LabModel) handleAsyncLLMMsg(msg tea.Msg) tea.Cmd {
+	switch msg := msg.(type) {
+	case llmWarmupDoneMsg:
+		m.handleLLMWarmupDone(msg)
+		return nil
+	case installProgressMsg:
+		return m.handleInstallProgress(msg)
+	case installDoneMsg:
+		return m.handleInstallDone(msg)
+	default:
+		return nil
+	}
+}
+
+func (m *LabModel) handleMouseMsg(msg tea.Msg) tea.Cmd {
+	switch msg := msg.(type) {
+	case tea.MouseClickMsg:
+		return m.handleMouseClick(msg)
+	case tea.MouseMotionMsg:
+		m.handleLabMouseMotion(msg)
+	case tea.MouseReleaseMsg:
+		m.handleLabMouseRelease(msg)
+	case tea.MouseWheelMsg:
+		return m.handleMouseWheel(msg)
+	}
+	return nil
 }
 
 func (m *LabModel) handleLabMouseMotion(msg tea.MouseMotionMsg) {
@@ -849,6 +900,26 @@ func (m *LabModel) handleInputEmptyNav(key string) bool {
 	}
 }
 
+func (m *LabModel) handleInputEsc() tea.Cmd {
+	m.releaseDrag(false)
+	switch {
+	case m.installActive:
+		m.cancelLocalLLMInstall()
+		return nil
+	case m.aiLoading:
+		m.cancelAILoading()
+		return nil
+	case m.installErr != "":
+		m.installErr = ""
+		return nil
+	}
+	w, _ := m.termSize()
+	if m.aiPanelOpen && w < wideThreshold {
+		m.closeAI()
+	}
+	return m.setFocus(focusCanvas)
+}
+
 func (m *LabModel) handleInputKey(msg tea.KeyPressMsg) tea.Cmd {
 	key := msg.String()
 	switch key {
@@ -859,16 +930,7 @@ func (m *LabModel) handleInputKey(msg tea.KeyPressMsg) tea.Cmd {
 	case keyTab:
 		return m.setFocus(focusCanvas)
 	case keyEsc:
-		m.releaseDrag(false)
-		if m.aiLoading {
-			m.cancelAILoading()
-			return nil
-		}
-		w, _ := m.termSize()
-		if m.aiPanelOpen && w < wideThreshold {
-			m.closeAI()
-		}
-		return m.setFocus(focusCanvas)
+		return m.handleInputEsc()
 	case "up":
 		m.historyPrev()
 		return nil
@@ -942,8 +1004,16 @@ func (m *LabModel) handleCanvasActionKey(key string) (tea.Cmd, bool) {
 }
 
 func (m *LabModel) dismissAIOnEsc() {
+	if m.installActive {
+		m.cancelLocalLLMInstall()
+		return
+	}
 	if m.aiLoading {
 		m.cancelAILoading()
+		return
+	}
+	if m.installErr != "" {
+		m.installErr = ""
 		return
 	}
 	if m.aiPanelOpen {
@@ -1699,6 +1769,9 @@ func (m *LabModel) isFreeSwayDragging() bool {
 }
 
 func (m *LabModel) handleCanvasAreaClick(w, h, x, y int) tea.Cmd {
+	if cmd := m.handleInstallButtonClick(w, h, x, y); cmd != nil {
+		return cmd
+	}
 	if m.mode == modeFreeSway {
 		if m.freeSwayMouseDown(x, y) && m.input.Value() == "" {
 			return m.setFocus(focusCanvas)
@@ -1801,6 +1874,9 @@ type LabOptions struct {
 	View           render.ViewSpec
 	Lang           config.Lang
 	ConfigPath     string
+	CurrentVersion string
+	AutoUpdate     bool
+	UpdateCheckFn  func(context.Context, string) updater.AutoUpdateResult
 	LLM            *ai.Client
 	InitialStatus  string
 	ShowAgeGate    bool
@@ -1837,6 +1913,22 @@ func RunLabWithOptions(ctx context.Context, opts LabOptions) error {
 	m.llmGuard.setCancel(cancel)
 	m.ensureClient = func(_ context.Context, ao ai.AutoClientOptions) (*ai.Client, func(), string, error) {
 		return ai.EnsureClient(runCtx, ao)
+	}
+	if m.updateCheckFn == nil {
+		m.updateCheckFn = func(uCtx context.Context, curVer string) updater.AutoUpdateResult {
+			mergedCtx, mergedCancel := context.WithCancel(uCtx)
+			defer mergedCancel()
+			stop := context.AfterFunc(runCtx, mergedCancel)
+			defer stop()
+			return updater.AutoUpdate(mergedCtx, updater.Options{CurrentVersion: curVer})
+		}
+	}
+	m.installFn = func(iCtx context.Context, io ai.InstallLocalLLMOptions, onProgress func(ai.InstallProgress)) (*ai.Client, func(), string, error) {
+		mergedCtx, mergedCancel := context.WithCancel(iCtx)
+		defer mergedCancel()
+		stop := context.AfterFunc(runCtx, mergedCancel)
+		defer stop()
+		return ai.InstallLocalLLM(mergedCtx, io, onProgress)
 	}
 	defer m.Cleanup()
 

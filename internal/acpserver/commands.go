@@ -1195,7 +1195,7 @@ func (s *Server) handleModelCommand(ctx context.Context, sess *sessionState) err
 		if cacheErr != nil {
 			cacheDir = "(error: " + cacheErr.Error() + ")"
 		}
-		modelLine := "(not found) — run `yure model pull --url <gguf-url>`"
+		modelLine := "(not found) — run `yure model pull`"
 		if mp, err := ai.ResolveModelPath(s.opts.AutoClientOpts.ModelPath); err == nil {
 			if info, statErr := os.Stat(mp); statErr == nil {
 				modelLine = fmt.Sprintf("`%s` (%.1f MiB)", mp, float64(info.Size())/(1024*1024))

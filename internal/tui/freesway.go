@@ -1059,7 +1059,7 @@ func (m *LabModel) renderFreeSwayControlBlock(rightW int) []string {
 	}
 }
 
-func (m *LabModel) renderFreeSwayRightPane(rightW, bodyH int) []string {
+func (m *LabModel) renderFreeSwayRightPane(leftW, rightW, bodyH int) []string {
 	badgeText, badgeColor := m.llmStatusBadge()
 	badge := m.styleLine(badgeColor, badgeText)
 	title := m.styleLine(colorBright, m.tr("AI の回答", "AI Response"))
@@ -1069,7 +1069,9 @@ func (m *LabModel) renderFreeSwayRightPane(rightW, bodyH int) []string {
 	rows := make([]string, 0, bodyH)
 	rows = append(rows, title+strings.Repeat(" ", gap)+badge)
 	rows = append(rows, m.styleLine(colorBorder, strings.Repeat("─", rightW)))
-	rows = append(rows, m.renderRightAIContent(rightW, plan.aiAreaH)...)
+	aiRows, hit := m.renderRightAIContentWithHit(rightW, plan.aiAreaH, leftW+3, 4)
+	m.installBtnHit = hit
+	rows = append(rows, aiRows...)
 	rows = append(rows, m.renderFreeSwayReleaseBlock(rightW)...)
 	if plan.showControl {
 		rows = append(rows, m.renderFreeSwayControlBlock(rightW)...)
@@ -1102,7 +1104,7 @@ func (m *LabModel) renderFreeSwayLeftPane(leftW, bodyH int) []string {
 func (m *LabModel) renderFreeSwayWideBody(w, bodyH int) []string {
 	leftW, rightW := m.widePaneWidths(w)
 	leftRows := m.renderFreeSwayLeftPane(leftW, bodyH)
-	rightRows := m.renderFreeSwayRightPane(rightW, bodyH)
+	rightRows := m.renderFreeSwayRightPane(leftW, rightW, bodyH)
 	sep := m.styleLine(colorBorder, " │ ")
 	out := make([]string, bodyH)
 	for i := range bodyH {
@@ -1123,9 +1125,14 @@ func (m *LabModel) renderFreeSwayNarrowBody(w, bodyH int) []string {
 	}
 	rows = append(rows, m.styleLine(statusColor, padRightPlain(statusText, w)))
 	rows = append(rows, m.styleLine(colorBorder, strings.Repeat("─", w)))
-	if m.aiLoading || m.aiPanelOpen {
+	switch {
+	case m.installActive || m.installErr != "":
+		bottomRows, hit := m.renderNarrowBottomInstallWithHit(w, 2+len(rows))
+		m.installBtnHit = hit
+		rows = append(rows, bottomRows...)
+	case m.aiLoading || m.aiPanelOpen:
 		rows = append(rows, m.renderNarrowBottomAI(w)...)
-	} else {
+	default:
 		rows = append(rows, m.renderFreeSwayWaveform(w, false)...)
 	}
 	for len(rows) < bodyH {

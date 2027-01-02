@@ -16,6 +16,7 @@ import (
 	"github.com/hibalos/yure/internal/config"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
+	"github.com/hibalos/yure/internal/updater"
 )
 
 // ErrAgeGateDeclined is returned by RunLabWithOptions when the user declines the 18+ age confirmation gate.
@@ -31,12 +32,18 @@ const (
 
 type splashTickMsg time.Time
 
+type autoUpdateDoneMsg struct {
+	res updater.AutoUpdateResult
+}
+
 type llmWarmupDoneMsg struct {
-	client  *ai.Client
-	cleanup func()
-	status  string
-	ready   bool
-	err     error
+	client    *ai.Client
+	cleanup   func()
+	status    string
+	ready     bool
+	hasModel  bool
+	hasServer bool
+	err       error
 }
 
 type ensureClientFunc func(context.Context, ai.AutoClientOptions) (*ai.Client, func(), string, error)
@@ -295,17 +302,55 @@ func (m *LabModel) startLLMWarmupCmd() tea.Cmd {
 				}
 			}
 		}
+		var hasModel, hasServer bool
+		if !ready {
+			_, mpErr := ai.ResolveModelPath(opts.ModelPath)
+			hasModel = mpErr == nil
+			_, spErr := ai.ResolveLlamaServer(opts.ServerBin)
+			hasServer = spErr == nil
+		}
 		if guard != nil && !guard.registerCleanup(cleanup) {
 			return llmWarmupDoneMsg{err: context.Canceled}
 		}
 		return llmWarmupDoneMsg{
-			client:  client,
-			cleanup: cleanup,
-			status:  status,
-			ready:   ready,
-			err:     err,
+			client:    client,
+			cleanup:   cleanup,
+			status:    status,
+			ready:     ready,
+			hasModel:  hasModel,
+			hasServer: hasServer,
+			err:       err,
 		}
 	}
+}
+
+func (m *LabModel) startAutoUpdateCmd() tea.Cmd {
+	if !m.autoUpdate || m.autoUpdateStarted || updater.IsCheckDisabled() {
+		return nil
+	}
+	m.autoUpdateStarted = true
+	curVer := m.currentVersion
+	fn := m.updateCheckFn
+	ctx, cancel := context.WithCancel(context.Background())
+	m.updateCancel = cancel
+	return func() tea.Msg {
+		var res updater.AutoUpdateResult
+		if fn != nil {
+			res = fn(ctx, curVer)
+		} else {
+			res = updater.AutoUpdate(ctx, updater.Options{CurrentVersion: curVer})
+		}
+		return autoUpdateDoneMsg{res: res}
+	}
+}
+
+func (m *LabModel) handleAutoUpdateDone(msg autoUpdateDoneMsg) {
+	notice := m.formatUpdateNotice(msg.res)
+	if notice == "" {
+		return
+	}
+	m.updateNotice = notice
+	m.setStatus(notice)
 }
 
 func (m *LabModel) enterSplash() tea.Cmd {
@@ -318,7 +363,7 @@ func (m *LabModel) enterSplash() tea.Cmd {
 	}
 	m.stage = stageSplash
 	m.splashFrame = 0
-	return batchNonNil(m.splashTickCmd(), m.startLLMWarmupCmd())
+	return batchNonNil(m.splashTickCmd(), m.startLLMWarmupCmd(), m.startAutoUpdateCmd())
 }
 
 func (m *LabModel) enterLab() tea.Cmd {
@@ -330,7 +375,7 @@ func (m *LabModel) enterLab() tea.Cmd {
 	w, _ := m.termSize()
 	m.syncInputAppearance(w)
 	focusCmd := m.setFocus(focusInput)
-	return batchNonNil(m.tickCmd(), m.startLLMWarmupCmd(), focusCmd)
+	return batchNonNil(m.tickCmd(), m.startLLMWarmupCmd(), m.startAutoUpdateCmd(), focusCmd)
 }
 
 func (m *LabModel) acceptAgeGate() tea.Cmd {
@@ -403,7 +448,9 @@ func (m *LabModel) handleLLMWarmupDone(msg llmWarmupDoneMsg) {
 	m.llm = msg.client
 	m.cleanup = msg.cleanup
 	m.llmReady = msg.ready
-	if msg.status != "" {
+	m.installModelFound = msg.hasModel || msg.ready
+	m.installServerFound = msg.hasServer || msg.ready
+	if msg.status != "" && m.updateNotice == "" {
 		m.setStatus(msg.status)
 	}
 }

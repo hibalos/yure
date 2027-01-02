@@ -6,6 +6,7 @@ import (
 	"github.com/hibalos/yure/internal/config"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
+	"github.com/hibalos/yure/internal/updater"
 )
 
 const (
@@ -22,6 +23,25 @@ func (m *LabModel) tr(ja, en string) string {
 		return en
 	}
 	return ja
+}
+
+func (m *LabModel) formatUpdateNotice(res updater.AutoUpdateResult) string {
+	switch res.Status {
+	case updater.AutoUpdateApplied:
+		return m.tr(
+			res.LatestVersion+" へ自動更新しました（次回起動から反映）",
+			"Auto-updated to "+res.LatestVersion+" (restart to apply)",
+		)
+	case updater.AutoUpdateAvailable:
+		return m.tr(
+			"新バージョン "+res.LatestVersion+" あり — 'yure update' で更新",
+			"New version "+res.LatestVersion+" available — run 'yure update'",
+		)
+	case updater.AutoUpdateNoop:
+		return ""
+	default:
+		return ""
+	}
 }
 
 func (m *LabModel) langDisplayValue() string {
@@ -363,6 +383,8 @@ func (m *LabModel) inputPlaceholderText() string {
 
 func (m *LabModel) llmStatusBadge() (text, color string) {
 	switch {
+	case m.installActive:
+		return m.tr("● 導入中", "● Installing"), colorInfo
 	case m.llmWarming || m.aiLoading:
 		return m.tr("● 読込中", "● Loading"), colorWarn
 	case m.llmReady:

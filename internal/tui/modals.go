@@ -21,6 +21,7 @@ const (
 	settingMotion
 	settingSpeed
 	settingLang
+	settingLocalLLM
 	settingStrap
 	settingQuad
 	settingVelocity
@@ -175,9 +176,9 @@ func (m *LabModel) handleSettingsKey(msg tea.KeyPressMsg) tea.Cmd {
 		m.settingsManualScroll = false
 		m.ensureSettingsCursorVisible()
 	case keyLeft, "h":
-		m.adjustSetting(-1)
+		return m.adjustSetting(-1)
 	case keyRight, "l", keyEnter, "space", " ", "　":
-		m.adjustSetting(1)
+		return m.adjustSetting(1)
 	case "0":
 		m.switchToAblationForParts()
 		m.parts = physics.DefaultParts()
@@ -226,7 +227,7 @@ func (m *LabModel) adjustPartSetting(item settingItem, delta int) bool {
 	case settingHistory:
 		m.switchToAblationForParts()
 		m.parts.History = !m.parts.History
-	case settingLens, settingView, settingVolume, settingCondition, settingMotion, settingSpeed, settingLang, settingCount:
+	case settingLens, settingView, settingVolume, settingCondition, settingMotion, settingSpeed, settingLang, settingLocalLLM, settingCount:
 		return false
 	}
 	return true
@@ -247,7 +248,7 @@ func (m *LabModel) adjustSettingNoRecompute(delta int) (handled bool) {
 	case settingLang:
 		m.toggleLang()
 		return true
-	case settingCount:
+	case settingLocalLLM, settingCount:
 		return true
 	case settingLens, settingVolume, settingCondition, settingMotion, settingStrap, settingQuad, settingVelocity, settingForce, settingHistory:
 		return false
@@ -255,9 +256,12 @@ func (m *LabModel) adjustSettingNoRecompute(delta int) (handled bool) {
 	return false
 }
 
-func (m *LabModel) adjustSetting(delta int) {
+func (m *LabModel) adjustSetting(delta int) tea.Cmd {
+	if m.settingsCursor == settingLocalLLM {
+		return m.triggerInstallFromSettings()
+	}
 	if m.adjustSettingNoRecompute(delta) {
-		return
+		return nil
 	}
 	switch m.settingsCursor {
 	case settingLens:
@@ -273,7 +277,7 @@ func (m *LabModel) adjustSetting(delta int) {
 			m.lensIdx = 0
 			m.applyRecompute()
 			m.notifyLeftGarmentLens(physics.Conditions[m.condIdx])
-			return
+			return nil
 		}
 	case settingMotion:
 		if m.mode == modeFreeSway {
@@ -284,12 +288,13 @@ func (m *LabModel) adjustSetting(delta int) {
 		m.simTime = 0
 	case settingStrap, settingQuad, settingVelocity, settingForce, settingHistory:
 		if !m.adjustPartSetting(m.settingsCursor, delta) {
-			return
+			return nil
 		}
-	case settingView, settingSpeed, settingLang, settingCount:
-		return
+	case settingView, settingSpeed, settingLang, settingLocalLLM, settingCount:
+		return nil
 	}
 	m.applyRecompute()
+	return nil
 }
 
 func boolLabelJP(b bool) string {
@@ -338,6 +343,24 @@ func (m *LabModel) settingBoolValue(b bool) string {
 	return boolLabelJP(b)
 }
 
+func (m *LabModel) settingPartLabelValue(item settingItem) (label, value string) {
+	switch item {
+	case settingStrap:
+		return m.tr("ストラップ", "Strap"), m.strapLabel(m.parts.Strap)
+	case settingQuad:
+		return m.tr("2次項", "Quadratic"), boolLabelJP(m.parts.Quad)
+	case settingVelocity:
+		return m.tr("速度項", "Velocity"), m.settingBoolValue(m.parts.Velocity)
+	case settingForce:
+		return m.tr("力の項", "Force"), m.settingBoolValue(m.parts.Force)
+	case settingHistory:
+		return m.tr("履歴項", "History"), boolLabelJP(m.parts.History)
+	case settingLens, settingView, settingVolume, settingCondition, settingMotion, settingSpeed, settingLang, settingLocalLLM, settingCount:
+		return "", ""
+	}
+	return "", ""
+}
+
 func (m *LabModel) settingLabelValue(item settingItem) (label, value string) {
 	hasFEM := false
 	if m.mode == modeCompare {
@@ -358,16 +381,10 @@ func (m *LabModel) settingLabelValue(item settingItem) (label, value string) {
 		return m.tr("再生速度", "Speed"), m.settingSpeedValue()
 	case settingLang:
 		return "言語 / Language", m.langDisplayValue()
-	case settingStrap:
-		return m.tr("ストラップ", "Strap"), m.strapLabel(m.parts.Strap)
-	case settingQuad:
-		return m.tr("2次項", "Quadratic"), boolLabelJP(m.parts.Quad)
-	case settingVelocity:
-		return m.tr("速度項", "Velocity"), m.settingBoolValue(m.parts.Velocity)
-	case settingForce:
-		return m.tr("力の項", "Force"), m.settingBoolValue(m.parts.Force)
-	case settingHistory:
-		return m.tr("履歴項", "History"), boolLabelJP(m.parts.History)
+	case settingLocalLLM:
+		return m.tr("ローカルLLM", "Local LLM"), m.settingsLocalLLMValue()
+	case settingStrap, settingQuad, settingVelocity, settingForce, settingHistory:
+		return m.settingPartLabelValue(item)
 	case settingCount:
 		return "", ""
 	}
@@ -388,6 +405,9 @@ func (m *LabModel) renderSettingsRow(item settingItem, padLeftW, innerW int) (re
 	valSlotW := min(settingsValueSlotW, max(1, innerW-prefixW-2))
 	valStr := padRightPlain(truncateLine(val, valSlotW), valSlotW)
 	row := fmt.Sprintf("%s%s  ‹ %s ›", marker, labelPad, valStr)
+	if item == settingLocalLLM && !m.canTriggerLocalLLMInstall() {
+		row = fmt.Sprintf("%s%s    %s  ", marker, labelPad, valStr)
+	}
 	color := ""
 	if selected {
 		color = colorAccent
@@ -452,7 +472,7 @@ func (m *LabModel) settingsInnerRows(padLeftW, innerW int) (rows []string, rawHi
 	padLeft := strings.Repeat(" ", padLeftW)
 	rows = make([]string, 0, settingCount+1)
 	rawHits = make([]settingsRowHit, 0, settingCount+1)
-	for item := settingLens; item <= settingLang; item++ {
+	for item := settingLens; item <= settingLocalLLM; item++ {
 		if item == m.settingsCursor {
 			focusIdx = len(rows)
 		}
@@ -559,15 +579,17 @@ func (m *LabModel) handleSettingsClick(msg tea.MouseClickMsg) tea.Cmd {
 		if msg.Y != rh.y {
 			continue
 		}
+		if rh.item == settingLocalLLM && msg.X >= rh.rowX0 && msg.X < rh.rowX1 {
+			m.settingsCursor = rh.item
+			return m.triggerInstallFromSettings()
+		}
 		if msg.X >= rh.prevX0 && msg.X < rh.prevX1 {
 			m.settingsCursor = rh.item
-			m.adjustSetting(-1)
-			return nil
+			return m.adjustSetting(-1)
 		}
 		if msg.X >= rh.nextX0 && msg.X < rh.nextX1 {
 			m.settingsCursor = rh.item
-			m.adjustSetting(1)
-			return nil
+			return m.adjustSetting(1)
 		}
 		if msg.X >= rh.rowX0 && msg.X < rh.rowX1 {
 			m.settingsCursor = rh.item

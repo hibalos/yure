@@ -36,6 +36,7 @@ type Config struct {
 	DefaultCondition string
 	Splash           bool
 	AutoLLM          bool
+	AutoUpdate       bool
 	Model            string
 	LLMURL           string
 }
@@ -48,6 +49,7 @@ func Default() Config {
 		DefaultCondition: physics.CondNone,
 		Splash:           true,
 		AutoLLM:          true,
+		AutoUpdate:       true,
 		Model:            "",
 		LLMURL:           "",
 	}
@@ -184,6 +186,7 @@ default_volume = %s
 default_condition = %q
 splash = %t
 auto_llm = %t
+auto_update = %t
 model = %q
 llm_url = %q
 `,
@@ -192,6 +195,7 @@ llm_url = %q
 		cfg.DefaultCondition,
 		cfg.Splash,
 		cfg.AutoLLM,
+		cfg.AutoUpdate,
 		cfg.Model,
 		cfg.LLMURL,
 	)
@@ -244,7 +248,7 @@ func applyTOMLKey(cfg *Config, key, rawVal string) error {
 			return err
 		}
 		return SetKey(cfg, key, val)
-	case "default_volume", "splash", "auto_llm":
+	case "default_volume", "splash", "auto_llm", "auto_update":
 		return SetKey(cfg, key, rawVal)
 	default:
 		return fmt.Errorf("unknown config key %q", key)
@@ -448,8 +452,10 @@ func SetKey(cfg *Config, key, value string) error {
 		return setBoolKey(&cfg.Splash, k, value)
 	case "auto_llm":
 		return setBoolKey(&cfg.AutoLLM, k, value)
+	case "auto_update":
+		return setBoolKey(&cfg.AutoUpdate, k, value)
 	default:
-		return fmt.Errorf("unknown config key %q (allowed: lang, default_volume, default_condition, splash, auto_llm, model, llm_url)", k)
+		return fmt.Errorf("unknown config key %q (allowed: lang, default_volume, default_condition, splash, auto_llm, auto_update, model, llm_url)", k)
 	}
 }
 

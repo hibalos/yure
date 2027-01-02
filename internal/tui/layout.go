@@ -850,16 +850,22 @@ func (m *LabModel) appendWrappedStyled(out []string, text, color string, rightW 
 	return out
 }
 
-func (m *LabModel) renderRightDefaultContent(rightW, aiAreaH int) []string {
+func (m *LabModel) renderRightDefaultContentWithHit(rightW, aiAreaH, originX, originY int) ([]string, rectHit) {
 	out := make([]string, 0, aiAreaH)
+	var hit rectHit
 	out = append(out, m.styleLine(colorMuted, padRightPlain(m.tr("下の入力欄から質問や操作ができます。", "Use the input bar below to ask."), rightW)))
+	if m.canOfferLocalLLMInstall() && aiAreaH >= 2 {
+		lbl := m.installButtonLabel(rightW)
+		hit = rectHit{x0: originX, x1: originX + lipgloss.Width(lbl), y: originY + len(out), valid: true}
+		out = append(out, m.styleLine(colorAccent, padRightPlain(lbl, rightW)))
+	}
 	if m.mode == modeFreeSway {
 		if aiAreaH >= 4 {
 			out = append(out, "")
 			hint := m.tr("「比較モードに戻して」「ダンスにして」などの指示も送れます。", "Ask physics questions or say 'compare mode' / 'dance'.")
 			out = m.appendWrappedStyled(out, hint, colorMuted, rightW)
 		}
-		return out
+		return out, hit
 	}
 	isInterp := m.active != nil && m.active.Interpolated
 	if m.useTwoColumnNoFEM() {
@@ -875,7 +881,7 @@ func (m *LabModel) renderRightDefaultContent(rightW, aiAreaH int) []string {
 			noFEM := m.tr(noFEMNote, "No FEM reference for this case; comparing models directly.")
 			out = m.appendWrappedStyled(out, noFEM, colorMuted, rightW)
 		}
-		return out
+		return out, hit
 	}
 	if isInterp {
 		if aiAreaH >= 6 {
@@ -883,7 +889,7 @@ func (m *LabModel) renderRightDefaultContent(rightW, aiAreaH int) []string {
 		}
 		out = m.appendWrappedStyled(out, m.interpolatedNote(), m.interpHintColor(), rightW)
 	}
-	return out
+	return out, hit
 }
 
 func compactAITitle(title string) string {
@@ -946,9 +952,14 @@ func (m *LabModel) renderRightOpenAI(rightW, aiAreaH int) []string {
 	return out
 }
 
-func (m *LabModel) renderRightAIContent(rightW, aiAreaH int) []string {
+func (m *LabModel) renderRightAIContentWithHit(rightW, aiAreaH, originX, originY int) ([]string, rectHit) {
 	var out []string
+	var hit rectHit
 	switch {
+	case m.installActive:
+		out = m.renderInstallProgressLines(rightW, aiAreaH)
+	case m.installErr != "":
+		out, hit = m.renderInstallErrorLines(rightW, aiAreaH, originX, originY)
 	case m.aiLoading:
 		msg := m.formatAILoadingStatus()
 		out = []string{
@@ -958,15 +969,15 @@ func (m *LabModel) renderRightAIContent(rightW, aiAreaH int) []string {
 	case m.aiPanelOpen && m.aiText != "":
 		out = m.renderRightOpenAI(rightW, aiAreaH)
 	default:
-		out = m.renderRightDefaultContent(rightW, aiAreaH)
+		out, hit = m.renderRightDefaultContentWithHit(rightW, aiAreaH, originX, originY)
 	}
 	for len(out) < aiAreaH {
 		out = append(out, strings.Repeat(" ", rightW))
 	}
-	return out[:aiAreaH]
+	return out[:aiAreaH], hit
 }
 
-func (m *LabModel) renderWideRightPane(rightW, bodyH int) []string {
+func (m *LabModel) renderWideRightPane(leftW, rightW, bodyH int) []string {
 	badgeText, badgeColor := m.llmStatusBadge()
 	badge := m.styleLine(badgeColor, badgeText)
 	title := m.styleLine(colorBright, m.tr("AI の回答", "AI Response"))
@@ -976,7 +987,9 @@ func (m *LabModel) renderWideRightPane(rightW, bodyH int) []string {
 	rows := make([]string, 0, bodyH)
 	rows = append(rows, title+strings.Repeat(" ", gap)+badge)
 	rows = append(rows, m.styleLine(colorBorder, strings.Repeat("─", rightW)))
-	rows = append(rows, m.renderRightAIContent(rightW, plan.aiAreaH)...)
+	aiRows, hit := m.renderRightAIContentWithHit(rightW, plan.aiAreaH, leftW+3, 4)
+	m.installBtnHit = hit
+	rows = append(rows, aiRows...)
 
 	if len(plan.legendLines) > 0 {
 		rows = append(rows, m.styleLine(colorBorder, strings.Repeat("─", rightW)))
@@ -1003,7 +1016,7 @@ func (m *LabModel) renderWideBody(w, bodyH int) []string {
 	leftW, rightW := m.widePaneWidths(w)
 	withSummary := m.showWideSummary(w, bodyH)
 	leftRows := m.renderWideLeftPane(leftW, bodyH, withSummary)
-	rightRows := m.renderWideRightPane(rightW, bodyH)
+	rightRows := m.renderWideRightPane(leftW, rightW, bodyH)
 	sep := m.styleLine(colorBorder, " │ ")
 	out := make([]string, bodyH)
 	for i := range bodyH {
@@ -1012,8 +1025,9 @@ func (m *LabModel) renderWideBody(w, bodyH int) []string {
 	return out
 }
 
-func (m *LabModel) renderNarrowGuideColumn(guideW, totalRows int) []string {
+func (m *LabModel) renderNarrowGuideColumnWithHit(guideW, totalRows, originX, originY int) ([]string, rectHit) {
 	out := make([]string, 0, totalRows)
+	var hit rectHit
 	out = append(out, m.styleLine(colorAccent, padRightPlain(m.tr("いまの図の読みかた", "Reading this view"), guideW)))
 	for _, line := range m.legendLines() {
 		for _, wl := range wrapJapanese(line, max(8, guideW)) {
@@ -1042,10 +1056,15 @@ func (m *LabModel) renderNarrowGuideColumn(guideW, totalRows int) []string {
 		badgeText, badgeColor := m.llmStatusBadge()
 		out = append(out, padStyledRight(m.styleLine(badgeColor, "AI "+badgeText), guideW))
 	}
+	if m.canOfferLocalLLMInstall() && !m.installActive && m.installErr == "" && len(out) < totalRows {
+		lbl := m.installButtonLabel(guideW)
+		hit = rectHit{x0: originX, x1: originX + lipgloss.Width(lbl), y: originY + len(out), valid: true}
+		out = append(out, m.styleLine(colorAccent, padRightPlain(lbl, guideW)))
+	}
 	for len(out) < totalRows {
 		out = append(out, strings.Repeat(" ", guideW))
 	}
-	return out[:totalRows]
+	return out[:totalRows], hit
 }
 
 func (m *LabModel) renderNarrowBottomAI(w int) []string {
@@ -1090,7 +1109,8 @@ func (m *LabModel) renderNarrowBody(w, bodyH int) []string {
 		colW := max(14, (w-5)/3)
 		fig := render.LabColumns(cols, m.labFigureOptions(colW, canvasH, colGap, primaryIdx, statLabel))
 		guideW := max(10, w-fig.PanelWidth-3)
-		guideRows := m.renderNarrowGuideColumn(guideW, 1+canvasH+3)
+		guideRows, hit := m.renderNarrowGuideColumnWithHit(guideW, 1+canvasH+3, fig.PanelWidth+3, 3)
+		m.installBtnHit = hit
 		sep := m.styleLine(colorBorder, " │ ")
 
 		rows = append(rows, m.renderLeftSubheader(w, fig.MMPerDot))
@@ -1116,9 +1136,14 @@ func (m *LabModel) renderNarrowBody(w, bodyH int) []string {
 	}
 
 	rows = append(rows, m.styleLine(colorBorder, strings.Repeat("─", w)))
-	if m.aiLoading || m.aiPanelOpen {
+	switch {
+	case m.installActive || m.installErr != "":
+		bottomRows, hit := m.renderNarrowBottomInstallWithHit(w, 2+len(rows))
+		m.installBtnHit = hit
+		rows = append(rows, bottomRows...)
+	case m.aiLoading || m.aiPanelOpen:
 		rows = append(rows, m.renderNarrowBottomAI(w)...)
-	} else {
+	default:
 		for _, line := range render.LabStripsWithLabels(m.stripTrace(), w, m.cursor, m.useColor, m.labStripLabels(false)) {
 			rows = append(rows, padStyledRight(line, w))
 		}
@@ -1183,6 +1208,7 @@ func (m *LabModel) renderFooterLine(w int) string {
 }
 
 func (m *LabModel) viewLab() (string, *tea.Cursor) {
+	m.installBtnHit = rectHit{}
 	if m.active == nil {
 		return "loading...\n", nil
 	}

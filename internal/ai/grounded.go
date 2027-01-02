@@ -310,7 +310,7 @@ var (
 	validCLISubcmds = map[string]struct{}{
 		"fig": {}, "lab": {}, "fold": {}, "sweep": {}, "doctor": {},
 		"ask": {}, "model": {}, "config": {}, "dataset": {}, "acp": {},
-		"version": {},
+		"update": {}, "version": {},
 	}
 	validCLIFlags = map[string]struct{}{
 		"adult": {}, "yes": {}, "no-splash": {}, "lang": {},
@@ -318,7 +318,7 @@ var (
 		"plane": {}, "lens": {}, keyAxis: {}, "freq": {}, "amp": {},
 		"compare": {}, "axes": {}, "freqs": {}, "amps": {},
 		"llm-url": {}, "model": {}, "no-auto-llm": {},
-		"url": {}, "out": {}, "o": {}, "seed": {}, "help": {}, "h": {},
+		"url": {}, "out": {}, "o": {}, "seed": {}, "check": {}, "help": {}, "h": {},
 		"version": {}, "v": {},
 	}
 

@@ -108,3 +108,28 @@ Full license texts are distributed with each module in the Go module cache.
 | `github.com/xo/terminfo` (`v1.0.0`) | MIT | Copyright (c) 2016 Anmol Sethi |
 | `github.com/atotto/clipboard` (`v0.1.4`) | BSD-3-Clause | Copyright (c) 2013 Ato Araki. All rights reserved. |
 | `github.com/bits-and-blooms/bitset` (`v1.24.6`) | BSD-3-Clause | Copyright (c) 2014 the bitset authors. All rights reserved. |
+
+---
+
+## Optional Local LLM Components (Not Bundled in Binary)
+
+The following third-party components are **not** embedded in the `yure` binary.
+They are downloaded into yure's cache directory only when the user explicitly
+runs `yure model pull` or clicks the one-click local LLM install button in the TUI.
+
+### edama-petit-0.1-31b-a3b (Base Model for `edama-yure-m20-v2.gguf`)
+
+- Source: `third-intelligence/edama-petit-0.1-31b-a3b` (Third Intelligence)
+- License: Apache License 2.0
+- Note: The optional quantized model `edama-yure-m20-v2.gguf` is fine-tuned and
+  derived from `third-intelligence/edama-petit-0.1-31b-a3b` under the Apache
+  License 2.0.
+
+### llama.cpp (`ggml-org/llama.cpp`)
+
+- Repository: https://github.com/ggml-org/llama.cpp
+- Release pinned for optional auto-install: `b13895`
+- License: MIT License
+- Note: Only downloaded into yure's runtime cache when no existing
+  `llama-server` executable is detected on the system; system `PATH` is not
+  modified.

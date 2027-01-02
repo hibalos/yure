@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,8 +18,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/hibalos/yure/internal/config"
 )
 
 const (
@@ -31,7 +27,7 @@ const (
 	defaultGraceTimeout    = 2 * time.Second
 	healthPollInterval     = 100 * time.Millisecond
 	maxCapturedStderrBytes = 4096
-	modelFileV2            = "edama-yure-m20-v2.gguf"
+	modelFileV2            = DefaultModelFilename
 	modelFileV1            = "edama-yure-m20-v1.gguf"
 	goosWindows            = "windows"
 	llamaServerBin         = "llama-server"
@@ -222,8 +218,8 @@ func lookUpLlamaServer(goos string, lookPath func(string) (string, error)) (stri
 }
 
 func llamaServerFallbacks(goos string) []string {
+	var out []string
 	if goos == goosWindows {
-		var out []string
 		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
 			out = append(out,
 				filepath.Join(localApp, "llama.cpp", llamaServerExe),
@@ -237,9 +233,10 @@ func llamaServerFallbacks(goos string) []string {
 		if profile := strings.TrimSpace(os.Getenv("USERPROFILE")); profile != "" {
 			out = append(out, filepath.Join(profile, "scoop", "shims", llamaServerExe))
 		}
-		return out
+	} else {
+		out = append(out, "/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server")
 	}
-	return []string{"/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"}
+	return append(out, runtimeServerFallbackPaths(goos)...)
 }
 
 func resolveLlamaServerForOS(
@@ -502,6 +499,7 @@ func StartManagedServer(ctx context.Context, opts SidecarOptions) (*ManagedServe
 		"--log-disable",
 	}
 	cmd := exec.CommandContext(procCtx, serverBin, args...) //nolint:gosec // serverBin and modelPath are resolved local paths for llama-server sidecar
+	cmd.Env = sidecarEnv(os.Environ(), serverBin, runtime.GOOS)
 	configureProcessGroup(cmd)
 
 	stderrTail := &tailBuffer{max: maxCapturedStderrBytes}
@@ -566,7 +564,7 @@ func EnsureClient(ctx context.Context, opts AutoClientOptions) (client *Client, 
 	modelPath, err := ResolveModelPath(opts.ModelPath)
 	if err != nil {
 		note = fmt.Sprintf(
-			"[yure] local LLM model not found (%v); falling back to offline mode. Run `yure model status` or `yure model pull --url <gguf-url>`.",
+			"[yure] local LLM model not found (%v); falling back to offline mode. Run `yure model status` or `yure model pull`.",
 			err,
 		)
 		return baseClient, noop, note, nil
@@ -598,144 +596,8 @@ func EnsureClient(ctx context.Context, opts AutoClientOptions) (client *Client, 
 	return NewClient(srv.URL()), func() { _ = srv.Close() }, note, nil
 }
 
-type progressWriter struct {
-	w         io.Writer
-	total     int64
-	written   int64
-	lastPrint int64
-}
-
-func (p *progressWriter) Write(b []byte) (int, error) {
-	n := len(b)
-	p.written += int64(n)
-	const step = 16 * 1024 * 1024
-	if p.w != nil && (p.written-p.lastPrint >= step || (p.total > 0 && p.written == p.total)) {
-		p.lastPrint = p.written
-		if p.total > 0 {
-			_, _ = fmt.Fprintf(p.w, "\rdownloaded %.1f / %.1f MiB", float64(p.written)/(1024*1024), float64(p.total)/(1024*1024))
-		} else {
-			_, _ = fmt.Fprintf(p.w, "\rdownloaded %.1f MiB", float64(p.written)/(1024*1024))
-		}
-	}
-	return n, nil
-}
-
-const minGGUFHeaderBytes = 24
-
-func validateGGUFFile(path string) error {
-	f, err := os.Open(filepath.Clean(path))
-	if err != nil {
-		return fmt.Errorf("open downloaded model file: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat downloaded model file: %w", err)
-	}
-	if info.Size() < minGGUFHeaderBytes {
-		return fmt.Errorf("invalid GGUF file: size %d bytes is smaller than minimum header (%d bytes)", info.Size(), minGGUFHeaderBytes)
-	}
-	var hdr [8]byte
-	if _, err := io.ReadFull(f, hdr[:]); err != nil {
-		return fmt.Errorf("read GGUF header: %w", err)
-	}
-	if string(hdr[0:4]) != "GGUF" {
-		return errors.New("invalid GGUF file: missing GGUF magic header")
-	}
-	ver := binary.LittleEndian.Uint32(hdr[4:8])
-	if ver != 2 && ver != 3 {
-		return fmt.Errorf("invalid GGUF file: unsupported version %d (expected 2 or 3)", ver)
-	}
-	return nil
-}
-
-func writeStreamToFile(ctx context.Context, srcURL string, f *os.File, progress io.Writer) (int64, error) {
-	safeURL := config.SanitizeURL(srcURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srcURL, nil)
-	if err != nil {
-		_ = f.Close()
-		return 0, fmt.Errorf("build download request for %s: %s", safeURL, sanitizeNetErr(err))
-	}
-	httpClient := &http.Client{}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		_ = f.Close()
-		return 0, fmt.Errorf("download model from %s: %s", safeURL, sanitizeNetErr(err))
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		_ = f.Close()
-		return 0, fmt.Errorf("download model %s HTTP %d: %s", safeURL, resp.StatusCode, resp.Status)
-	}
-
-	var dst io.Writer = f
-	if progress != nil {
-		dst = io.MultiWriter(f, &progressWriter{w: progress, total: resp.ContentLength})
-	}
-	written, copyErr := io.Copy(dst, resp.Body)
-	if progress != nil && written > 0 {
-		_, _ = fmt.Fprintln(progress)
-	}
-	if copyErr != nil {
-		_ = f.Close()
-		return 0, fmt.Errorf("download model stream: %w", copyErr)
-	}
-	if written == 0 {
-		_ = f.Close()
-		return 0, errors.New("downloaded model file is empty")
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return 0, fmt.Errorf("sync model file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return 0, fmt.Errorf("close model file: %w", err)
-	}
-	return written, nil
-}
-
 // PullModel downloads a GGUF file over HTTP(S) to a unique temp file, validates its header,
 // and atomically renames it into place so existing models stay intact on failure.
 func PullModel(ctx context.Context, srcURL, dstPath string, progress io.Writer) error {
-	safeURL := config.SanitizeURL(srcURL)
-	parsed, err := url.Parse(strings.TrimSpace(srcURL))
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return fmt.Errorf("invalid model URL %q (expected http:// or https://)", safeURL)
-	}
-	if strings.TrimSpace(dstPath) == "" {
-		return errors.New("destination model path must not be empty")
-	}
-	dir := filepath.Dir(dstPath)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("create model directory: %w", err)
-	}
-
-	tmp, err := os.CreateTemp(dir, ".yure-pull-*.part")
-	if err != nil {
-		return fmt.Errorf("create temp model file: %w", err)
-	}
-	partPath := tmp.Name()
-	removePart := true
-	defer func() {
-		if removePart {
-			_ = os.Remove(partPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp model file: %w", err)
-	}
-
-	if _, err := writeStreamToFile(ctx, parsed.String(), tmp, progress); err != nil {
-		return err
-	}
-	if err := validateGGUFFile(partPath); err != nil {
-		return err
-	}
-	if err := os.Rename(partPath, dstPath); err != nil {
-		return fmt.Errorf("finalize model file: %w", err)
-	}
-	removePart = false
-	return nil
+	return PullModelWithOptions(ctx, srcURL, dstPath, PullModelOptions{ProgressWriter: progress})
 }

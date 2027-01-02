@@ -36,32 +36,54 @@ go install github.com/hibalos/yure/cmd/yure@latest
 
 ---
 
+## Updates (`yure update` & Auto-Update)
+
+- **Automatic background update (TUI)**: After passing the 18+ age gate, `yure` checks `releases/latest` at most once every 6 hours (3s timeout, silent on offline/network errors). If a newer strict SemVer release is available and the executable directory is writable, it downloads the release archive and `checksums.txt`, verifies SHA-256, atomically replaces the binary, and shows a quiet status-bar notice (`Auto-updated to vX.Y.Z (restart to apply)`). If the install directory is read-only (e.g. Homebrew or `/usr/local/bin`), it shows an update hint instead without crashing. Non-interactive CLI subcommands and `yure acp` never run background update checks.
+- **Disable auto-update**: Run `yure config set auto_update false` or set `YURE_NO_UPDATE_CHECK=1`.
+- **Manual update**:
+
+```sh
+yure update --check           # check only (does not modify binary)
+yure update                   # download, SHA-256 verify, and atomically replace
+yure update --version v0.1.1  # install an explicit release tag (also works from dev builds)
+```
+
+---
+
 ## Local AI Model: Download & Usage (Optional, ~499 MiB)
 
 `yure` works **completely offline out of the box** (all physics simulations, 60 Hz Free Sway, and the embedded 26-card OpenOPPAI encyclopedia + rule-based TUI control work without any model).
 
 To enable the local micro-LLM (`edama-yure-m20-v2.gguf`, ~499 MiB — pruned & fine-tuned from `third-intelligence/edama-petit-0.1-31b-a3b`, Apache-2.0):
 
-### 1. Download the Official Model (`edama-yure-m20-v2.gguf`)
+### Fastest Route: One-Click Install Inside the TUI
+
+Launch `yure` and click **`[Install Local LLM (~500MB)]`** in the right pane (on narrow `80×24` 3-column screens where the right pane is hidden, open Settings via `Tab → s` or clicking `Set›` in the top control bar → **`Local LLM`**).
+
+- Reuses an existing `llama-server` if already installed; otherwise downloads and caches official `ggml-org/llama.cpp b13895` locally (SHA-256 verified, without modifying your `PATH`).
+- Downloads `edama-yure-m20-v2.gguf` with SHA-256 and GGUF v2/v3 header validation.
+- Starts the sidecar immediately with no restart required (`● Ready`).
+
+### CLI Route (`yure model pull`)
 
 ```sh
-yure model pull --url https://github.com/hibalos/yure/releases/download/models-v2/edama-yure-m20-v2.gguf
+# Download official edama-yure-m20-v2.gguf (URL omitted; pinned SHA-256 + GGUF header verified)
+yure model pull
+
+# Or pull a custom model URL and verify its SHA-256 digest
+yure model pull --url https://example.com/custom.gguf --sha256 <hex> --out /path/to/model.gguf
+
+# Check detected model, llama-server, cache dir, and runtime dir
+yure model status
 ```
 
-- Verified SHA-256: `8af4be51bd59010a5d97084437462f034972ecdfc950f4595667d1183938aaac`
-- Downloads into your local cache (`~/.cache/yure/models/edama-yure-m20-v2.gguf` or OS cache dir) with GGUF v2/v3 header validation and atomic file replacement.
+- Verified SHA-256 for `edama-yure-m20-v2.gguf`: `8af4be51bd59010a5d97084437462f034972ecdfc950f4595667d1183938aaac`
+- Saved into your local cache (`~/.cache/yure/models/edama-yure-m20-v2.gguf` or OS cache dir) with atomic file replacement.
+- Manual `llama-server` setup (optional, also needed on Intel Mac `darwin/amd64`): `brew install llama.cpp` on macOS, or place a binary from [ggml-org/llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) on `PATH` (or set `YURE_LLAMA_SERVER=/path/to/llama-server`).
 
-### 2. Install `llama-server` (if not already installed)
-
-- **macOS (Homebrew)**: `brew install llama.cpp`
-- **Linux / Windows**: Download a prebuilt `llama-server` binary from [ggml-org/llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) and place it on `PATH` (or set `YURE_LLAMA_SERVER=/path/to/llama-server`).
-
-### 3. Verify & Use
+### Use
 
 ```sh
-# Check detected model and llama-server paths
-yure model status
-
 # Launch TUI — yure auto-starts llama-server in the background and shuts it down on exit
 yure
 
@@ -86,6 +108,7 @@ Paste this block to your agent:
 You have `yure` installed on PATH (a Pure Go 2D soft-tissue biomechanics CLI porting NatuPy).
 Install if missing: `curl -fsSL https://raw.githubusercontent.com/hibalos/yure/main/install.sh | sh`
 (Windows: `irm https://raw.githubusercontent.com/hibalos/yure/main/install.ps1 | iex`).
+Update to the latest release: `yure update` (or check only: `yure update --check`).
 
 Always pass `--adult` for non-interactive commands (interactive TUI `yure` requires a TTY and exits immediately when stdin is piped).
 Useful non-interactive commands:
@@ -99,8 +122,9 @@ Useful non-interactive commands:
   yure doctor <motion.csv>
 - Natural-language experiment & OpenOPPAI encyclopedia (add `--no-auto-llm` for instant offline deterministic mode):
   yure ask --adult --lang en "<question>"
-- Optional 499 MiB local micro-LLM setup:
-  yure model pull --url https://github.com/hibalos/yure/releases/download/models-v2/edama-yure-m20-v2.gguf
+- Optional 499 MiB local micro-LLM setup (URL omitted, pinned SHA-256 verified):
+  yure model pull
+  yure model status
 ```
 
 ### Option B: ACP (Agent Client Protocol) Server for Zed / T3 Code / ACP Clients
@@ -142,14 +166,15 @@ Useful non-interactive commands:
 - **Component Ablation**: Replace the 12 one-sided straps with bidirectional linear springs (`Linear Twin`), or toggle quadratic, velocity, forcing, and history terms in real time to observe the exact mm RMSE delta against FEM.
 - **2D Scientific Terminal Visualizations**:
   - `yure` / `yure lab`: Interactive workbench with a unified clickable header (`[Compare] Free`, `[Japanese] EN` / `[JA] EN`) and control bar (volume `◀/▶`, garments, view, motion/speed, settings).
-    - **Compare Mode**: 30 fps synchronized playback, frame stepping, part ablation, 5 views (`SIDE PROFILE (Z-Y)` → `FRONT MESH (X-Y)` → `ORBIT FRONT (X-Y)` → `ORBIT SIDE (Z-Y)` → `PHASE (Y-Vy)`), 4 lenses (`ablation` / `garment` / `fps` / `physbone`), `[f]` FEM jump, `[s]` settings modal (`+/-` for ±10 mL interpolation, language persistence), `[?]` help modal, 19-point heatmap, baseline pin comparison, `experiment.toml` + Markdown export, and an always-visible `AI ›` bar backed by a 26-card OpenOPPAI knowledge base.
+    - **Compare Mode**: 30 fps synchronized playback, frame stepping, part ablation, 5 views (`SIDE PROFILE (Z-Y)` → `FRONT MESH (X-Y)` → `ORBIT FRONT (X-Y)` → `ORBIT SIDE (Z-Y)` → `PHASE (Y-Vy)`), 4 lenses (`ablation` / `garment` / `fps` / `physbone`), `[f]` FEM jump, `[s]` settings modal (`+/-` for ±10 mL interpolation, language persistence, one-click Local LLM install), `[?]` help modal, 19-point heatmap, baseline pin comparison, `experiment.toml` + Markdown export, and an always-visible `AI ›` bar backed by a 26-card OpenOPPAI knowledge base.
     - **Free Sway Mode (60 Hz)**: Drag directly on the Braille canvas to apply a virtual force vector (chest-frame approximation, not local contact FEM), release to observe real-time damped sway and 3D `< 1 mm` settling time, click / `i` for a uniform vertical impulse, `←`/`→` for horizontal impulse, and `r` to reset to rest.
   - `yure fig`: Static 3-column Braille comparison (`FEM Ref` vs. `NatuPy` vs. `Linear Twin`, fixed `mm/dot` 1:1 aspect ratio) with `PtP`, `vs FEM %`, and top active strap tension strip. Supports `--lens ablation|garment|fps|physbone` and `--view profile|mesh|orbit`.
   - `yure fold`: Half-cycle inverted overlay and vertical asymmetry index $AI = (U-D)/(U+D)$.
   - `yure sweep`: 2D nonlinear resonance map (frequency × drive amplitude × axis) with dual `Hz / BPM` axis, `RUN 162–180 BPM (★168)` band, resting natural frequency `f₁`, and `--compare bra --axes x,y,z` attenuation heatmaps (`--amps 1,5,10,15,20` default).
   - `yure doctor`: Diagnostics for motion-drive CSVs (gravity `-9.80665`, axis orientation, cm/m confusion, low fps, and zero-angular-velocity translation-only tracking).
   - `yure ask`: Natural-language experiment runner & OpenOPPAI encyclopedia with local `llama-server` + GBNF grammar + 26-card RAG + deterministic consistency guards (automatic fallback on numeric/evidence contradictions, repetition, or leaked JSON), multi-volume comparison, and `--lang auto|ja|en`.
-  - `yure config`: Persistent configuration (`path` / `show` / `set <key> <value>`) for language (`auto|ja|en`), default volume/condition, splash, and local LLM settings.
+  - `yure config`: Persistent configuration (`path` / `show` / `set <key> <value>`) for language (`auto|ja|en`), default volume/condition, splash, `auto_llm`, `auto_update`, and local LLM settings.
+  - `yure update`: Verified self-update (`--check`, `--version vX.Y.Z`) across all 6 release targets (`darwin/{arm64,amd64}`, `linux/{amd64,arm64}`, `windows/{amd64,arm64}`).
 
 ## Build & CLI Examples
 
@@ -181,6 +206,11 @@ go build -o yure ./cmd/yure
 ./yure config show
 ./yure config set lang en
 ./yure config set default_volume 500
+./yure config set auto_update false
+
+# 6) Check or apply self-update
+./yure update --check
+./yure update
 ```
 
 ## Scientific Integrity & Scope Notes

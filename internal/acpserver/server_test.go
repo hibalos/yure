@@ -294,8 +294,8 @@ func TestInitialize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("default Initialize failed: %v", err)
 	}
-	if DefaultVersion != "0.1.0" || defResp.AgentInfo == nil || defResp.AgentInfo.Version != "0.1.0" {
-		t.Fatalf("expected default AgentInfo.Version 0.1.0, got %+v (DefaultVersion=%q)", defResp.AgentInfo, DefaultVersion)
+	if DefaultVersion != "0.1.1" || defResp.AgentInfo == nil || defResp.AgentInfo.Version != "0.1.1" {
+		t.Fatalf("expected default AgentInfo.Version 0.1.1, got %+v (DefaultVersion=%q)", defResp.AgentInfo, DefaultVersion)
 	}
 }
 

@@ -30,6 +30,7 @@ func TestSaveLoadRoundTripAndComments(t *testing.T) {
 		DefaultCondition: "bra",
 		Splash:           false,
 		AutoLLM:          false,
+		AutoUpdate:       false,
 		Model:            "/Users/test/my models/edama #1.gguf",
 		LLMURL:           "http://127.0.0.1:8088",
 	}
@@ -66,7 +67,7 @@ llm_url = ""
 	if err != nil {
 		t.Fatalf("ParseTOML(commented) err = %v", err)
 	}
-	if parsed.Lang != "ja" || parsed.DefaultVolume != 680.5 || parsed.DefaultCondition != "sports" || parsed.AutoLLM || parsed.Model != "/tmp/a # b.gguf" {
+	if parsed.Lang != "ja" || parsed.DefaultVolume != 680.5 || parsed.DefaultCondition != "sports" || parsed.AutoLLM || !parsed.AutoUpdate || parsed.Model != "/tmp/a # b.gguf" {
 		t.Fatalf("unexpected commented parse: %+v", parsed)
 	}
 }
@@ -179,6 +180,7 @@ func TestSetKey(t *testing.T) {
 		{"default_condition", "ブラ"},
 		{"splash", "false"},
 		{"auto_llm", "false"},
+		{"auto_update", "false"},
 		{"model", "/tmp/m.gguf"},
 		{"llm_url", "https://localhost:8443"},
 	} {
@@ -186,9 +188,24 @@ func TestSetKey(t *testing.T) {
 			t.Fatalf("SetKey(%q, %q) err = %v", kv[0], kv[1], err)
 		}
 	}
-	if cfg.Lang != "en" || cfg.DefaultVolume != 500 || cfg.DefaultCondition != "bra" ||
-		cfg.Splash || cfg.AutoLLM || cfg.Model != "/tmp/m.gguf" || cfg.LLMURL != "https://localhost:8443" {
-		t.Fatalf("unexpected cfg after SetKey: %+v", cfg)
+	want := Config{
+		Lang:             "en",
+		DefaultVolume:    500,
+		DefaultCondition: "bra",
+		Splash:           false,
+		AutoLLM:          false,
+		AutoUpdate:       false,
+		Model:            "/tmp/m.gguf",
+		LLMURL:           "https://localhost:8443",
+	}
+	if cfg != want {
+		t.Fatalf("cfg after SetKey = %+v, want %+v", cfg, want)
+	}
+	if err := SetKey(&cfg, "auto_update", "true"); err != nil || !cfg.AutoUpdate {
+		t.Fatalf("SetKey(auto_update, true) = (%t, %v)", cfg.AutoUpdate, err)
+	}
+	if err := SetKey(&cfg, "auto_update", "yes"); err == nil {
+		t.Fatal("expected error for non-strict bool auto_update=yes")
 	}
 	if err := SetKey(&cfg, "unknown", "x"); err == nil {
 		t.Fatal("expected error for unknown key")

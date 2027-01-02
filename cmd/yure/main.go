@@ -27,6 +27,7 @@ import (
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/render"
 	"github.com/hibalos/yure/internal/tui"
+	"github.com/hibalos/yure/internal/updater"
 	"github.com/mattn/go-runewidth"
 	"golang.org/x/term"
 	"golang.org/x/text/unicode/norm"
@@ -37,7 +38,7 @@ func init() {
 }
 
 // version is overridden at release build time via -ldflags "-X main.version=vX.Y.Z".
-var version = "v0.1.0"
+var version = "v0.1.1"
 
 func usage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `yure — 2D TUI biomechanics workbench for soft-tissue motion physics (NatuPy Go port)
@@ -50,10 +51,11 @@ Usage:
   yure sweep   --adult [--lang auto|ja|en] [--volume 743.54] [--condition none] [--axis y] [--compare bra|sports|bikini] [--axes x,y,z] [--freqs 1:5.5:0.25] [--amps 1,5,10,15,20]
   yure doctor  <motion.csv>
   yure ask     --adult [--lang auto|ja|en] [--lens ablation|garment|fps|physbone] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm] "<question>"
-  yure model   status|path|pull [--url <url>] [--out <path>] [--model <path>]
+  yure model   status|path|pull [--url <url>] [--sha256 <hex>] [--out <path>] [--model <path>]
   yure config  show|path|set <key> <value>
   yure dataset --adult [-o train/data] [--seed 42]
   yure acp     [--adult] [--lang auto|ja|en] [--llm-url http://127.0.0.1:8080] [--model <path>] [--no-auto-llm]
+  yure update  [--check] [--version vX.Y.Z]
   yure version | --version | -v
 
 Notes:
@@ -81,13 +83,14 @@ const (
 )
 
 type cliIO struct {
-	in       io.Reader
-	out      io.Writer
-	err      io.Writer
-	isTTY    bool
-	useColor bool
-	langFlag string
-	runLabFn func(context.Context, tui.LabOptions) error
+	in          io.Reader
+	out         io.Writer
+	err         io.Writer
+	isTTY       bool
+	useColor    bool
+	langFlag    string
+	runLabFn    func(context.Context, tui.LabOptions) error
+	updaterOpts *updater.Options
 }
 
 func isTerminalFile(f *os.File) bool {
@@ -137,6 +140,7 @@ func resolveAdult(adultFlag bool, ioCfg cliIO) (bool, error) {
 }
 
 func mainCode() int {
+	updater.CleanupOldBinary()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ioCfg := cliIO{
@@ -246,6 +250,18 @@ func runWithIO(ctx context.Context, argv []string, ioCfg cliIO) error {
 	return dispatchCommand(ctx, cmd, args, ioCfg)
 }
 
+func runVersion(args []string, ioCfg cliIO) error {
+	if len(args) > 0 {
+		if isHelpArg(args[0]) {
+			usage(ioCfg.out)
+			return nil
+		}
+		return fmt.Errorf("unexpected extra arguments: %v", args)
+	}
+	_, err := fmt.Fprintf(ioCfg.out, "yure %s\n", version)
+	return err
+}
+
 func dispatchCommand(ctx context.Context, cmd string, args []string, ioCfg cliIO) error {
 	switch cmd {
 	case "fig":
@@ -268,16 +284,10 @@ func dispatchCommand(ctx context.Context, cmd string, args []string, ioCfg cliIO
 		return runDataset(args, ioCfg)
 	case "acp":
 		return runACP(ctx, args, ioCfg)
+	case "update":
+		return runUpdate(ctx, args, ioCfg)
 	case "-v", "--version", "version":
-		if len(args) > 0 {
-			if isHelpArg(args[0]) {
-				usage(ioCfg.out)
-				return nil
-			}
-			return fmt.Errorf("unexpected extra arguments: %v", args)
-		}
-		_, err := fmt.Fprintf(ioCfg.out, "yure %s\n", version)
-		return err
+		return runVersion(args, ioCfg)
 	case "-h", flagHelp, cmdHelp:
 		usage(ioCfg.out)
 		return nil
@@ -527,14 +537,16 @@ func buildLabOptions(
 		showSplash = !noSplash
 	}
 	return tui.LabOptions{
-		VolumeML:    v,
-		Condition:   c,
-		Motion:      motion,
-		View:        spec,
-		Lang:        config.ResolveLangFromEnv(effLang, cfg),
-		ConfigPath:  cfgPath,
-		ShowAgeGate: showAgeGate,
-		ShowSplash:  showSplash,
+		VolumeML:       v,
+		Condition:      c,
+		Motion:         motion,
+		View:           spec,
+		Lang:           config.ResolveLangFromEnv(effLang, cfg),
+		ConfigPath:     cfgPath,
+		CurrentVersion: version,
+		AutoUpdate:     cfg.AutoUpdate,
+		ShowAgeGate:    showAgeGate,
+		ShowSplash:     showSplash,
 		AutoClientOpts: &ai.AutoClientOptions{
 			LLMURL:    effLLMURL,
 			ModelPath: effModel,
@@ -890,7 +902,7 @@ func runAsk(ctx context.Context, args []string, ioCfg cliIO) error {
 }
 
 func inferGGUFName(srcURL string) string {
-	const fallbackName = "edama-yure-m20-v2.gguf"
+	const fallbackName = ai.DefaultModelFilename
 	parsed, err := url.Parse(srcURL)
 	if err != nil {
 		return fallbackName
@@ -902,11 +914,29 @@ func inferGGUFName(srcURL string) string {
 	return base
 }
 
+func resolveModelPullSource(urlFlag, envURL, shaFlag string) (srcURL, expectedSHA string) {
+	srcURL = strings.TrimSpace(urlFlag)
+	if srcURL == "" {
+		srcURL = strings.TrimSpace(envURL)
+	}
+	if srcURL == "" {
+		srcURL = ai.DefaultModelURL
+	}
+	expectedSHA = strings.TrimSpace(shaFlag)
+	if expectedSHA == "" && srcURL == ai.DefaultModelURL {
+		expectedSHA = ai.DefaultModelSHA256
+	}
+	return srcURL, expectedSHA
+}
+
 func modelUsage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `Usage:
   yure model status [--model <path>]
   yure model path   [--model <path>]
-  yure model pull   [--url <url>] [--out <path>]
+  yure model pull   [--url <url>] [--sha256 <hex>] [--out <path>]
+
+When --url and YURE_MODEL_URL are omitted, pull downloads the official
+edama-yure-m20-v2.gguf model and verifies its pinned SHA-256 digest.
 `)
 }
 
@@ -951,7 +981,12 @@ func runModelStatus(args []string, stdout, stderr io.Writer) error {
 	if cacheErr != nil {
 		cacheDir = "(error: " + cacheErr.Error() + ")"
 	}
-	modelLine := "(not found) — run `yure model pull --url <gguf-url>`"
+	runtimeDir, rtErr := ai.DefaultRuntimeDir()
+	if rtErr != nil {
+		runtimeDir = "(error: " + rtErr.Error() + ")"
+	}
+	cachedServerPath, cachedSrvErr := ai.DefaultRuntimeServerPath()
+	modelLine := "(not found) — run `yure model pull`"
 	if mp, err := ai.ResolveModelPath(effModel); err == nil {
 		if info, statErr := os.Stat(mp); statErr == nil {
 			modelLine = fmt.Sprintf("%s (%.1f MiB)", mp, float64(info.Size())/(1024*1024))
@@ -959,11 +994,14 @@ func runModelStatus(args []string, stdout, stderr io.Writer) error {
 			modelLine = mp
 		}
 	}
-	serverLine := "(not found) — install llama.cpp"
+	serverLine := "(not found) — install llama.cpp or use the TUI install button"
 	if sp, err := ai.ResolveLlamaServer(""); err == nil {
 		serverLine = sp
+		if cachedSrvErr == nil && filepath.Clean(sp) == filepath.Clean(cachedServerPath) {
+			serverLine += " (cached runtime)"
+		}
 	}
-	_, err = fmt.Fprintf(stdout, "Model       : %s\nllama-server: %s\nCache dir   : %s\n", modelLine, serverLine, cacheDir)
+	_, err = fmt.Fprintf(stdout, "Model       : %s\nllama-server: %s\nCache dir   : %s\nRuntime dir : %s\n", modelLine, serverLine, cacheDir, runtimeDir)
 	return err
 }
 
@@ -994,7 +1032,8 @@ func runModelPath(args []string, stdout, stderr io.Writer) error {
 func runModelPull(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("model pull", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	urlFlag := fs.String("url", "", "HTTP(S) URL to edama-yure GGUF (or set YURE_MODEL_URL)")
+	urlFlag := fs.String("url", "", "HTTP(S) URL to edama-yure GGUF (defaults to official release; or set YURE_MODEL_URL)")
+	shaFlag := fs.String("sha256", "", "expected SHA-256 hex digest (defaults to official pinned digest)")
 	outFlag := fs.String("out", "", "destination path for downloaded GGUF")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -1002,15 +1041,10 @@ func runModelPull(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 		return err
 	}
-	srcURL := strings.TrimSpace(*urlFlag)
-	if srcURL == "" {
-		srcURL = strings.TrimSpace(os.Getenv("YURE_MODEL_URL"))
+	if err := rejectExtraArgs(fs); err != nil {
+		return err
 	}
-	if srcURL == "" {
-		_, _ = fmt.Fprintln(stderr, "Usage: yure model pull --url <https://.../edama-yure-m20-v2.gguf> [--out <path>]")
-		_, _ = fmt.Fprintln(stderr, "Or set YURE_MODEL_URL environment variable.")
-		return errors.New("missing model URL (--url or YURE_MODEL_URL)")
-	}
+	srcURL, expectedSHA := resolveModelPullSource(*urlFlag, os.Getenv("YURE_MODEL_URL"), *shaFlag)
 	dstPath := strings.TrimSpace(*outFlag)
 	if dstPath == "" {
 		cacheDir, err := ai.DefaultModelDir()
@@ -1019,7 +1053,10 @@ func runModelPull(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 		dstPath = filepath.Join(cacheDir, inferGGUFName(srcURL))
 	}
-	if err := ai.PullModel(ctx, srcURL, dstPath, stderr); err != nil {
+	if err := ai.PullModelWithOptions(ctx, srcURL, dstPath, ai.PullModelOptions{
+		ExpectedSHA256: expectedSHA,
+		ProgressWriter: stderr,
+	}); err != nil {
 		return err
 	}
 	info, err := os.Stat(dstPath) //nolint:gosec // user-specified output path for downloaded GGUF
@@ -1086,7 +1123,7 @@ func configUsage(w io.Writer) {
   yure config set <key> <value>
 
 Keys: lang (auto|ja|en), default_volume (100.0–984.55), default_condition (none|bra|bikini|sports),
-      splash (true|false), auto_llm (true|false), model (<path>), llm_url (<url>)
+      splash (true|false), auto_llm (true|false), auto_update (true|false), model (<path>), llm_url (<url>)
 `)
 }
 
@@ -1127,8 +1164,8 @@ func runConfigShow(args []string, ioCfg cliIO) error {
 	}
 	_, err = fmt.Fprintf(
 		ioCfg.out,
-		"path              : %s (%s)\neffective_lang    : %s\nlang              : %s\ndefault_volume    : %s\ndefault_condition : %s\nsplash            : %t\nauto_llm          : %t\nmodel             : %s\nllm_url           : %s\n",
-		cfgPath, state, effLang, cfg.Lang, physics.FormatVolume(cfg.DefaultVolume), cfg.DefaultCondition, cfg.Splash, cfg.AutoLLM, modelStr, urlStr,
+		"path              : %s (%s)\neffective_lang    : %s\nlang              : %s\ndefault_volume    : %s\ndefault_condition : %s\nsplash            : %t\nauto_llm          : %t\nauto_update       : %t\nmodel             : %s\nllm_url           : %s\n",
+		cfgPath, state, effLang, cfg.Lang, physics.FormatVolume(cfg.DefaultVolume), cfg.DefaultCondition, cfg.Splash, cfg.AutoLLM, cfg.AutoUpdate, modelStr, urlStr,
 	)
 	return err
 }
@@ -1234,4 +1271,114 @@ func runACP(ctx context.Context, args []string, ioCfg cliIO) error {
 		Stderr:  ioCfg.err,
 		Version: strings.TrimPrefix(version, "v"),
 	})
+}
+
+func recordUpdateCacheBestEffort(opts updater.Options, latest string) {
+	cachePath := strings.TrimSpace(opts.CachePath)
+	if cachePath == "" {
+		var err error
+		cachePath, err = updater.DefaultCachePath()
+		if err != nil {
+			return
+		}
+	}
+	now := time.Now()
+	if opts.Now != nil {
+		now = opts.Now()
+	}
+	_ = updater.RecordCheck(cachePath, now, latest)
+}
+
+func formatUpdateError(err error) error {
+	if errors.Is(err, updater.ErrNotWritable) {
+		return fmt.Errorf("permission denied: cannot overwrite executable directory (%w). If yure was installed via Homebrew or into a root-managed path, update using that package manager or run with appropriate permissions", err)
+	}
+	return err
+}
+
+func applyTargetUpdate(ctx context.Context, ioCfg cliIO, opts updater.Options, target string, checkOnly bool) error {
+	if checkOnly {
+		if updater.IsSemVer(opts.CurrentVersion) {
+			cmpRes, err := updater.CompareVersions(opts.CurrentVersion, target)
+			if err == nil && cmpRes >= 0 {
+				_, err = fmt.Fprintf(ioCfg.out, "yure %s is already up to date (target %s).\n", opts.CurrentVersion, target)
+				return err
+			}
+		}
+		_, err := fmt.Fprintf(ioCfg.out, "Update available: %s -> %s (run 'yure update --version %s' to install)\n", opts.CurrentVersion, target, target)
+		return err
+	}
+	opts.TargetVersion = target
+	res, err := updater.SelfUpdate(ctx, opts)
+	if err != nil {
+		return formatUpdateError(err)
+	}
+	recordUpdateCacheBestEffort(opts, res.TargetVersion)
+	_, err = fmt.Fprintf(ioCfg.out, "Updated yure %s -> %s\n", opts.CurrentVersion, res.TargetVersion)
+	return err
+}
+
+func runUpdate(ctx context.Context, args []string, ioCfg cliIO) error {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	fs.SetOutput(ioCfg.err)
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(ioCfg.err, "Usage: yure update [--check] [--version vX.Y.Z]")
+		fs.PrintDefaults()
+	}
+	checkOnly := fs.Bool("check", false, "check for a newer release without modifying the binary")
+	targetFlag := fs.String("version", "", "install an explicit release version (vX.Y.Z)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if err := rejectExtraArgs(fs); err != nil {
+		return err
+	}
+
+	opts := updater.Options{CurrentVersion: version}
+	if ioCfg.updaterOpts != nil {
+		opts = *ioCfg.updaterOpts
+		if strings.TrimSpace(opts.CurrentVersion) == "" {
+			opts.CurrentVersion = version
+		}
+	}
+
+	if strings.TrimSpace(*targetFlag) != "" {
+		target, err := updater.NormalizeExplicitVersion(*targetFlag)
+		if err != nil {
+			return err
+		}
+		return applyTargetUpdate(ctx, ioCfg, opts, target, *checkOnly)
+	}
+
+	latest, err := updater.CheckLatest(ctx, opts)
+	if err != nil {
+		return err
+	}
+	recordUpdateCacheBestEffort(opts, latest)
+	if !updater.IsSemVer(opts.CurrentVersion) {
+		_, err := fmt.Fprintf(ioCfg.out, "Current version %s is not a release build (latest: %s). Run 'yure update --version %s' to install explicitly.\n", opts.CurrentVersion, latest, latest)
+		return err
+	}
+	cmpRes, err := updater.CompareVersions(opts.CurrentVersion, latest)
+	if err != nil {
+		return err
+	}
+	if cmpRes >= 0 {
+		_, err = fmt.Fprintf(ioCfg.out, "yure %s is already up to date.\n", opts.CurrentVersion)
+		return err
+	}
+	if *checkOnly {
+		_, err = fmt.Fprintf(ioCfg.out, "Update available: %s -> %s (run 'yure update' to install)\n", opts.CurrentVersion, latest)
+		return err
+	}
+	opts.TargetVersion = latest
+	res, err := updater.SelfUpdate(ctx, opts)
+	if err != nil {
+		return formatUpdateError(err)
+	}
+	_, err = fmt.Fprintf(ioCfg.out, "Updated yure %s -> %s\n", opts.CurrentVersion, res.TargetVersion)
+	return err
 }

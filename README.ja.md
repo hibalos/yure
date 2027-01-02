@@ -36,32 +36,54 @@ go install github.com/hibalos/yure/cmd/yure@latest
 
 ---
 
+## アップデート方法（`yure update` ＆ 自動アップデート）
+
+- **TUI 自動アップデート**：18 歳以上の年齢確認ゲート通過後、`yure` は 6 時間ごとに最大 1 回 `releases/latest` をバックグラウンドで確認します（3 秒タイムアウト・オフライン時は無音スキップ）。厳密な SemVer の新バージョンがあり実行ファイル配置先へ書き込み可能な場合は、SHA-256 検証付きで自動取得・原子的置換を行い、ステータスバーに 1 行通知（`v0.1.x へ自動更新しました（次回起動から反映）`）を出します。Homebrew や `/usr/local/bin` など権限がない配置先ではクラッシュせず案内のみ表示します。`yure acp` やワンショット CLI サブコマンドでは自動チェックを行いません。
+- **自動アップデートの無効化**：`yure config set auto_update false` または環境変数 `YURE_NO_UPDATE_CHECK=1` で無効化できます。
+- **手動アップデート**：
+
+```sh
+yure update --check           # 更新の有無のみ確認（バイナリ非変更）
+yure update                   # ダウンロード・SHA-256 検証・原子的差し替え
+yure update --version v0.1.1  # 指定バージョンのインストール（dev ビルドからの明示指定も可）
+```
+
+---
+
 ## ローカル AI モデルのダウンロードと使い方（任意・約 499 MiB）
 
 `yure` は **モデルなし・完全オフラインでもそのまま動作します**（物理シミュレーション・60Hz 自由揺れ・26 枚カードの OpenOPPAI 生き字引 RAG・ルールベース TUI 操作はすべて単体で完結）。
 
 さらに専用チューニング済みの国産極小モデル `edama-yure-m20-v2.gguf`（約 499 MiB、`third-intelligence/edama-petit-0.1-31b-a3b` / Apache-2.0 ベース）を使う場合は以下の手順で導入できます：
 
-### 1. 公式モデルのダウンロード
+### 最短ルート：TUI 上のワンクリック導入ボタン
+
+`yure` を起動し、右ペインの **`[ローカルLLMを導入 (約500MB)]`** ボタンをクリックするだけです（右ペインが隠れる狭幅 `80×24` の 3 列表示時は、上部バーの `設定›` をクリックするか `Tab → s` で設定モーダルを開き **`ローカルLLM`** から実行できます）。
+
+- 既存の `llama-server` があればそのまま再利用し、未導入時のみ公式 `ggml-org/llama.cpp b13895` をキャッシュディレクトリへ自動取得します（SHA-256 検証済み・システム `PATH` は汚しません）。
+- `edama-yure-m20-v2.gguf` を SHA-256 ＆ GGUF v2/v3 ヘッダー検証付きで保存します。
+- 完了後は再起動不要でそのまま sidecar を起動し、`● 準備完了` になります。
+
+### CLI ルート（`yure model pull`）
 
 ```sh
-yure model pull --url https://github.com/hibalos/yure/releases/download/models-v2/edama-yure-m20-v2.gguf
+# 公式 edama-yure-m20-v2.gguf を取得（URL 省略可・固定 SHA-256 ＆ GGUF ヘッダー検証付き）
+yure model pull
+
+# 任意のカスタムモデル URL を検証付きで取得する場合
+yure model pull --url https://example.com/custom.gguf --sha256 <hex> --out /path/to/model.gguf
+
+# モデル・llama-server・キャッシュ先・ランタイム配置先の状態確認
+yure model status
 ```
 
-- 検証済み SHA-256：`8af4be51bd59010a5d97084437462f034972ecdfc950f4595667d1183938aaac`
-- キャッシュ先（`~/.cache/yure/models/edama-yure-m20-v2.gguf` または OS 標準キャッシュ）へ GGUF v2/v3 ヘッダー検証＆原子的置換で保存されます。
+- `edama-yure-m20-v2.gguf` 検証済み SHA-256：`8af4be51bd59010a5d97084437462f034972ecdfc950f4595667d1183938aaac`
+- キャッシュ先（`~/.cache/yure/models/edama-yure-m20-v2.gguf` または OS 標準キャッシュ）へ原子的置換で保存されます。
+- 手動で `llama-server` を導入する場合（Intel Mac `darwin/amd64` を含む）：macOS は `brew install llama.cpp`、Linux / Windows は [ggml-org/llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) から取得して `PATH` に配置するか、`YURE_LLAMA_SERVER=/path/to/llama-server` を設定してください。
 
-### 2. `llama-server` の導入（未導入の場合のみ）
-
-- **macOS（Homebrew）**：`brew install llama.cpp`
-- **Linux / Windows**：[ggml-org/llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) から `llama-server` を取得して `PATH` へ配置（または環境変数 `YURE_LLAMA_SERVER=/path/to/llama-server` で指定）。
-
-### 3. 確認と使い方
+### 使い方
 
 ```sh
-# モデルと llama-server の検出状態を確認
-yure model status
-
 # TUI 起動（モデルと llama-server が揃っていれば裏で自動起動し、終了時に自動停止します）
 yure
 
@@ -87,6 +109,7 @@ yure ask --adult "743mLの走行で下に沈まない理由を線形バネと比
 未導入なら以下でインストールできます：
 - macOS / Linux: curl -fsSL https://raw.githubusercontent.com/hibalos/yure/main/install.sh | sh
 - Windows: irm https://raw.githubusercontent.com/hibalos/yure/main/install.ps1 | iex
+最新版への更新: `yure update`（確認のみ: `yure update --check`）。
 
 非対話コマンドでは必ず `--adult` を付けてください（引数なし `yure` は対話 TTY 専用でパイプ入力時は即終了します）。
 よく使う非対話コマンド：
@@ -100,8 +123,9 @@ yure ask --adult "743mLの走行で下に沈まない理由を線形バネと比
   yure doctor <motion.csv>
 - 自然言語での実験＆OpenOPPAI 生き字引（`--no-auto-llm` で即オフライン決定論回答）：
   yure ask --adult "<質問>"
-- 任意ローカル LLM（499 MiB GGUF）の取得：
-  yure model pull --url https://github.com/hibalos/yure/releases/download/models-v2/edama-yure-m20-v2.gguf
+- 任意ローカル LLM（499 MiB GGUF）の取得（URL 省略可・固定 SHA-256 検証付き）：
+  yure model pull
+  yure model status
 ```
 
 ### 方法 B：ACP（Agent Client Protocol）サーバーとして接続（Zed / T3 Code 等）
@@ -142,14 +166,15 @@ yure ask --adult "743mLの走行で下に沈まない理由を線形バネと比
 - **Pure Go 移植 & 数値検証済み**：NatuPy `validation/results.csv` 全 52 ケースを `0.0011 mm` 以内で再現（`go test ./internal/physics`）。
 - **部品を外して解剖する（Ablation）**：12 本の片方向ストラップを両方向線形バネ（Linear Twin）に差し替えたり、二次項・速度項・外力項・履歴補正をリアルタイムに ON/OFF して、FEM との RMSE 差を mm 単位で観測可能。
 - **2D TUI ならではの科学可視化**：
-  - `yure` / `yure lab`：30fps 同期再生・コマ送り・部品 ON/OFF・`Tab` による入力 ⇄ 図フォーカス切替・`w` による 5 ビュー切替（`SIDE PROFILE (Z-Y)` → `FRONT MESH (X-Y)` → `ORBIT FRONT (X-Y)` → `ORBIT SIDE (Z-Y)` → `PHASE (Y-Vy)`）・`l` による 4 レンズ切替・`f` による FEM 参照ケースジャンプ（ダンス ⇄ 走行）・`s` 設定モーダル（`+/-` で ±10 mL 補間・言語保存、`a` でモデル部品直開）・`?` ヘルプモーダル・19 点マップ・ピン比較・`experiment.toml` & Markdown 出力・常駐 `AI ›` 入力欄＆26枚アトミックカード生き字引パネル
+  - `yure` / `yure lab`：30fps 同期再生・コマ送り・部品 ON/OFF・`Tab` による入力 ⇄ 図フォーカス切替・`w` による 5 ビュー切替（`SIDE PROFILE (Z-Y)` → `FRONT MESH (X-Y)` → `ORBIT FRONT (X-Y)` → `ORBIT SIDE (Z-Y)` → `PHASE (Y-Vy)`）・`l` による 4 レンズ切替・`f` による FEM 参照ケースジャンプ（ダンス ⇄ 走行）・`s` 設定モーダル（`+/-` で ±10 mL 補間・言語保存・ワンクリックローカル LLM 導入、`a` でモデル部品直開）・`?` ヘルプモーダル・19 点マップ・ピン比較・`experiment.toml` & Markdown 出力・常駐 `AI ›` 入力欄＆26枚アトミックカード生き字引パネル
     - **自由揺れモード**：60Hz リアルタイム計算でキャンバス内ドラッグによる仮想外力＆リリース後の自由減衰計測、クリック／`i` で縦衝撃、`←`/`→` で水平衝撃、`r` で静止状態へリセット可能（胸郭駆動近似であり局所接触 FEM ではありません）
   - `yure fig`：FEM 正解 / NatuPy / 線形双子の 3 列 Braille 比較（mm/dot 固定・1:1 縦横比）＋`PtP` / `vs FEM %` 差分＋上位アクティブストラップ張力帯
   - `yure fold`：上下半周期の反転重ね合わせ図 & 上下非対称指数 $AI = (U-D)/(U+D)$
   - `yure sweep`：周波数 × 加振強度 × 軸の 2D 非線形共振マップ（`Hz / BPM` 二段軸・`RUN 162–180 BPM (★168)` 帯・静止固有振動数 `f₁` マーカー）。`--compare bra --axes x,y,z` で軸別抑制率ヒートマップ（`ΔGain %`）を描画（既定 `--amps 1,5,10,15,20`）
   - `yure doctor`：モーション CSV の軸・重力（`-9.80665`）・cm/m 混同・fps 不足・角速度ゼロ（映像追跡の並進のみ入力）チェック
   - `yure ask`：ローカル `llama-server`（極小 `edama` 等）＋ GBNF 文法制約＋ 26 枚アトミックカード RAG＋確定値整合性ガード（矛盾/文字反復/幻覚フラグ検出時は Go 製決定論的サマリーへ自動フォールバック）・複数体積同時比較・範囲外体積エラー・明示モーション保持・`--lang auto|ja|en` 対応
-  - `yure config`：`path` / `show` / `set <key> <value>` で言語（`auto|ja|en`）・既定体積/条件・スプラッシュ・LLM 設定を永続管理
+  - `yure config`：`path` / `show` / `set <key> <value>` で言語（`auto|ja|en`）・既定体積/条件・スプラッシュ・`auto_llm`・`auto_update`・LLM 設定を永続管理
+  - `yure update`：全 6 ターゲット（`darwin/{arm64,amd64}`, `linux/{amd64,arm64}`, `windows/{amd64,arm64}`）対応の検証付き自己アップデート（`--check`, `--version vX.Y.Z`）
 
 ## ビルドと実行例
 
@@ -181,6 +206,11 @@ go build -o yure ./cmd/yure
 ./yure config show
 ./yure config set lang en
 ./yure config set default_volume 500
+./yure config set auto_update false
+
+# 6) 自己アップデートの確認・適用
+./yure update --check
+./yure update
 ```
 
 ## 注意事項（科学的誠実さ）

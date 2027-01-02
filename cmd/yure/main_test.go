@@ -1,10 +1,15 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +18,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hibalos/yure/internal/ai"
 	"github.com/hibalos/yure/internal/physics"
 	"github.com/hibalos/yure/internal/tui"
+	"github.com/hibalos/yure/internal/updater"
 )
 
 const (
@@ -31,10 +38,12 @@ func TestMain(m *testing.M) {
 	origLang, hadLang := os.LookupEnv("YURE_LANG")
 	origURL, hadURL := os.LookupEnv("YURE_LLM_URL")
 	origModel, hadModel := os.LookupEnv("YURE_MODEL")
+	origNoUpdate, hadNoUpdate := os.LookupEnv(updater.EnvNoUpdateCheck)
 	_ = os.Setenv("XDG_CONFIG_HOME", tmpCfg)
 	_ = os.Unsetenv("YURE_LANG")
 	_ = os.Unsetenv("YURE_LLM_URL")
 	_ = os.Unsetenv("YURE_MODEL")
+	_ = os.Setenv(updater.EnvNoUpdateCheck, "1")
 	code := m.Run()
 	restore := func(k, v string, ok bool) {
 		if ok {
@@ -47,6 +56,7 @@ func TestMain(m *testing.M) {
 	restore("YURE_LANG", origLang, hadLang)
 	restore("YURE_LLM_URL", origURL, hadURL)
 	restore("YURE_MODEL", origModel, hadModel)
+	restore(updater.EnvNoUpdateCheck, origNoUpdate, hadNoUpdate)
 	_ = os.RemoveAll(tmpCfg)
 	os.Exit(code)
 }
@@ -123,6 +133,7 @@ func TestRunSubcommands(t *testing.T) {
 		cmdModel      = "model"
 		cmdConfig     = "config"
 		subPath       = "path"
+		subPull       = "pull"
 		flagAdult     = "--adult"
 		flagVolume    = "--volume"
 		flagCond      = "--condition"
@@ -132,6 +143,7 @@ func TestRunSubcommands(t *testing.T) {
 		flagHelp      = "--help"
 		flagLLMURL    = "--llm-url"
 		flagNoAutoLLM = "--no-auto-llm"
+		flagURL       = "--url"
 		volRef        = "743.54"
 	)
 
@@ -172,7 +184,8 @@ func TestRunSubcommands(t *testing.T) {
 		{name: "ask_missing_adult_skips_sidecar", args: []string{cmdAsk, flagModel, "/nonexistent/model.gguf", "test"}, wantErr: true},
 		{name: "model_usage_error", args: []string{cmdModel}, wantStderr: "yure model status", wantErr: true},
 		{name: "model_path_missing", args: []string{cmdModel, subPath, flagModel, "/nonexistent/model.gguf"}, wantErr: true},
-		{name: "model_pull_missing_url", args: []string{cmdModel, "pull"}, wantStderr: "YURE_MODEL_URL", wantErr: true},
+		{name: "model_pull_help", args: []string{cmdModel, subPull, flagHelp}, wantStderr: "official release"},
+		{name: "model_pull_invalid_url", args: []string{cmdModel, subPull, flagURL, "ftp://invalid.example/m.gguf"}, wantErr: true},
 		{name: "dataset_missing_adult", args: []string{"dataset"}, wantErr: true},
 	}
 
@@ -204,13 +217,15 @@ func TestRunModelCommands(t *testing.T) {
 
 	const (
 		cmdModel  = "model"
+		subPull   = "pull"
 		flagModel = "--model"
+		flagURL   = "--url"
 	)
 	var stdout, stderr bytes.Buffer
 	if err := run(t.Context(), []string{cmdModel, "status", flagModel, fakeGGUF}, &stdout, &stderr, false); err != nil {
 		t.Fatalf("model status failed: %v (stderr=%s)", err, stderr.String())
 	}
-	for _, want := range []string{"Model       :", fakeGGUF, "llama-server:", "Cache dir   :"} {
+	for _, want := range []string{"Model       :", fakeGGUF, "llama-server:", "Cache dir   :", "Runtime dir :"} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("model status missing %q:\n%s", want, stdout.String())
 		}
@@ -245,7 +260,7 @@ func TestRunModelCommands(t *testing.T) {
 	pullDst := filepath.Join(dir, "downloaded.gguf")
 	stdout.Reset()
 	stderr.Reset()
-	if err := run(t.Context(), []string{cmdModel, "pull", "--url", srv.URL + "/edama-yure-m20-v2.gguf", "--out", pullDst}, &stdout, &stderr, false); err != nil {
+	if err := run(t.Context(), []string{cmdModel, subPull, flagURL, srv.URL + "/edama-yure-m20-v2.gguf", "--out", pullDst}, &stdout, &stderr, false); err != nil {
 		t.Fatalf("model pull failed: %v (stderr=%s)", err, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), pullDst) {
@@ -254,6 +269,41 @@ func TestRunModelCommands(t *testing.T) {
 	got, err := os.ReadFile(pullDst) //nolint:gosec // reads test output under t.TempDir()
 	if err != nil || !bytes.Equal(got, wantGGUF) {
 		t.Fatalf("unexpected downloaded file: len=%d err=%v", len(got), err)
+	}
+
+	// Verify --sha256 accepts matching digest and rejects mismatching digest.
+	sum := sha256.Sum256(wantGGUF)
+	hexSum := hex.EncodeToString(sum[:])
+	shaDst := filepath.Join(dir, "verified.gguf")
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(t.Context(), []string{cmdModel, subPull, flagURL, srv.URL + "/m.gguf", "--sha256", hexSum, "--out", shaDst}, &stdout, &stderr, false); err != nil {
+		t.Fatalf("model pull --sha256 valid failed: %v (stderr=%s)", err, stderr.String())
+	}
+	badDst := filepath.Join(dir, "bad.gguf")
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(t.Context(), []string{cmdModel, subPull, flagURL, srv.URL + "/m.gguf", "--sha256", strings.Repeat("0", 64), "--out", badDst}, &stdout, &stderr, false); !errors.Is(err, ai.ErrChecksumMismatch) {
+		t.Fatalf("expected ErrChecksumMismatch for bad --sha256, got %v", err)
+	}
+	if _, statErr := os.Stat(badDst); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected bad.gguf not to be created, statErr=%v", statErr)
+	}
+}
+
+func TestResolveModelPullSourceDefaults(t *testing.T) {
+	t.Parallel()
+	src, sha := resolveModelPullSource("", "", "")
+	if src != ai.DefaultModelURL || sha != ai.DefaultModelSHA256 {
+		t.Fatalf("default source=(%q,%q), want (%q,%q)", src, sha, ai.DefaultModelURL, ai.DefaultModelSHA256)
+	}
+	srcEnv, shaEnv := resolveModelPullSource("", "https://example.com/env.gguf", "")
+	if srcEnv != "https://example.com/env.gguf" || shaEnv != "" {
+		t.Fatalf("env source=(%q,%q)", srcEnv, shaEnv)
+	}
+	srcFlag, shaFlag := resolveModelPullSource("https://example.com/flag.gguf", "https://example.com/env.gguf", "abcd")
+	if srcFlag != "https://example.com/flag.gguf" || shaFlag != "abcd" {
+		t.Fatalf("flag source=(%q,%q)", srcFlag, shaFlag)
 	}
 }
 
@@ -441,6 +491,7 @@ func TestRunConfigSubcommandsAndDefaults(t *testing.T) {
 		cmdFig     = "fig"
 		cmdFold    = "fold"
 		subPath    = "path"
+		subShow    = "show"
 		subSet     = "set"
 		flagAdult  = "--adult"
 		flagVolume = "--volume"
@@ -456,11 +507,15 @@ func TestRunConfigSubcommandsAndDefaults(t *testing.T) {
 	mustRunCapture(t, []string{cmdConfig, subSet, "lang", "en"})
 	mustRunCapture(t, []string{cmdConfig, subSet, "default_volume", "500"})
 
-	showOut := mustRunCapture(t, []string{cmdConfig, "show"})
-	assertContainsStrings(t, showOut, wantPath, "effective_lang    : en", "lang              : en", "default_volume    : 500")
+	showOut := mustRunCapture(t, []string{cmdConfig, subShow})
+	assertContainsStrings(t, showOut, wantPath, "effective_lang    : en", "lang              : en", "default_volume    : 500", "auto_update       : true")
+
+	mustRunCapture(t, []string{cmdConfig, subSet, "auto_update", "false"})
+	showOutAfter := mustRunCapture(t, []string{cmdConfig, subShow})
+	assertContainsStrings(t, showOutAfter, "auto_update       : false")
 
 	// Global --lang ja overrides config.toml lang=en.
-	overrideOut := mustRunCapture(t, []string{testFlagLang, "ja", cmdConfig, "show"})
+	overrideOut := mustRunCapture(t, []string{testFlagLang, "ja", cmdConfig, subShow})
 	assertContainsStrings(t, overrideOut, "effective_lang    : ja")
 
 	// Default volume=500 propagates to fig; explicit --volume 400 overrides it.
@@ -717,6 +772,9 @@ func TestBareYureLaunchesLab(t *testing.T) {
 	if err := runWithIO(t.Context(), []string{testFlagYes}, ioCfg); err == nil {
 		t.Fatal("expected error for root --yes without --adult")
 	}
+	if gotOpts.CurrentVersion != version || !gotOpts.AutoUpdate {
+		t.Fatalf("expected LabOptions CurrentVersion=%q AutoUpdate=true, got %q %t", version, gotOpts.CurrentVersion, gotOpts.AutoUpdate)
+	}
 
 	// Redirected / non-TTY stdin (e.g. `yure < /dev/null` even with a controlling /dev/tty)
 	// must fail fast instead of hanging in Bubble Tea.
@@ -731,6 +789,175 @@ func TestBareYureLaunchesLab(t *testing.T) {
 		})
 		if err == nil || !strings.Contains(err.Error(), "TTY") {
 			t.Fatalf("runWithIO(%v) with isTTY=false = %v, want TTY error", argv, err)
+		}
+	}
+}
+
+func makeTestTarGz(t *testing.T, binName string, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	hdr := &tar.Header{
+		Name:     binName,
+		Mode:     0o755,
+		Size:     int64(len(data)),
+		Typeflag: tar.TypeReg,
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func newMockUpdateFixture(t *testing.T, verLatest string) (opts updater.Options, dir string, newBin []byte) {
+	t.Helper()
+	archiveName, binName, _, err := updater.ArchiveNameForTarget(verLatest, "darwin", "arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newBin = []byte("fake-yure-" + verLatest)
+	archiveData := makeTestTarGz(t, binName, newBin)
+	sum := sha256.Sum256(archiveData)
+	checksums := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), archiveName)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest":
+			w.Header().Set("Location", "https://github.com/hibalos/yure/releases/tag/"+verLatest)
+			w.WriteHeader(http.StatusFound)
+		case "/" + verLatest + "/checksums.txt":
+			_, _ = w.Write([]byte(checksums))
+		case "/" + verLatest + "/" + archiveName:
+			_, _ = w.Write(archiveData)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	dir = t.TempDir()
+	exePath := filepath.Join(dir, "yure")
+	if err := os.WriteFile(exePath, []byte("old-v0.1.0"), 0o755); err != nil { //nolint:gosec // mock executable
+		t.Fatal(err)
+	}
+	return updater.Options{
+		CurrentVersion: "v0.1.0",
+		LatestURL:      srv.URL + "/latest",
+		BaseURL:        srv.URL,
+		GOOS:           "darwin",
+		GOARCH:         "arm64",
+		ExecutablePath: exePath,
+		CachePath:      filepath.Join(dir, "update_check.json"),
+	}, dir, newBin
+}
+
+func runUpdateCapture(t *testing.T, args []string, opts updater.Options) (stdout, stderr string, err error) {
+	t.Helper()
+	var outBuf, errBuf bytes.Buffer
+	err = runWithIO(t.Context(), args, cliIO{out: &outBuf, err: &errBuf, updaterOpts: &opts})
+	return outBuf.String(), errBuf.String(), err
+}
+
+func TestUpdateSubcommand(t *testing.T) {
+	t.Parallel()
+	const (
+		cmdUpdate = "update"
+		verLatest = "v0.1.2"
+	)
+
+	var stdout, stderr bytes.Buffer
+	if err := run(t.Context(), []string{cmdHelp}, &stdout, &stderr, false); err != nil {
+		t.Fatal(err)
+	}
+	assertContainsStrings(t, stdout.String(), "yure update")
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(t.Context(), []string{cmdUpdate, "--help"}, &stdout, &stderr, false); err != nil {
+		t.Fatalf("update --help failed: %v", err)
+	}
+	assertContainsStrings(t, stderr.String(), "Usage: yure update")
+
+	opts, _, newBin := newMockUpdateFixture(t, verLatest)
+	out, _, err := runUpdateCapture(t, []string{cmdUpdate, "--check"}, opts)
+	if err != nil {
+		t.Fatalf("update --check failed: %v", err)
+	}
+	assertContainsStrings(t, out, "Update available: v0.1.0 -> v0.1.2")
+	if gotBefore, _ := os.ReadFile(opts.ExecutablePath); string(gotBefore) != "old-v0.1.0" {
+		t.Fatalf("--check modified binary: %q", gotBefore)
+	}
+
+	upToDate := opts
+	upToDate.CurrentVersion = verLatest
+	out, _, err = runUpdateCapture(t, []string{cmdUpdate}, upToDate)
+	if err != nil {
+		t.Fatalf("update (up to date) failed: %v", err)
+	}
+	assertContainsStrings(t, out, "yure v0.1.2 is already up to date.")
+
+	out, _, err = runUpdateCapture(t, []string{cmdUpdate}, opts)
+	if err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	assertContainsStrings(t, out, "Updated yure v0.1.0 -> v0.1.2")
+	if gotAfter, _ := os.ReadFile(opts.ExecutablePath); !bytes.Equal(gotAfter, newBin) {
+		t.Fatalf("binary not replaced: got %q", gotAfter)
+	}
+}
+
+func TestUpdateSubcommandDevAndReadOnly(t *testing.T) {
+	t.Parallel()
+	const (
+		cmdUpdate = "update"
+		verLatest = "v0.1.2"
+	)
+	opts, dir, _ := newMockUpdateFixture(t, verLatest)
+	devOpts := opts
+	devOpts.CurrentVersion = "dev"
+	devExe := filepath.Join(dir, "yure-dev")
+	if err := os.WriteFile(devExe, []byte("dev"), 0o755); err != nil { //nolint:gosec // mock executable
+		t.Fatal(err)
+	}
+	devOpts.ExecutablePath = devExe
+
+	out, _, err := runUpdateCapture(t, []string{cmdUpdate}, devOpts)
+	if err != nil {
+		t.Fatalf("update on dev failed: %v", err)
+	}
+	assertContainsStrings(t, out, "not a release build", "--version v0.1.2")
+	if gotDev, _ := os.ReadFile(devExe); string(gotDev) != "dev" { //nolint:gosec // reads test temp file
+		t.Fatalf("dev binary must not be overwritten without --version: %q", gotDev)
+	}
+
+	out, _, err = runUpdateCapture(t, []string{cmdUpdate, "--version", verLatest}, devOpts)
+	if err != nil {
+		t.Fatalf("update --version on dev failed: %v", err)
+	}
+	assertContainsStrings(t, out, "Updated yure dev -> v0.1.2")
+
+	if os.Geteuid() != 0 {
+		roDir := filepath.Join(t.TempDir(), "ro")
+		_ = os.Mkdir(roDir, 0o755) //nolint:gosec // test dir
+		roExe := filepath.Join(roDir, "yure")
+		_ = os.WriteFile(roExe, []byte("ro"), 0o755)     //nolint:gosec // mock executable
+		_ = os.Chmod(roDir, 0o555)                       //nolint:gosec // read-only permission test
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) }) //nolint:gosec // restore perms for TempDir cleanup
+		roOpts := opts
+		roOpts.ExecutablePath = roExe
+		_, _, err = runUpdateCapture(t, []string{cmdUpdate}, roOpts)
+		if err == nil || !errors.Is(err, updater.ErrNotWritable) || !strings.Contains(err.Error(), "permission denied") {
+			t.Fatalf("expected permission denied + ErrNotWritable, got %v", err)
 		}
 	}
 }
