@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -946,7 +947,7 @@ func TestUpdateSubcommandDevAndReadOnly(t *testing.T) {
 	}
 	assertContainsStrings(t, out, "Updated yure dev -> v0.1.2")
 
-	if os.Geteuid() != 0 {
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		roDir := filepath.Join(t.TempDir(), "ro")
 		_ = os.Mkdir(roDir, 0o755) //nolint:gosec // test dir
 		roExe := filepath.Join(roDir, "yure")

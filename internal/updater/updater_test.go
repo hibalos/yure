@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -317,7 +318,7 @@ func TestSelfUpdateUnixTarGzAndSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o755 {
+	if runtime.GOOS != goosWindows && info.Mode().Perm() != 0o755 {
 		t.Fatalf("binary mode = %o, want 0755", info.Mode().Perm())
 	}
 }
@@ -446,8 +447,12 @@ func TestSelfUpdateWindowsDoubleRollbackFailure(t *testing.T) {
 			return os.Rename(oldpath, newpath)
 		},
 	})
-	if err == nil || strings.Contains(err.Error(), "rolled back") || !strings.Contains(err.Error(), "rollback failed") || !strings.Contains(err.Error(), dblExe+windowsOldSuffix) {
-		t.Fatalf("expected explicit rollback failure with backup path, got %v", err)
+	resolvedDbl, _ := filepath.EvalSymlinks(dblExe)
+	if resolvedDbl == "" {
+		resolvedDbl = dblExe
+	}
+	if err == nil || strings.Contains(err.Error(), "rolled back") || !strings.Contains(err.Error(), "rollback failed") || !strings.Contains(err.Error(), resolvedDbl+windowsOldSuffix) {
+		t.Fatalf("expected explicit rollback failure with backup path %q, got %v", resolvedDbl+windowsOldSuffix, err)
 	}
 }
 
@@ -570,8 +575,8 @@ func TestSelfUpdateZipSlipAndTarSlipRejected(t *testing.T) {
 
 func TestSelfUpdateNotWritable(t *testing.T) {
 	t.Parallel()
-	if os.Geteuid() == 0 {
-		t.Skip("skipping permission test running as root")
+	if runtime.GOOS == goosWindows || os.Geteuid() == 0 {
+		t.Skip("skipping chmod directory permission test on Windows or root")
 	}
 	roDir := filepath.Join(t.TempDir(), "readonly")
 	if err := os.Mkdir(roDir, 0o755); err != nil { //nolint:gosec // test dir
@@ -717,7 +722,7 @@ func assertAutoUpdateEdgeCases(t *testing.T, baseOpts Options) {
 		t.Fatalf("expected AutoUpdateNoop when offline, got %+v", got)
 	}
 
-	if os.Geteuid() != 0 {
+	if runtime.GOOS != goosWindows && os.Geteuid() != 0 {
 		roOpts := baseOpts
 		roOpts.ExecutablePath = makeReadOnlyExe(t)
 		roOpts.CachePath = filepath.Join(t.TempDir(), "ro_cache.json")

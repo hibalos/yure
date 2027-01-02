@@ -411,18 +411,18 @@ func TestResolveLlamaServerCacheFallbackAndSidecarEnv(t *testing.T) {
 	}
 
 	// sidecarEnv prepends directory on darwin and linux, deduplicates when first, leaves Windows alone.
-	binDir := "/tmp/yure-rt-test"
-	binPath := filepath.Join(binDir, llamaServerBin)
-	darwinEnv := sidecarEnv([]string{testEnvFoo, "DYLD_LIBRARY_PATH=/usr/lib"}, binPath, goosDarwin)
-	if !strings.Contains(strings.Join(darwinEnv, "\n"), "DYLD_LIBRARY_PATH="+binDir+":/usr/lib") {
+	envBinPath := filepath.Join(t.TempDir(), llamaServerBin)
+	wantEnvDir := filepath.Dir(envBinPath)
+	darwinEnv := sidecarEnv([]string{testEnvFoo, "DYLD_LIBRARY_PATH=/usr/lib"}, envBinPath, goosDarwin)
+	if !strings.Contains(strings.Join(darwinEnv, "\n"), "DYLD_LIBRARY_PATH="+wantEnvDir+":/usr/lib") {
 		t.Fatalf("unexpected darwin env: %v", darwinEnv)
 	}
-	darwinDedup := sidecarEnv(darwinEnv, binPath, goosDarwin)
+	darwinDedup := sidecarEnv(darwinEnv, envBinPath, goosDarwin)
 	if strings.Join(darwinDedup, "\n") != strings.Join(darwinEnv, "\n") {
 		t.Fatalf("expected deduped darwin env: got %v want %v", darwinDedup, darwinEnv)
 	}
-	linuxEnv := sidecarEnv([]string{testEnvFoo}, binPath, goosLinux)
-	if !strings.Contains(strings.Join(linuxEnv, "\n"), "LD_LIBRARY_PATH="+binDir) {
+	linuxEnv := sidecarEnv([]string{testEnvFoo}, envBinPath, goosLinux)
+	if !strings.Contains(strings.Join(linuxEnv, "\n"), "LD_LIBRARY_PATH="+wantEnvDir) {
 		t.Fatalf("unexpected linux env: %v", linuxEnv)
 	}
 	winBase := []string{testEnvFoo}
@@ -519,6 +519,7 @@ func TestInstallLocalLLMEndToEndWithMockServerAndSidecar(t *testing.T) {
 	root := t.TempDir()
 	var phases []InstallPhase
 	var mu sync.Mutex
+	startSidecar := runtime.GOOS != goosWindows
 	client, cleanup, note, err := InstallLocalLLM(t.Context(), InstallLocalLLMOptions{
 		AutoClientOpts: AutoClientOptions{
 			LLMURL:         "http://127.0.0.1:1",
@@ -535,7 +536,7 @@ func TestInstallLocalLLMEndToEndWithMockServerAndSidecar(t *testing.T) {
 			BinaryName: rtBin,
 		},
 		RuntimeDstDir:   filepath.Join(root, "runtime", LlamaRuntimeSubdir),
-		StartSidecar:    true,
+		StartSidecar:    startSidecar,
 		ResolveServerFn: func(string) (string, error) { return "", ErrLlamaServerNotFound },
 		ResolveModelFn:  func(string) (string, error) { return "", ErrModelNotFound },
 	}, func(p InstallProgress) {
@@ -547,17 +548,23 @@ func TestInstallLocalLLMEndToEndWithMockServerAndSidecar(t *testing.T) {
 		t.Fatalf("InstallLocalLLM end-to-end failed: %v", err)
 	}
 	defer cleanup()
-	if !strings.Contains(note, "auto-started") || !client.Healthy(t.Context()) {
-		t.Fatalf("expected healthy auto-started sidecar, note=%q url=%q", note, client.BaseURL)
-	}
-	cleanup()
-	if client.Healthy(t.Context()) {
-		t.Fatal("expected sidecar stopped after cleanup")
+	if startSidecar {
+		if !strings.Contains(note, "auto-started") || !client.Healthy(t.Context()) {
+			t.Fatalf("expected healthy auto-started sidecar, note=%q url=%q", note, client.BaseURL)
+		}
+		cleanup()
+		if client.Healthy(t.Context()) {
+			t.Fatal("expected sidecar stopped after cleanup")
+		}
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	for _, want := range []InstallPhase{InstallPhaseChecking, InstallPhaseRuntime, InstallPhaseExtract, InstallPhaseModel, InstallPhaseStarting, InstallPhaseReady} {
+	wantPhases := []InstallPhase{InstallPhaseChecking, InstallPhaseRuntime, InstallPhaseExtract, InstallPhaseModel, InstallPhaseReady}
+	if startSidecar {
+		wantPhases = append(wantPhases, InstallPhaseStarting)
+	}
+	for _, want := range wantPhases {
 		if !slices.Contains(phases, want) {
 			t.Fatalf("missing install phase %q in %v", want, phases)
 		}
