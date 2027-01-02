@@ -431,6 +431,10 @@ func TestSelfUpdateWindowsDoubleRollbackFailure(t *testing.T) {
 	if err := os.WriteFile(dblExe, oldBin, 0o755); err != nil { //nolint:gosec // mock executable
 		t.Fatal(err)
 	}
+	resolvedDbl, _ := filepath.EvalSymlinks(dblExe)
+	if resolvedDbl == "" {
+		resolvedDbl = dblExe
+	}
 	var dblCalls int
 	_, err = SelfUpdate(t.Context(), Options{
 		CurrentVersion: testVerOld,
@@ -447,10 +451,6 @@ func TestSelfUpdateWindowsDoubleRollbackFailure(t *testing.T) {
 			return os.Rename(oldpath, newpath)
 		},
 	})
-	resolvedDbl, _ := filepath.EvalSymlinks(dblExe)
-	if resolvedDbl == "" {
-		resolvedDbl = dblExe
-	}
 	if err == nil || strings.Contains(err.Error(), "rolled back") || !strings.Contains(err.Error(), "rollback failed") || !strings.Contains(err.Error(), resolvedDbl+windowsOldSuffix) {
 		t.Fatalf("expected explicit rollback failure with backup path %q, got %v", resolvedDbl+windowsOldSuffix, err)
 	}
