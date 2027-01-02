@@ -347,8 +347,16 @@ func TestLeaveOneOutInterpolation635mL(t *testing.T) {
 		t.Fatalf("LOO 635.07mL f1 diff out of bound: real=%.4f Hz interp=%.4f Hz diff=%+.4f Hz", nfReal[0], nfInterp[0], f1DiffHz)
 	}
 
-	mReal := buildSwayModel(cReal, midVol, CondNone, "L", 1.0, 1.0, DefaultParts())
-	mInterp := buildSwayModel(cInterp, midVol, CondNone, "L", 1.0, 1.0, DefaultParts())
+	baseOpts := validatedModelOptions{
+		vol:         midVol,
+		cond:        CondNone,
+		side:        "L",
+		softness:    1.0,
+		damping:     1.0,
+		maxSubsteps: DefaultMaxSubsteps,
+	}
+	mReal := buildSwayModel(cReal, baseOpts, DefaultParts())
+	mInterp := buildSwayModel(cInterp, baseOpts, DefaultParts())
 	trReal, err := simulateRun(mReal, MotionRunFitted, EvidenceModel, ValidationMeta{})
 	if err != nil {
 		t.Fatal(err)

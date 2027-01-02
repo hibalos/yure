@@ -4,7 +4,7 @@
 >
 > *2D soft-tissue biomechanics workbench in your terminal (Pure Go) — TUI の 2 次元空間で、軟組織の揺れを科学する生体力学ワークベンチ CLI*
 
-**`yure`** is a single-binary, zero-Python Pure Go port of [NatuPy](https://github.com/mino-minomushi/NatuPy) (`v0.1.0`, MIT License, Copyright (c) 2026 @ru__ru__ru__ru). Instead of rendering a 3D avatar, `yure` visualizes soft-tissue mechanics in a 2D Braille terminal: side cross-section profiles, 19-point front meshes, component ablation (one-sided straps vs. linear springs), 60 Hz interactive Free Sway, nonlinear resonance maps, Agent Client Protocol (`yure acp`), and optional local micro-LLM + RAG explanations.
+**`yure`** is a single-binary, zero-Python Pure Go port of [NatuPy](https://github.com/mino-minomushi/NatuPy) (`v0.1.0`, MIT License, Copyright (c) 2026 @ru__ru__ru__ru; physics coefficients and validation data are identical to `v0.2.0` / `631e85f`). Instead of rendering a 3D avatar, `yure` visualizes soft-tissue mechanics in a 2D Braille terminal: side cross-section profiles, 19-point front meshes, component ablation (one-sided straps vs. linear springs), 60 Hz interactive Free Sway, nonlinear resonance maps, Agent Client Protocol (`yure acp`), and optional local micro-LLM + RAG explanations.
 
 ## Install & Run
 

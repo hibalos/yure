@@ -17,7 +17,9 @@ const (
 	MaxVolumeML = 984.55
 	dof         = 5
 	maxSubstep  = 0.002 // seconds
-	referenceML = 743.54
+	// DefaultMaxSubsteps is the default substep budget per Step call (1000 * 0.002s = 2.0s).
+	DefaultMaxSubsteps = 1000
+	referenceML        = 743.54
 	// ReferenceVolumeML is the reference volume whose readout omits velocity and force terms.
 	ReferenceVolumeML = referenceML
 	// NumPoints is the number of tracked surface landmarks per side.
@@ -326,8 +328,10 @@ func (d *dynamicsState) tune(softness, damping float64) {
 	}
 }
 
-func (d *dynamicsState) step(dt float64, drive0, drive1 [9]float64, arm0, arm1 float64) {
-	n := max(1, int(math.Ceil(dt/maxSubstep-1e-9)))
+func (d *dynamicsState) step(dt float64, n int, drive0, drive1 [9]float64, arm0, arm1 float64) {
+	if n < 1 {
+		n = 1
+	}
 	h := dt / float64(n)
 	for i := range n {
 		q := (float64(i) + 0.5) / float64(n)
@@ -619,13 +623,14 @@ func (r *readout400State) step(dt float64, d [9]float64, p float64, z, v [5]floa
 
 // Options configures a SwayModel instance.
 type Options struct {
-	VolumeML  float64
-	Condition string
-	Adult     bool
-	Side      string // "L" or "R" (default "L")
-	Softness  float64
-	Damping   float64
-	Parts     *PartsConfig
+	VolumeML    float64
+	Condition   string
+	Adult       bool
+	Side        string // "L" or "R" (default "L")
+	Softness    float64
+	Damping     float64
+	MaxSubsteps int // 0 uses DefaultMaxSubsteps (1000, i.e. 2.0s)
+	Parts       *PartsConfig
 }
 
 // SwayModel is the Pure Go port of NatuPy's 19-point soft-tissue model.
@@ -635,6 +640,7 @@ type SwayModel struct {
 	Side         string
 	Softness     float64
 	Damping      float64
+	MaxSubsteps  int
 	Parts        PartsConfig
 	Rest         [NumPoints]Vec3
 	Interpolated bool
@@ -653,25 +659,16 @@ type SwayModel struct {
 	lastArm float64
 }
 
-func validateModelOptions(opts Options) (vol float64, cond, side string, softness, damping float64, err error) {
-	if !opts.Adult {
-		return 0, "", "", 0, 0, ErrNotAdult
-	}
-	cond, err = NormalizeCondition(opts.Condition)
-	if err != nil {
-		return 0, "", "", 0, 0, err
-	}
-	vol, err = ValidateVolume(opts.VolumeML)
-	if err != nil {
-		return 0, "", "", 0, 0, err
-	}
-	side = opts.Side
-	if side == "" {
-		side = "L"
-	}
-	if side != "L" && side != "R" {
-		return 0, "", "", 0, 0, fmt.Errorf("side must be 'L' or 'R': %q", side)
-	}
+type validatedModelOptions struct {
+	vol         float64
+	cond        string
+	side        string
+	softness    float64
+	damping     float64
+	maxSubsteps int
+}
+
+func validateTuningAndBudget(opts Options) (softness, damping float64, maxSubsteps int, err error) {
 	softness = opts.Softness
 	if softness == 0 {
 		softness = 1.0
@@ -680,27 +677,68 @@ func validateModelOptions(opts Options) (vol float64, cond, side string, softnes
 	if damping == 0 {
 		damping = 1.0
 	}
-	if softness < 1.0 || softness > 2.0 {
-		return 0, "", "", 0, 0, fmt.Errorf("softness must be within 1 to 2: %g", softness)
+	if !(softness >= 1.0 && softness <= 2.0) {
+		return 0, 0, 0, fmt.Errorf("softness must be within 1 to 2: %g", softness)
 	}
-	if damping < 0.25 || damping > 1.0 {
-		return 0, "", "", 0, 0, fmt.Errorf("damping must be within 0.25 to 1: %g", damping)
+	if !(damping >= 0.25 && damping <= 1.0) {
+		return 0, 0, 0, fmt.Errorf("damping must be within 0.25 to 1: %g", damping)
 	}
-	return vol, cond, side, softness, damping, nil
+	maxSubsteps = opts.MaxSubsteps
+	if maxSubsteps == 0 {
+		maxSubsteps = DefaultMaxSubsteps
+	}
+	if maxSubsteps < 1 || maxSubsteps > math.MaxInt32 {
+		return 0, 0, 0, fmt.Errorf("max_substeps must be within 1 to %d: %d", math.MaxInt32, opts.MaxSubsteps)
+	}
+	return softness, damping, maxSubsteps, nil
 }
 
-func buildSwayModel(c *modelCoeff, vol float64, cond, side string, softness, damping float64, parts PartsConfig) *SwayModel {
+func validateModelOptions(opts Options) (validatedModelOptions, error) {
+	if !opts.Adult {
+		return validatedModelOptions{}, ErrNotAdult
+	}
+	cond, err := NormalizeCondition(opts.Condition)
+	if err != nil {
+		return validatedModelOptions{}, err
+	}
+	vol, err := ValidateVolume(opts.VolumeML)
+	if err != nil {
+		return validatedModelOptions{}, err
+	}
+	side := opts.Side
+	if side == "" {
+		side = "L"
+	}
+	if side != "L" && side != "R" {
+		return validatedModelOptions{}, fmt.Errorf("side must be 'L' or 'R': %q", side)
+	}
+	softness, damping, maxSubsteps, err := validateTuningAndBudget(opts)
+	if err != nil {
+		return validatedModelOptions{}, err
+	}
+	return validatedModelOptions{
+		vol:         vol,
+		cond:        cond,
+		side:        side,
+		softness:    softness,
+		damping:     damping,
+		maxSubsteps: maxSubsteps,
+	}, nil
+}
+
+func buildSwayModel(c *modelCoeff, v validatedModelOptions, parts PartsConfig) *SwayModel {
 	sign := 1.0
-	if side == "R" {
+	if v.side == "R" {
 		sign = -1.0
 	}
 
 	m := &SwayModel{
-		VolumeML:     vol,
-		Condition:    cond,
-		Side:         side,
-		Softness:     softness,
-		Damping:      damping,
+		VolumeML:     v.vol,
+		Condition:    v.cond,
+		Side:         v.side,
+		Softness:     v.softness,
+		Damping:      v.damping,
+		MaxSubsteps:  v.maxSubsteps,
 		Parts:        parts,
 		Interpolated: c.Interpolated,
 		InterpLoML:   c.InterpLoML,
@@ -719,12 +757,12 @@ func buildSwayModel(c *modelCoeff, vol float64, cond, side string, softness, dam
 
 // NewSwayModel constructs a validated SwayModel initialized at standing rest.
 func NewSwayModel(opts Options) (*SwayModel, error) {
-	vol, cond, side, softness, damping, err := validateModelOptions(opts)
+	v, err := validateModelOptions(opts)
 	if err != nil {
 		return nil, err
 	}
 
-	c, err := loadCoeff(vol, cond)
+	c, err := loadCoeff(v.vol, v.cond)
 	if err != nil {
 		return nil, err
 	}
@@ -734,7 +772,7 @@ func NewSwayModel(opts Options) (*SwayModel, error) {
 		parts = *opts.Parts
 	}
 
-	return buildSwayModel(c, vol, cond, side, softness, damping, parts), nil
+	return buildSwayModel(c, v, parts), nil
 }
 
 // Reset restores standing rest state using the current Softness, Damping, and Parts.
@@ -760,24 +798,35 @@ func (m *SwayModel) StateV() [5]float64 { return m.dyn.v }
 // StrapTensions returns the current tension of all 12 one-sided straps (0 when linear/off).
 func (m *SwayModel) StrapTensions() [NumStraps]float64 { return m.dyn.strapTensions() }
 
-func validateStepInput(dt float64, drive [9]float64, arm float64) error {
-	if !(dt > 0) || math.IsNaN(dt) || math.IsInf(dt, 0) || math.IsNaN(arm) || math.IsInf(arm, 0) {
-		return errors.New("step() needs finite dt > 0 and finite arm")
+func validateStepInput(dt float64, drive [9]float64, arm float64, maxSubsteps int) (int, error) {
+	if !(dt > 0) || !isFinite(dt) || !isFinite(arm) {
+		return 0, errors.New("step() needs finite dt > 0 and finite arm")
+	}
+	if maxSubsteps == 0 {
+		maxSubsteps = DefaultMaxSubsteps
+	}
+	if maxSubsteps < 1 || maxSubsteps > math.MaxInt32 {
+		return 0, fmt.Errorf("max_substeps must be within 1 to %d: %d", math.MaxInt32, maxSubsteps)
+	}
+	substeps := dt/maxSubstep - 1e-9
+	if !isFinite(substeps) || substeps > float64(maxSubsteps) {
+		return 0, fmt.Errorf("dt exceeds max_substeps=%d (dt=%g s): check seconds, reset at a cut, or increase MaxSubsteps", maxSubsteps, dt)
 	}
 	for _, x := range drive {
-		if math.IsNaN(x) || math.IsInf(x, 0) {
-			return errors.New("step() needs finite drive values")
+		if !isFinite(x) {
+			return 0, errors.New("step() needs finite drive values")
 		}
 	}
 	if math.Abs(arm) > 1.00001 {
-		return fmt.Errorf("arm must be within -1 to 1: %g", arm)
+		return 0, fmt.Errorf("arm must be within -1 to 1: %g", arm)
 	}
-	return nil
+	return max(1, int(math.Ceil(substeps))), nil
 }
 
 // Step advances by dt seconds and returns the 19-point displacement in meters.
 func (m *SwayModel) Step(dt float64, drive [9]float64, arm float64) (Displacement, error) {
-	if err := validateStepInput(dt, drive, arm); err != nil {
+	nSubsteps, err := validateStepInput(dt, drive, arm, m.MaxSubsteps)
+	if err != nil {
 		return Displacement{}, err
 	}
 
@@ -789,7 +838,7 @@ func (m *SwayModel) Step(dt float64, drive [9]float64, arm float64) (Displacemen
 	}
 
 	if m.hasLast {
-		m.dyn.step(dt, m.lastD, d, m.lastArm, p)
+		m.dyn.step(dt, nSubsteps, m.lastD, d, m.lastArm, p)
 		if m.HasVelForceTerms() {
 			f0 := m.forceAtRest(m.lastD)
 			f1 := m.forceAtRest(d)
