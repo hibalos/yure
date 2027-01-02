@@ -8,7 +8,7 @@ and validation FEM datasets from **NatuPy** (`mino-minomushi/NatuPy`).
 ## NatuPy
 
 - Repository: https://github.com/mino-minomushi/NatuPy
-- Commit pinned: `1a670c3` (v0.1.0)
+- Commit pinned: `1a670c3` (v0.1.0; physics coefficients and validation data are identical to v0.2.0 `631e85f`)
 - License: MIT License
 
 ```text

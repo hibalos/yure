@@ -4,7 +4,7 @@
 
 **TUI の 2 次元空間で、軟組織（胸部）の揺れを科学するための生体力学ワークベンチ CLI（Pure Go）**
 
-[NatuPy](https://github.com/mino-minomushi/NatuPy)（v0.1.0, MIT License, Copyright (c) 2026 るー @ru__ru__ru__ru）の数式物理モデルを Pure Go に移植し、Python 依存ゼロの単一バイナリとして側面断面プロファイル比較・正面サーフェス格子・部品アブレーション・60Hz 自由揺れ・非線形共振スイープ・ローカル国産 LLM（`llama-server` + GBNF + RAG）による解説を統合しています。
+[NatuPy](https://github.com/mino-minomushi/NatuPy)（v0.1.0, MIT License, Copyright (c) 2026 るー @ru__ru__ru__ru；物理係数・検証データは v0.2.0 / `631e85f` と同一）の数式物理モデルを Pure Go に移植し、Python 依存ゼロの単一バイナリとして側面断面プロファイル比較・正面サーフェス格子・部品アブレーション・60Hz 自由揺れ・非線形共振スイープ・ローカル国産 LLM（`llama-server` + GBNF + RAG）による解説を統合しています。
 
 ## インストール & 起動
 

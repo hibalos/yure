@@ -2,7 +2,9 @@
 package doctor
 
 import (
+	"bufio"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -21,7 +23,11 @@ const (
 	SeverityWarn = "WARN"
 	// SeverityError indicates a broken or incompatible CSV format/convention.
 	SeverityError = "ERROR"
+
+	maxIntervalWarnSec = 2.0
 )
+
+var requiredColumns = [10]string{"t", "fx", "fy", "fz", "wx", "wy", "wz", "ax", "ay", "az"}
 
 // Finding describes one diagnostic check result on a motion CSV.
 type Finding struct {
@@ -36,23 +42,125 @@ type Report struct {
 	Rows     int
 	Cols     int
 	EstFPS   float64
+	MaxDt    float64
 	MeanAcc  [3]float64
 	GravityG float64
 	Findings []Finding
 }
 
+type columnMap struct {
+	required [10]int
+	arm      int // -1 when absent
+}
+
 type csvStats struct {
-	times          []float64
-	sumF           [3]float64
-	validForceRows int
-	maxW           float64
-	validArmRows   int
-	armOutOfRange  int
-	maxAbsArm      float64
-	prevTime       float64
-	hasPrevTime    bool
-	nonMonotonic   int
-	nonFinite      int
+	times           []float64
+	sumF            [3]float64
+	validForceRows  int
+	maxW            float64
+	validArmRows    int
+	armOutOfRange   int
+	maxAbsArm       float64
+	prevTime        float64
+	hasPrevTime     bool
+	prevRowValid    bool
+	maxDt           float64
+	firstLargeDtRow int
+	nonMonotonic    int
+	nonFinite       int
+}
+
+func stripUTF8BOM(r io.Reader) io.Reader {
+	br := bufio.NewReader(r)
+	if bom, err := br.Peek(3); err == nil && bom[0] == 0xef && bom[1] == 0xbb && bom[2] == 0xbf {
+		_, _ = br.Discard(3)
+	}
+	return br
+}
+
+func isHeaderlessNumericRow(row []string) bool {
+	if len(row) == 0 {
+		return false
+	}
+	for _, s := range row {
+		if _, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveArmColumn(positions map[string][]int) (int, []string) {
+	pIdxs := positions["p"]
+	armIdxs := positions["arm"]
+	var duplicates []string
+	if len(pIdxs) > 1 {
+		duplicates = append(duplicates, "p")
+	}
+	if len(armIdxs) > 1 {
+		duplicates = append(duplicates, "arm")
+	}
+	switch {
+	case len(pIdxs) >= 1 && len(armIdxs) >= 1:
+		duplicates = append(duplicates, "p/arm")
+		return -1, duplicates
+	case len(pIdxs) == 1:
+		return pIdxs[0], duplicates
+	case len(armIdxs) == 1:
+		return armIdxs[0], duplicates
+	default:
+		return -1, duplicates
+	}
+}
+
+func resolveColumns(header []string) (columnMap, *Finding) {
+	if isHeaderlessNumericRow(header) {
+		return columnMap{}, &Finding{
+			Severity: SeverityError,
+			Check:    "header",
+			Detail:   "missing header row: first row looks like numeric data (expected t, fx..fz, wx..wz, ax..az [, p|arm])",
+		}
+	}
+
+	positions := make(map[string][]int, len(header))
+	for i, raw := range header {
+		name := strings.TrimSpace(raw)
+		positions[name] = append(positions[name], i)
+	}
+
+	cm := columnMap{arm: -1}
+	var missing, duplicates []string
+	for i, name := range requiredColumns {
+		idxs := positions[name]
+		switch len(idxs) {
+		case 0:
+			missing = append(missing, name)
+		case 1:
+			cm.required[i] = idxs[0]
+		default:
+			duplicates = append(duplicates, name)
+		}
+	}
+
+	armIdx, armDups := resolveArmColumn(positions)
+	cm.arm = armIdx
+	duplicates = append(duplicates, armDups...)
+
+	if len(missing) > 0 || len(duplicates) > 0 {
+		var parts []string
+		if len(missing) > 0 {
+			parts = append(parts, "missing required columns: "+strings.Join(missing, ", "))
+		}
+		if len(duplicates) > 0 {
+			parts = append(parts, "duplicate columns: "+strings.Join(duplicates, ", "))
+		}
+		return columnMap{}, &Finding{
+			Severity: SeverityError,
+			Check:    "header",
+			Detail:   strings.Join(parts, "; "),
+		}
+	}
+	return cm, nil
 }
 
 // InspectCSV reads a drive CSV file from path and diagnoses common errors.
@@ -66,64 +174,140 @@ func InspectCSV(path string) (*Report, error) {
 	return InspectReader(path, f)
 }
 
-// InspectReader parses and validates a drive CSV stream (t, fx..fz, wx..wz, ax..az [, arm]).
+type csvRecord struct {
+	line   int
+	fields []string
+}
+
+func readCSVRecords(r io.Reader) ([]csvRecord, error) {
+	cr := csv.NewReader(stripUTF8BOM(r))
+	var records []csvRecord
+	for {
+		fields, err := cr.Read()
+		if errors.Is(err, io.EOF) {
+			return records, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		line, _ := cr.FieldPos(0)
+		records = append(records, csvRecord{line: line, fields: fields})
+	}
+}
+
+// InspectReader parses and validates a drive CSV stream (t, fx..fz, wx..wz, ax..az [, p|arm]).
 func InspectReader(name string, r io.Reader) (*Report, error) {
-	rows, err := csv.NewReader(r).ReadAll()
+	records, err := readCSVRecords(r)
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) < 3 {
-		return nil, fmt.Errorf("csv needs a header and at least 2 data rows (got %d)", len(rows))
+	if len(records) == 0 {
+		return nil, errors.New("csv needs a header and at least 2 data rows (got 0)")
+	}
+	if len(records[0].fields) >= 10 && isHeaderlessNumericRow(records[0].fields) {
+		return &Report{
+			Path: name,
+			Rows: len(records),
+			Cols: len(records[0].fields),
+			Findings: []Finding{{
+				Severity: SeverityError,
+				Check:    "header",
+				Detail:   "missing header row: first row looks like numeric data (expected t, fx..fz, wx..wz, ax..az [, p|arm])",
+			}},
+		}, nil
+	}
+	if len(records) < 3 {
+		return nil, fmt.Errorf("csv needs a header and at least 2 data rows (got %d)", len(records))
 	}
 
 	rep := &Report{
 		Path: name,
-		Rows: len(rows) - 1,
-		Cols: len(rows[0]),
+		Rows: len(records) - 1,
+		Cols: len(records[0].fields),
 	}
 	if rep.Cols < 10 {
 		rep.Findings = append(rep.Findings, Finding{
 			Severity: SeverityError,
 			Check:    "columns",
-			Detail:   fmt.Sprintf("expected >=10 columns (t, fx..fz, wx..wz, alphax..alphaz), got %d", rep.Cols),
+			Detail:   fmt.Sprintf("expected >=10 columns (t, fx..fz, wx..wz, ax..az), got %d", rep.Cols),
 		})
 		return rep, nil
 	}
 
-	st := scanRows(rows[1:])
+	cols, headerFinding := resolveColumns(records[0].fields)
+	if headerFinding != nil {
+		rep.Findings = append(rep.Findings, *headerFinding)
+		return rep, nil
+	}
+
+	st := scanRows(records[1:], cols)
 	checkValues(rep, st)
 	checkTiming(rep, st)
 	checkGravity(rep, st)
 	checkAngularVelocity(rep, st)
-	checkArm(rep, st)
+	checkArm(rep, st, cols.arm >= 0)
 	return rep, nil
 }
 
-func parseRowCells(row []string) (vals []float64, valid []bool, nonFinite int) {
-	vals = make([]float64, len(row))
-	valid = make([]bool, len(row))
-	for j, s := range row {
-		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+func parseFiniteCell(row []string, idx int) (float64, bool) {
+	if idx < 0 || idx >= len(row) {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(row[idx]), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseRowCells(row []string, cols columnMap) (vals [11]float64, valid [11]bool, nonFinite int) {
+	for canonIdx, srcIdx := range cols.required {
+		v, ok := parseFiniteCell(row, srcIdx)
+		if !ok {
 			nonFinite++
 			continue
 		}
-		vals[j] = v
-		valid[j] = true
+		vals[canonIdx] = v
+		valid[canonIdx] = true
+	}
+	if cols.arm >= 0 {
+		v, ok := parseFiniteCell(row, cols.arm)
+		if !ok {
+			nonFinite++
+			return vals, valid, nonFinite
+		}
+		vals[10] = v
+		valid[10] = true
 	}
 	return vals, valid, nonFinite
 }
 
-func (st *csvStats) recordTimeAndForce(vals []float64, valid []bool) {
-	if len(vals) >= 1 && valid[0] {
-		if st.hasPrevTime && vals[0] <= st.prevTime {
-			st.nonMonotonic++
-		}
-		st.prevTime = vals[0]
-		st.hasPrevTime = true
-		st.times = append(st.times, vals[0])
+func (st *csvStats) recordTime(csvRow int, t float64, valid bool) {
+	if !valid {
+		st.prevRowValid = false
+		return
 	}
-	if len(vals) >= 4 && valid[1] && valid[2] && valid[3] {
+	if st.hasPrevTime && t <= st.prevTime {
+		st.nonMonotonic++
+	}
+	if st.prevRowValid {
+		dt := t - st.prevTime
+		if dt > st.maxDt {
+			st.maxDt = dt
+		}
+		if dt > maxIntervalWarnSec && st.firstLargeDtRow == 0 {
+			st.firstLargeDtRow = csvRow
+		}
+	}
+	st.prevTime = t
+	st.hasPrevTime = true
+	st.prevRowValid = true
+	st.times = append(st.times, t)
+}
+
+func (st *csvStats) recordTimeAndForce(csvRow int, vals [11]float64, valid [11]bool) {
+	st.recordTime(csvRow, vals[0], valid[0])
+	if valid[1] && valid[2] && valid[3] {
 		st.sumF[0] += vals[1]
 		st.sumF[1] += vals[2]
 		st.sumF[2] += vals[3]
@@ -131,14 +315,14 @@ func (st *csvStats) recordTimeAndForce(vals []float64, valid []bool) {
 	}
 }
 
-func (st *csvStats) recordRow(vals []float64, valid []bool) {
-	st.recordTimeAndForce(vals, valid)
-	for k := 4; k <= 6 && k < len(vals); k++ {
+func (st *csvStats) recordRow(csvRow int, vals [11]float64, valid [11]bool, hasArm bool) {
+	st.recordTimeAndForce(csvRow, vals, valid)
+	for k := 4; k <= 6; k++ {
 		if valid[k] {
 			st.maxW = max(st.maxW, math.Abs(vals[k]))
 		}
 	}
-	if len(vals) >= 11 && valid[10] {
+	if hasArm && valid[10] {
 		st.validArmRows++
 		st.maxAbsArm = max(st.maxAbsArm, math.Abs(vals[10]))
 		if vals[10] < -1.0 || vals[10] > 1.0 {
@@ -147,13 +331,14 @@ func (st *csvStats) recordRow(vals []float64, valid []bool) {
 	}
 }
 
-func scanRows(dataRows [][]string) csvStats {
+func scanRows(dataRows []csvRecord, cols columnMap) csvStats {
 	var st csvStats
 	st.times = make([]float64, 0, len(dataRows))
+	hasArm := cols.arm >= 0
 	for _, r := range dataRows {
-		vals, valid, nf := parseRowCells(r)
+		vals, valid, nf := parseRowCells(r.fields, cols)
 		st.nonFinite += nf
-		st.recordRow(vals, valid)
+		st.recordRow(r.line, vals, valid, hasArm)
 	}
 	return st
 }
@@ -188,19 +373,27 @@ func checkTiming(rep *Report, st csvStats) {
 			rep.EstFPS = float64(len(st.times)-1) / totalT
 		}
 	}
+	rep.MaxDt = st.maxDt
 	if rep.EstFPS < 55.0 {
 		rep.Findings = append(rep.Findings, Finding{
 			Severity: SeverityWarn,
 			Check:    "fps",
-			Detail:   fmt.Sprintf("estimated %.1f fps (< 60 fps recommended; 30 fps shrinks run range by 4–12%%)", rep.EstFPS),
+			Detail:   fmt.Sprintf("estimated %.1f fps (< 60 fps; 30 fps shrinks run range by 4–12%% — keep the original input rate when possible)", rep.EstFPS),
 		})
-		return
+	} else {
+		rep.Findings = append(rep.Findings, Finding{
+			Severity: SeverityOK,
+			Check:    "fps",
+			Detail:   fmt.Sprintf("estimated %.1f fps", rep.EstFPS),
+		})
 	}
-	rep.Findings = append(rep.Findings, Finding{
-		Severity: SeverityOK,
-		Check:    "fps",
-		Detail:   fmt.Sprintf("estimated %.1f fps", rep.EstFPS),
-	})
+	if st.maxDt > maxIntervalWarnSec {
+		rep.Findings = append(rep.Findings, Finding{
+			Severity: SeverityWarn,
+			Check:    "max_dt",
+			Detail:   fmt.Sprintf("max dt = %.3fs (> %.1fs / NatuPy max_substeps=%d limit; first exceeded at row %d — check seconds unit or reset at cuts)", st.maxDt, maxIntervalWarnSec, physics.DefaultMaxSubsteps, st.firstLargeDtRow),
+		})
+	}
 }
 
 func checkGravity(rep *Report, st csvStats) {
@@ -281,8 +474,8 @@ func checkAngularVelocity(rep *Report, st csvStats) {
 	})
 }
 
-func checkArm(rep *Report, st csvStats) {
-	if rep.Cols < 11 {
+func checkArm(rep *Report, st csvStats, hasArm bool) {
+	if !hasArm {
 		return
 	}
 	if st.armOutOfRange > 0 {

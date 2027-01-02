@@ -303,6 +303,8 @@ func TestStepRejectsInvalidInputs(t *testing.T) {
 	}{
 		{name: "zero_dt", dt: 0, drive: AtRest, arm: 0},
 		{name: "nan_dt", dt: math.NaN(), drive: AtRest, arm: 0},
+		{name: "dt_over_max_substeps", dt: 2.001, drive: AtRest, arm: 0},
+		{name: "dt_huge_overflow_guard", dt: 1e308, drive: AtRest, arm: 0},
 		{name: "inf_arm", dt: 0.01, drive: AtRest, arm: math.Inf(1)},
 		{name: "arm_out_of_range", dt: 0.01, drive: AtRest, arm: 1.5},
 		{name: "nan_drive", dt: 0.01, drive: badDrive, arm: 0},
@@ -314,5 +316,86 @@ func TestStepRejectsInvalidInputs(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", tt.name)
 			}
 		})
+	}
+}
+
+func TestModelOptionsRejectNaNAndInvalidSubsteps(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		opts Options
+	}{
+		{name: "nan_softness", opts: Options{VolumeML: 400, Condition: CondNone, Adult: true, Softness: math.NaN()}},
+		{name: "inf_softness", opts: Options{VolumeML: 400, Condition: CondNone, Adult: true, Softness: math.Inf(1)}},
+		{name: "low_softness", opts: Options{VolumeML: 400, Condition: CondNone, Adult: true, Softness: 0.99}},
+		{name: "high_softness", opts: Options{VolumeML: 400, Condition: CondNone, Adult: true, Softness: 2.01}},
+		{name: "nan_damping", opts: Options{VolumeML: 400, Condition: CondNone, Adult: true, Damping: math.NaN()}},
+		{name: "neg_inf_damping", opts: Options{VolumeML: 400, Condition: CondNone, Adult: true, Damping: math.Inf(-1)}},
+		{name: "low_damping", opts: Options{VolumeML: 400, Condition: CondNone, Adult: true, Damping: 0.24}},
+		{name: "high_damping", opts: Options{VolumeML: 400, Condition: CondNone, Adult: true, Damping: 1.01}},
+		{name: "negative_max_substeps", opts: Options{VolumeML: 400, Condition: CondNone, Adult: true, MaxSubsteps: -1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := NewSwayModel(tt.opts); err == nil {
+				t.Fatalf("NewSwayModel(%s) expected error, got nil", tt.name)
+			}
+		})
+	}
+}
+
+func TestStepMaxSubstepsBoundaryAndCustomBudget(t *testing.T) {
+	t.Parallel()
+	mDefault, err := NewSwayModel(Options{VolumeML: 400, Condition: CondNone, Adult: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mDefault.Step(0.016, AtRest, 0); err != nil {
+		t.Fatalf("initial step failed: %v", err)
+	}
+	if _, err := mDefault.Step(2.0, AtRest, 0); err != nil {
+		t.Fatalf("dt=2.0 should succeed at DefaultMaxSubsteps=1000: %v", err)
+	}
+	if _, err := mDefault.Step(2.001, AtRest, 0); err == nil {
+		t.Fatal("dt=2.001 should fail at DefaultMaxSubsteps=1000")
+	}
+
+	mCustom, err := NewSwayModel(Options{VolumeML: 400, Condition: CondNone, Adult: true, MaxSubsteps: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mCustom.Step(0.016, AtRest, 0); err != nil {
+		t.Fatalf("initial custom step failed: %v", err)
+	}
+	if _, err := mCustom.Step(3.0, AtRest, 0); err != nil {
+		t.Fatalf("dt=3.0 should succeed with MaxSubsteps=1500: %v", err)
+	}
+	if _, err := mCustom.Step(3.01, AtRest, 0); err == nil {
+		t.Fatal("dt=3.01 should fail with MaxSubsteps=1500")
+	}
+
+	// Mutating MaxSubsteps after construction must use the updated budget consistently in dynamics integration.
+	mMutated, err := NewSwayModel(Options{VolumeML: 400, Condition: CondNone, Adult: true, MaxSubsteps: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mMutated.MaxSubsteps = 10
+	mDirect, err := NewSwayModel(Options{VolumeML: 400, Condition: CondNone, Adult: true, MaxSubsteps: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dr := AtRest
+	dr[0] = 4.0
+	for range 2 {
+		if _, err := mMutated.Step(0.02, dr, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mDirect.Step(0.02, dr, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mMutated.StateZ() != mDirect.StateZ() {
+		t.Fatalf("mutated MaxSubsteps diverged from direct construction: got %v, want %v", mMutated.StateZ(), mDirect.StateZ())
 	}
 }
