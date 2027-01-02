@@ -251,8 +251,7 @@ func sidecarEnv(base []string, serverBin, goos string) []string {
 			out[i] = prefix + dir
 			return out
 		}
-		first, _, _ := strings.Cut(cur, ":")
-		if first == dir {
+		if cur == dir || strings.HasPrefix(cur, dir+":") {
 			return out
 		}
 		out[i] = prefix + dir + ":" + cur
