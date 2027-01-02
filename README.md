@@ -4,9 +4,9 @@
 >
 > *2D soft-tissue biomechanics workbench in your terminal (Pure Go) — TUI の 2 次元空間で、軟組織の揺れを科学する生体力学ワークベンチ CLI*
 
-**`yure`** is a single-binary, zero-Python Pure Go port of [NatuPy](https://github.com/mino-minomushi/NatuPy) (`v0.1.0`, MIT License, Copyright (c) 2026 @ru__ru__ru__ru). Instead of rendering a 3D avatar, `yure` visualizes soft-tissue mechanics in a 2D Braille terminal: side cross-section profiles, 19-point front meshes, component ablation (one-sided straps vs. linear springs), 60 Hz interactive Free Sway, nonlinear resonance maps, Agent Client Protocol (`yure acp`), and optional local LLM + RAG explanations.
+**`yure`** is a single-binary, zero-Python Pure Go port of [NatuPy](https://github.com/mino-minomushi/NatuPy) (`v0.1.0`, MIT License, Copyright (c) 2026 @ru__ru__ru__ru). Instead of rendering a 3D avatar, `yure` visualizes soft-tissue mechanics in a 2D Braille terminal: side cross-section profiles, 19-point front meshes, component ablation (one-sided straps vs. linear springs), 60 Hz interactive Free Sway, nonlinear resonance maps, Agent Client Protocol (`yure acp`), and optional local micro-LLM + RAG explanations.
 
-## Install
+## Install & Run
 
 ### macOS / Linux
 
@@ -20,13 +20,13 @@ curl -fsSL https://raw.githubusercontent.com/hibalos/yure/main/install.sh | sh
 irm https://raw.githubusercontent.com/hibalos/yure/main/install.ps1 | iex
 ```
 
-### Run
+### Launch TUI
 
 ```sh
 yure
 ```
 
-*(Running `yure` with no subcommand launches the interactive TUI workbench, equivalent to `yure lab`.)*
+*(Running `yure` with no subcommand launches the interactive 2D TUI workbench, equivalent to `yure lab`.)*
 
 ### With Go
 
@@ -34,11 +34,114 @@ yure
 go install github.com/hibalos/yure/cmd/yure@latest
 ```
 
+---
+
+## Local AI Model: Download & Usage (Optional, ~499 MiB)
+
+`yure` works **completely offline out of the box** (all physics simulations, 60 Hz Free Sway, and the embedded 26-card OpenOPPAI encyclopedia + rule-based TUI control work without any model).
+
+To enable the local micro-LLM (`edama-yure-m20-v2.gguf`, ~499 MiB — pruned & fine-tuned from `third-intelligence/edama-petit-0.1-31b-a3b`, Apache-2.0):
+
+### 1. Download the Official Model (`edama-yure-m20-v2.gguf`)
+
+```sh
+yure model pull --url https://github.com/hibalos/yure/releases/download/models-v2/edama-yure-m20-v2.gguf
+```
+
+- Verified SHA-256: `8af4be51bd59010a5d97084437462f034972ecdfc950f4595667d1183938aaac`
+- Downloads into your local cache (`~/.cache/yure/models/edama-yure-m20-v2.gguf` or OS cache dir) with GGUF v2/v3 header validation and atomic file replacement.
+
+### 2. Install `llama-server` (if not already installed)
+
+- **macOS (Homebrew)**: `brew install llama.cpp`
+- **Linux / Windows**: Download a prebuilt `llama-server` binary from [ggml-org/llama.cpp Releases](https://github.com/ggml-org/llama.cpp/releases) and place it on `PATH` (or set `YURE_LLAMA_SERVER=/path/to/llama-server`).
+
+### 3. Verify & Use
+
+```sh
+# Check detected model and llama-server paths
+yure model status
+
+# Launch TUI — yure auto-starts llama-server in the background and shuts it down on exit
+yure
+
+# Or ask directly from the CLI
+yure ask --adult --lang en "Compare 400mL and 500mL when running."
+```
+
+- If you already run your own `llama-server` at `http://127.0.0.1:8080`, `yure` reuses it automatically without spawning another process.
+- Pass `--no-auto-llm` (or `yure config set auto_llm false`) to disable automatic sidecar startup.
+
+---
+
+## For AI Agents (Claude Code / Codex / Cursor / Zed / T3 Code)
+
+If you want to hand `yure` to an AI coding agent or MCP/ACP host, use one of the two setups below.
+
+### Option A: Copy-Paste Prompt for CLI Coding Agents (Claude Code / Codex / Cursor)
+
+Paste this block to your agent:
+
+```text
+You have `yure` installed on PATH (a Pure Go 2D soft-tissue biomechanics CLI porting NatuPy).
+Install if missing: `curl -fsSL https://raw.githubusercontent.com/hibalos/yure/main/install.sh | sh`
+(Windows: `irm https://raw.githubusercontent.com/hibalos/yure/main/install.ps1 | iex`).
+
+Always pass `--adult` for non-interactive commands (interactive TUI `yure` requires a TTY and exits immediately when stdin is piped).
+Useful non-interactive commands:
+- Side profile / ablation comparison:
+  yure fig --adult --volume 743.54 --condition none --motion run_fitted --lens ablation|garment|fps|physbone
+- Half-cycle asymmetry analysis:
+  yure fold --adult --volume 400 --condition none --freq 2.7 --amp 20
+- Nonlinear resonance sweep (Hz/BPM + bra attenuation):
+  yure sweep --adult --volume 743.54 --condition none --compare bra --axes x,y,z
+- Motion CSV validation (gravity/axes/fps/zero-rotation):
+  yure doctor <motion.csv>
+- Natural-language experiment & OpenOPPAI encyclopedia (add `--no-auto-llm` for instant offline deterministic mode):
+  yure ask --adult --lang en "<question>"
+- Optional 499 MiB local micro-LLM setup:
+  yure model pull --url https://github.com/hibalos/yure/releases/download/models-v2/edama-yure-m20-v2.gguf
+```
+
+### Option B: ACP (Agent Client Protocol) Server for Zed / T3 Code / ACP Clients
+
+`yure acp` runs as a **JSON-RPC 2.0 over stdio** ACP server (`stdout` emits only JSON-RPC frames; all logs go to `stderr`).
+
+```json
+{
+  "agent_servers": {
+    "yure": {
+      "command": "yure",
+      "args": ["acp", "--adult", "--lang", "en"]
+    }
+  }
+}
+```
+
+- Without `--adult`, the first prompt enforces an 18+ confirmation gate (`yes` / `y` / `はい` / `/confirm-adult`) before running physics or LLM inference.
+- Optional flags: `--lang auto|ja|en`, `--llm-url <url>`, `--model <path>`, `--no-auto-llm`.
+
+#### Available ACP Slash Commands (`available_commands_update`)
+
+| Command | Description | Example |
+| --- | --- | --- |
+| `/ask <question>` | Natural-language encyclopedia & experiment runner | `/ask What is OpenOPPAI?` |
+| `/fig` | Side profile / front mesh / orbit ablation figure | `/fig 400 sports run_unseen` |
+| `/fps` | Native / 60fps / 30fps attenuation lens | `/fps 743.54 none run_fitted` |
+| `/physbone` | NatuPy vs. PhysBone (amplitude vs. phase) lens | `/physbone 743.54 none run_fitted` |
+| `/garment` | `NONE \| BRA \| SPORTS` side-by-side lens | `/garment 743.54 run_fitted` |
+| `/fold` | Half-cycle overlay & asymmetry index $AI$ | `/fold 400 none y 2.7 20` |
+| `/sweep` | Nonlinear resonance map (`Hz / BPM 168`, optional `bra` diff) | `/sweep 743.54 bra` |
+| `/doctor <path.csv>` | Motion-drive CSV diagnostics | `/doctor motion.csv` |
+| `/model` | Local model & `llama-server` readiness status | `/model` |
+
+---
+
 ## Highlights
 - **Pure Go & Numerically Verified**: Reproduces all 52 cases of upstream NatuPy `validation/results.csv` within `0.0011 mm` (`go test ./internal/physics`).
 - **Component Ablation**: Replace the 12 one-sided straps with bidirectional linear springs (`Linear Twin`), or toggle quadratic, velocity, forcing, and history terms in real time to observe the exact mm RMSE delta against FEM.
 - **2D Scientific Terminal Visualizations**:
-  - `yure` / `yure lab`: Interactive workbench with a unified clickable header (`[Compare] Free`, `[JA] EN`) and control bar (volume `◀/▶`, garments, view, motion/speed, settings).
+  - `yure` / `yure lab`: Interactive workbench with a unified clickable header (`[Compare] Free`, `[Japanese] EN` / `[JA] EN`) and control bar (volume `◀/▶`, garments, view, motion/speed, settings).
     - **Compare Mode**: 30 fps synchronized playback, frame stepping, part ablation, 5 views (`SIDE PROFILE (Z-Y)` → `FRONT MESH (X-Y)` → `ORBIT FRONT (X-Y)` → `ORBIT SIDE (Z-Y)` → `PHASE (Y-Vy)`), 4 lenses (`ablation` / `garment` / `fps` / `physbone`), `[f]` FEM jump, `[s]` settings modal (`+/-` for ±10 mL interpolation, language persistence), `[?]` help modal, 19-point heatmap, baseline pin comparison, `experiment.toml` + Markdown export, and an always-visible `AI ›` bar backed by a 26-card OpenOPPAI knowledge base.
     - **Free Sway Mode (60 Hz)**: Drag directly on the Braille canvas to apply a virtual force vector (chest-frame approximation, not local contact FEM), release to observe real-time damped sway and 3D `< 1 mm` settling time, click / `i` for a uniform vertical impulse, `←`/`→` for horizontal impulse, and `r` to reset to rest.
   - `yure fig`: Static 3-column Braille comparison (`FEM Ref` vs. `NatuPy` vs. `Linear Twin`, fixed `mm/dot` 1:1 aspect ratio) with `PtP`, `vs FEM %`, and top active strap tension strip. Supports `--lens ablation|garment|fps|physbone` and `--view profile|mesh|orbit`.
@@ -48,7 +151,7 @@ go install github.com/hibalos/yure/cmd/yure@latest
   - `yure ask`: Natural-language experiment runner & OpenOPPAI encyclopedia with local `llama-server` + GBNF grammar + 26-card RAG + deterministic consistency guards (automatic fallback on numeric/evidence contradictions, repetition, or leaked JSON), multi-volume comparison, and `--lang auto|ja|en`.
   - `yure config`: Persistent configuration (`path` / `show` / `set <key> <value>`) for language (`auto|ja|en`), default volume/condition, splash, and local LLM settings.
 
-## Build & CLI Usage
+## Build & CLI Examples
 
 ```sh
 go test -race ./...
@@ -73,69 +176,12 @@ go build -o yure ./cmd/yure
 ./yure sweep --adult --volume 743.54 --condition none --axis y
 ./yure sweep --adult --volume 743.54 --condition none --compare bra --axes x,y,z
 
-# Compare3 lenses (FPS / PhysBone / Garment)
-./yure fig --adult --volume 743.54 --condition none --motion run_fitted --lens fps
-./yure fig --adult --volume 743.54 --condition none --motion run_fitted --lens physbone
-./yure fig --adult --volume 743.54 --motion run_fitted --lens garment
-
 # 5) Persistent config & language precedence (--lang > YURE_LANG > config.toml > OS locale)
 ./yure config path
 ./yure config show
 ./yure config set lang en
 ./yure config set default_volume 500
-
-# 6) Optional local micro-LLM (auto-managed llama-server sidecar or manual server)
-./yure model status
-./yure model path
-./yure model pull --url <https://.../edama-yure-m20-v2.gguf>
-
-./yure ask --adult --lang en "Compare 400mL and 500mL when running."
-./yure ask --adult --no-auto-llm --lang en "What is NatuPy?"
-llama-server -m /path/to/edama-yure-m20-v2.gguf --port 8080
 ```
-
-### Always-Visible `AI ›` Bar & Knowledge Panel in `yure`
-
-`yure` starts with focus on the bottom `AI › ` input bar (native cursor, `↑/↓` history + draft restoration, NFC-normalized paste, and `Space`/`←`/`→` playback or impulse controls when empty). Press `Tab` to switch between input and canvas focus (`Esc` cancels in-flight AI or closes overlays without quitting; quit via `q` on canvas or `Ctrl+C` anywhere).
-
-- **Direct TUI control**: `switch to 400mL bikini` / `free sway mode` / `compare 30fps and 60fps`
-- **Encyclopedia & grounded explanations**: `What is NatuPy?` / `What is free sway?` / `Explain why one-sided straps reduce downward drop`
-- **Continuous volume interpolation**: Any finite value in `100.0–984.55 mL` is supported; intermediate values are clearly tagged `[INTERPOLATED]` or `[INTERP/DOUBT]`.
-- **Mouse & click controls**: Click header `[Compare] Free` and `[Japanese] EN` (`[JA] EN` on 80-col terminals) to switch mode/language, use Row 1 buttons for volume/garment/view/motion/settings, click canvas to drag or impulse in Free Sway, and scroll answers or modals with the mouse wheel.
-- **Offline mode**: When no `llama-server` is running, `yure` falls back within 2 seconds to deterministic command parsing + embedded 26-card RAG summaries + verified model estimates.
-
-## ACP (Agent Client Protocol) Integration
-
-`yure acp` runs as an **Agent Client Protocol (JSON-RPC 2.0 over stdio)** server for Zed, T3 Code, and other ACP clients.
-
-- **Clean stdio**: `stdout` emits only newline-delimited JSON-RPC 2.0 frames; all logs and sidecar notices go to `stderr`.
-- **Non-blocking startup**: `initialize` responds immediately; local `llama-server` starts lazily on the first post-confirmation prompt and shuts down cleanly on exit.
-- **Age & scope gate**: Without `--adult`, the first prompt requests 18+ confirmation (`yes` / `y` / `はい` / `/confirm-adult`) before running physics or LLM inference.
-
-```json
-{
-  "agent_servers": {
-    "yure": {
-      "command": "/path/to/yure",
-      "args": ["acp", "--adult", "--lang", "en"]
-    }
-  }
-}
-```
-
-### Slash Commands (`available_commands_update`)
-
-| Command | Description | Example |
-| --- | --- | --- |
-| `/ask <question>` | Natural-language encyclopedia & experiment runner | `/ask What is OpenOPPAI?` |
-| `/fig` | Side profile / front mesh / orbit ablation figure | `/fig 400 sports run_unseen` |
-| `/fps` | Native / 60fps / 30fps attenuation lens | `/fps 743.54 none run_fitted` |
-| `/physbone` | NatuPy vs. PhysBone (amplitude vs. phase) lens | `/physbone 743.54 none run_fitted` |
-| `/garment` | `NONE \| BRA \| SPORTS` side-by-side lens | `/garment 743.54 run_fitted` |
-| `/fold` | Half-cycle overlay & asymmetry index $AI$ | `/fold 400 none y 2.7 20` |
-| `/sweep` | Nonlinear resonance map (`Hz / BPM 168`, optional `bra` diff) | `/sweep 743.54 bra` |
-| `/doctor <path.csv>` | Motion-drive CSV diagnostics | `/doctor motion.csv` |
-| `/model` | Local model & `llama-server` readiness status | `/model` |
 
 ## Scientific Integrity & Scope Notes
 - Matching upstream NatuPy, adult-body model confirmation is required:
@@ -146,3 +192,4 @@ llama-server -m /path/to/edama-yure-m20-v2.gguf --port 8080
 
 ## License & Third-Party Notices
 - MIT License — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Optional local model `edama-yure-m20-v2.gguf` is derived from `third-intelligence/edama-petit-0.1-31b-a3b` (Third Intelligence, Apache License 2.0).
